@@ -15,7 +15,7 @@ pip install dark-arbor-guard
 ```
 
 ### Option A — Hosted API (`trelis/dark-arbor`, fastest setup)
-Get an API key at **[trelis.com](https://trelis.com)**:
+Get an API key at **[trelis.com](https://trelis.com)** (**Zero Data Retention (ZDR)**: prompts, session context, and tool calls are evaluated in memory and never stored or trained on):
 ```bash
 export TRELIS_API_KEY="your-key-from-trelis.com"
 dark-arbor-guard install --harness all --backend api --mode shadow
