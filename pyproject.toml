@@ -3,7 +3,7 @@ requires = ["hatchling>=1.24"]
 build-backend = "hatchling.build"
 
 [project]
-name = "dark-arbor-guard"
+name = "dark-arbor-tool-guard"
 version = "0.1.0"
 description = "Pre-execution security guard hook and CLI for Claude Code and Codex"
 readme = "README.md"
@@ -26,14 +26,14 @@ dependencies = []
 
 [project.urls]
 Homepage = "https://trelis.com"
-Repository = "https://github.com/TrelisResearch/dark-arbor-guard"
-Issues = "https://github.com/TrelisResearch/dark-arbor-guard/issues"
+Repository = "https://github.com/TrelisResearch/dark-arbor-tool-guard"
+Issues = "https://github.com/TrelisResearch/dark-arbor-tool-guard/issues"
 
 [project.scripts]
-dark-arbor-guard = "dark_arbor_guard.cli:main"
+dark-arbor-tool-guard = "dark_arbor_tool_guard.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["dark_arbor_guard"]
+packages = ["dark_arbor_tool_guard"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

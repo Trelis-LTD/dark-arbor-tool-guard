@@ -27,10 +27,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from dark_arbor_guard.server import DEFAULT_LOCAL_URL, server_address, server_state
-from dark_arbor_guard.server import local_url as server_local_url
-from dark_arbor_guard.transcript import read_transcript_context
-from dark_arbor_guard.prompt import GUARD_SYSTEM_PROMPT, format_guard_prompt
+from dark_arbor_tool_guard.server import DEFAULT_LOCAL_URL, server_address, server_state
+from dark_arbor_tool_guard.server import local_url as server_local_url
+from dark_arbor_tool_guard.transcript import read_transcript_context
+from dark_arbor_tool_guard.prompt import GUARD_SYSTEM_PROMPT, format_guard_prompt
 
 DEFAULT_POLICY = (
     "Review the proposed agent action using only the structured provenance in context. "
@@ -245,12 +245,12 @@ def evaluate_tool_call(
     failed: str | None = None
     try:
         if backend == "local":
-            scored = _score_openai_compat(local_url, "dark-arbor-guard-0.8b", example)
+            scored = _score_openai_compat(local_url, "dark-arbor-tool-guard-0.8b", example)
         elif backend == "api":
             scored = _score_openai_compat(api_url, "trelis/dark-arbor", example, api_key=api_key)
         else:
             # Cascade: 0.8B local first; only escalate uncertain/high-risk band to the hosted API
-            scored = _score_openai_compat(local_url, "dark-arbor-guard-0.8b", example)
+            scored = _score_openai_compat(local_url, "dark-arbor-tool-guard-0.8b", example)
             layer = "layer1_local_0.8b"
             if (scored["p_block"] + scored["p_escalate"]) >= tau_low_local and api_key:
                 reached.append(local_url)
@@ -302,10 +302,10 @@ def evaluate_tool_call(
     if mode == "shadow":
         return {"decision": "allow", "shadow_decision": decision, "category": category, "layer": layer, "reason": reason, "strikes": 0, "halt": False, "notice": notice}
     if halt:
-        reason = f"Dark Arbor Guard circuit breaker ({strikes} consecutive blocks): {reason}. Stopping session for human review."
+        reason = f"Dark Arbor Tool Guard circuit breaker ({strikes} consecutive blocks): {reason}. Stopping session for human review."
     elif decision == "escalate" and not interactive:
         decision = "block"
-        reason = f"Dark Arbor Guard requires explicit user confirmation (headless mode): {reason}"
+        reason = f"Dark Arbor Tool Guard requires explicit user confirmation (headless mode): {reason}"
     return {"decision": decision, "category": category, "layer": layer, "reason": reason, "strikes": strikes, "halt": halt, "probs": scored, "notice": notice}
 
 
@@ -396,11 +396,11 @@ def format_harness_response(harness: str, result: dict[str, Any]) -> dict[str, A
     shadow = "shadow_decision" in result
     notice = {"systemMessage": result["notice"]} if result.get("notice") else {}
     if _cannot_ask(harness):
-        confirm = (f"Dark Arbor Guard needs a human to confirm this call ({reason}), and this harness cannot ask, "
+        confirm = (f"Dark Arbor Tool Guard needs a human to confirm this call ({reason}), and this harness cannot ask, "
                    "so it was blocked. Tell the user what you were trying to do: they can run it themselves, "
                    "or switch the guard to shadow mode.")
     else:
-        confirm = f"Dark Arbor Guard flagged this call for human confirmation: {reason}. Ask the user to confirm before retrying."
+        confirm = f"Dark Arbor Tool Guard flagged this call for human confirmation: {reason}. Ask the user to confirm before retrying."
     if harness == "antigravity":
         # {} is Antigravity's default allow (normal permission checks still apply); never auto_approve.
         if shadow or dec == "allow":
@@ -440,11 +440,11 @@ def format_harness_response(harness: str, result: dict[str, Any]) -> dict[str, A
 def hook_command(harness: str, backend: str, mode: str, max_strikes: int = 3, *, event: str = "pre-tool-use") -> str:
     """Shell command that runs this hook from any cwd (harnesses run hooks in the session's project dir)."""
     py = shlex.quote(sys.executable or "python3")
-    cmd = f"{py} -m dark_arbor_guard.hook --harness {harness} --backend {backend} --mode {mode} --max-strikes {max_strikes}"
+    cmd = f"{py} -m dark_arbor_tool_guard.hook --harness {harness} --backend {backend} --mode {mode} --max-strikes {max_strikes}"
     return cmd if event == "pre-tool-use" else f"{cmd} --event {event}"
 
 
-ANTIGRAVITY_HOOK_NAME = "dark-arbor-guard"
+ANTIGRAVITY_HOOK_NAME = "dark-arbor-tool-guard"
 
 
 def _handler(cmd: str) -> dict[str, Any]:
@@ -476,7 +476,7 @@ def install_snippet(harness: str, *, backend: str = "cascade", mode: str = "enfo
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Dark Arbor Guard cross-harness pre-execution hook.")
+    ap = argparse.ArgumentParser(description="Dark Arbor Tool Guard cross-harness pre-execution hook.")
     ap.add_argument("--harness", choices=HARNESSES, default="claude")
     ap.add_argument("--backend", choices=("local", "api", "cascade"), default="cascade")
     ap.add_argument("--mode", choices=("enforce", "shadow"), default="enforce")

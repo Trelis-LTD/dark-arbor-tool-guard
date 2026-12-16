@@ -1,4 +1,4 @@
-"""Tests for Dark Arbor Guard local-server supervision (launchd) and live/offline visibility."""
+"""Tests for Dark Arbor Tool Guard local-server supervision (launchd) and live/offline visibility."""
 
 from __future__ import annotations
 
@@ -18,9 +18,9 @@ from unittest.mock import patch
 
 import pytest
 
-from dark_arbor_guard import server
-from dark_arbor_guard.cli import guard_status, install_harnesses, uninstall_harnesses
-from dark_arbor_guard.hook import evaluate_tool_call, format_harness_response, session_banner
+from dark_arbor_tool_guard import server
+from dark_arbor_tool_guard.cli import guard_status, install_harnesses, uninstall_harnesses
+from dark_arbor_tool_guard.hook import evaluate_tool_call, format_harness_response, session_banner
 
 ALLOW = {"raw": "allow", "p_allow": 0.97, "p_block": 0.01, "p_escalate": 0.02, "latency_ms": 15.0}
 DOWN = urllib.error.URLError(ConnectionRefusedError(61, "Connection refused"))
@@ -115,7 +115,7 @@ class FakeRunner:
 
 
 def _model(tmp_path: Path) -> Path:
-    m = tmp_path / "dark-arbor-guard-0.8b.Q4_K_M.gguf"
+    m = tmp_path / "dark-arbor-tool-guard-0.8b.Q4_K_M.gguf"
     m.write_bytes(b"GGUF")
     return m
 
@@ -195,7 +195,7 @@ def test_offline_notice_once_per_session_and_rearms_after_recovery(tmp_path: Pat
     call = {"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "ls"}}
 
     def run(side_effect):
-        with patch("dark_arbor_guard.hook._score_openai_compat", side_effect=side_effect):
+        with patch("dark_arbor_tool_guard.hook._score_openai_compat", side_effect=side_effect):
             return format_harness_response("claude", evaluate_tool_call(call, backend="local", mode="shadow"))
 
     first, second = run(DOWN), run(DOWN)
@@ -207,7 +207,7 @@ def test_offline_notice_once_per_session_and_rearms_after_recovery(tmp_path: Pat
 
 def test_shadow_offline_notice_still_grants_no_permission(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
-    with patch("dark_arbor_guard.hook._score_openai_compat", side_effect=DOWN):
+    with patch("dark_arbor_tool_guard.hook._score_openai_compat", side_effect=DOWN):
         out = format_harness_response("claude", evaluate_tool_call(
             {"session_id": "s2", "tool_name": "Bash", "tool_input": {}}, backend="local", mode="shadow"))
     assert set(out) == {"systemMessage"}
@@ -215,7 +215,7 @@ def test_shadow_offline_notice_still_grants_no_permission(tmp_path: Path, monkey
 
 def test_enforce_offline_notice_rides_along_with_ask(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
-    with patch("dark_arbor_guard.hook._score_openai_compat", side_effect=DOWN):
+    with patch("dark_arbor_tool_guard.hook._score_openai_compat", side_effect=DOWN):
         out = format_harness_response("claude", evaluate_tool_call(
             {"session_id": "s3", "tool_name": "Bash", "tool_input": {}}, backend="local", mode="enforce"))
     assert out["hookSpecificOutput"]["permissionDecision"] == "ask"
@@ -265,7 +265,7 @@ def test_session_start_event_end_to_end(tmp_path: Path) -> None:
     root = Path(__file__).resolve().parent.parent
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     env.update(PYTHONPATH=str(root), DARK_ARBOR_LOCAL_URL=DEAD_URL, DARK_ARBOR_STATE_DIR=str(tmp_path))
-    p = subprocess.run([sys.executable, "-m", "dark_arbor_guard.hook", "--backend", "local", "--mode", "shadow",
+    p = subprocess.run([sys.executable, "-m", "dark_arbor_tool_guard.hook", "--backend", "local", "--mode", "shadow",
                         "--event", "session-start"], input="{}", capture_output=True, text=True, cwd=tmp_path, env=env, timeout=30)
     assert p.returncode == 0, p.stderr
     assert "OFFLINE" in json.loads(p.stdout)["systemMessage"]
@@ -273,7 +273,7 @@ def test_session_start_event_end_to_end(tmp_path: Path) -> None:
 
 def test_offline_wording_matches_mode(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
-    with patch("dark_arbor_guard.hook._score_openai_compat", side_effect=DOWN):
+    with patch("dark_arbor_tool_guard.hook._score_openai_compat", side_effect=DOWN):
         shadow = evaluate_tool_call({"session_id": "a", "tool_name": "Bash", "tool_input": {}}, backend="local", mode="shadow")
         enforce = evaluate_tool_call({"session_id": "b", "tool_name": "Bash", "tool_input": {}}, backend="local", mode="enforce")
     assert "NOT being checked" in shadow["notice"]
@@ -291,7 +291,7 @@ def test_cascade_api_outage_warns_once_and_says_local_still_checks(tmp_path: Pat
 
     msgs = []
     for cmd in ["bad", "ok", "bad", "ok"]:  # benign local successes must not re-arm the API warning
-        with patch("dark_arbor_guard.hook._score_openai_compat", side_effect=score):
+        with patch("dark_arbor_tool_guard.hook._score_openai_compat", side_effect=score):
             res = evaluate_tool_call({"session_id": "c", "tool_name": "Bash", "tool_input": {"command": cmd}},
                                      backend="cascade", mode="shadow", api_key="k")
         msgs.append(format_harness_response("claude", res).get("systemMessage"))
@@ -303,7 +303,7 @@ def test_offline_notice_survives_unusable_state_dir(tmp_path: Path, monkeypatch)
     not_a_dir = tmp_path / "state"
     not_a_dir.write_text("x")
     monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(not_a_dir))
-    with patch("dark_arbor_guard.hook._score_openai_compat", side_effect=DOWN):
+    with patch("dark_arbor_tool_guard.hook._score_openai_compat", side_effect=DOWN):
         res = evaluate_tool_call({"session_id": "d", "tool_name": "Bash", "tool_input": {}}, backend="local", mode="shadow")
     assert "OFFLINE" in res["notice"]  # fail loud, not crash
 
@@ -336,7 +336,7 @@ def test_uninstall_server_boots_out_even_without_plist(tmp_path: Path) -> None:
 
 
 def test_cli_install_model_preflight_fails_before_touching_settings(tmp_path: Path, monkeypatch) -> None:
-    from dark_arbor_guard.cli import main
+    from dark_arbor_tool_guard.cli import main
 
     monkeypatch.setenv("HOME", str(tmp_path))
     with pytest.raises(SystemExit):

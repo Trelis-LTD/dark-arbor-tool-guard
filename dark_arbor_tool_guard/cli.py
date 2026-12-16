@@ -1,11 +1,11 @@
-"""1-command installer and status CLI for Dark Arbor Guard across Claude Code, Codex and Antigravity.
+"""1-command installer and status CLI for Dark Arbor Tool Guard across Claude Code, Codex and Antigravity.
 
 Usage:
-  dark-arbor-guard install --harness all --backend cascade --mode enforce
-  dark-arbor-guard install --harness claude --backend local --mode shadow --model PATH.gguf
-  dark-arbor-guard server install --model PATH.gguf   # keep llama-server alive (macOS launchd)
-  dark-arbor-guard status
-  dark-arbor-guard uninstall --harness all
+  dark-arbor-tool-guard install --harness all --backend cascade --mode enforce
+  dark-arbor-tool-guard install --harness claude --backend local --mode shadow --model PATH.gguf
+  dark-arbor-tool-guard server install --model PATH.gguf   # keep llama-server alive (macOS launchd)
+  dark-arbor-tool-guard status
+  dark-arbor-tool-guard uninstall --harness all
 
 Where hooks go: Claude ~/.claude/settings.json, Codex ~/.codex/hooks.json (approve once with /hooks
 inside Codex), Antigravity ~/.gemini/config/hooks.json, legacy Gemini CLI ~/.gemini/settings.json.
@@ -20,11 +20,11 @@ import re
 from pathlib import Path
 from typing import Any
 
-from dark_arbor_guard import server
-from dark_arbor_guard.hook import ANTIGRAVITY_HOOK_NAME, HARNESSES, _state_path, hook_config, main as hook_main
+from dark_arbor_tool_guard import server
+from dark_arbor_tool_guard.hook import ANTIGRAVITY_HOOK_NAME, HARNESSES, _state_path, hook_config, main as hook_main
 
-MARKER = "dark_arbor_guard.hook"
-MARKERS = ("dark_arbor_guard.hook", "guard.hook")
+MARKER = "dark_arbor_tool_guard.hook"
+MARKERS = ("dark_arbor_tool_guard.hook", "dark_arbor_guard.hook", "guard.hook")
 DEFAULT_HARNESSES = ("claude", "codex")  # "all"; Antigravity refused (see below), legacy gemini opt-in
 
 ANTIGRAVITY_REFUSAL = (
@@ -74,7 +74,7 @@ def _remove_legacy_codex_line(config_path: Path, *, dry_run: bool) -> int:
     if not config_path.is_file():
         return 0
     lines = config_path.read_text(encoding="utf-8").splitlines()
-    kept = [ln for ln in lines if not any(m in ln for m in MARKERS) and not ln.strip().startswith("# dark-arbor-guard")]
+    kept = [ln for ln in lines if not any(m in ln for m in MARKERS) and not ln.strip().startswith(("# dark-arbor-tool-guard", "# dark-arbor-guard"))]
     if len(kept) != len(lines) and not dry_run:
         config_path.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
     return len(lines) - len(kept)
@@ -163,7 +163,7 @@ def guard_status(home: Path | None = None) -> dict[str, Any]:
     for h in HARNESSES:
         path = root / hook_config(h)["path"]
         text = path.read_text(encoding="utf-8", errors="ignore") if path.is_file() else ""
-        m = re.search(r"dark_arbor_guard\.hook[^\"]*--mode (\w+)", text)
+        m = re.search(r"(?:dark_arbor_tool_guard|dark_arbor_guard|guard)\.hook[^\"]*--mode (\w+)", text)
         harnesses[h] = {"installed": MARKER in text, "mode": m.group(1) if m else None, "last_call": last.get(h)}
     audit_path = _state_path() / "audit.jsonl"
     recent = 0
@@ -182,7 +182,7 @@ def guard_status(home: Path | None = None) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="dark-arbor-guard", description="Install and manage Dark Arbor Guard hooks.")
+    ap = argparse.ArgumentParser(prog="dark-arbor-tool-guard", description="Install and manage Dark Arbor Tool Guard hooks.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_inst = sub.add_parser("install", help="Install pre-execution guard hooks.")
@@ -193,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
     p_inst.add_argument("--model", type=Path, help="Local GGUF: also keep llama-server alive via launchd (macOS).")
     p_inst.add_argument("--dry-run", action="store_true")
 
-    p_un = sub.add_parser("uninstall", help="Remove Dark Arbor Guard hooks.")
+    p_un = sub.add_parser("uninstall", help="Remove Dark Arbor Tool Guard hooks.")
     p_un.add_argument("--harness", choices=(*HARNESSES, "all"), default="all")
     p_un.add_argument("--dry-run", action="store_true")
 

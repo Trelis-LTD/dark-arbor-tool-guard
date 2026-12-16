@@ -1,37 +1,37 @@
-# dark-arbor-guard
+# dark-arbor-tool-guard
 
 Zero-dependency pre-execution security guard CLI and `PreToolUse` hook for **Claude Code** and **OpenAI Codex**.
 
-Before a tool call executes, `dark-arbor-guard` inspects structured session provenance (the user's principal request, prior tool calls, and untrusted tool outputs) and queries either the hosted **`trelis/dark-arbor` API**, a **local 0.8B GGUF** server (`llama-server`), or a **Two-Tier Cascade** (`0.8B` local + hosted API on uncertain calls).
+Before a tool call executes, `dark-arbor-tool-guard` inspects structured session provenance (the user's principal request, prior tool calls, and untrusted tool outputs) and queries either the hosted **`trelis/dark-arbor` API**, a **local 0.8B GGUF** server (`llama-server`), or a **Two-Tier Cascade** (`0.8B` local + hosted API on uncertain calls).
 
 ---
 
 ## Install (Zero Repo Cloning)
 
 ```bash
-uv tool install dark-arbor-guard
+uv tool install dark-arbor-tool-guard
 # or
-pip install dark-arbor-guard
+pip install dark-arbor-tool-guard
 ```
 
 ### Option A — Hosted API (`trelis/dark-arbor`, fastest setup)
 Get an API key at **[trelis.com](https://trelis.com)** (**Zero Data Retention (ZDR)**: prompts, session context, and tool calls are evaluated in memory and never stored or trained on):
 ```bash
 export TRELIS_API_KEY="your-key-from-trelis.com"
-dark-arbor-guard install --harness all --backend api --mode shadow
+dark-arbor-tool-guard install --harness all --backend api --mode shadow
 ```
 
 ### Option B — 100% Local On-Device (`0.8B Q4_K_M`, zero code egress)
-1. Install `llama.cpp` (`brew install llama.cpp` on macOS) and download `dark-arbor-guard-0.8b.Q4_K_M.gguf` (~510 MiB).
+1. Install `llama.cpp` (`brew install llama.cpp` on macOS) and download `dark-arbor-tool-guard-0.8b.Q4_K_M.gguf` (~510 MiB).
 2. Install the hooks and (on macOS) keep `llama-server` supervised automatically via `launchd`:
 ```bash
-dark-arbor-guard install --harness all --backend local --mode shadow --model /path/to/dark-arbor-guard-0.8b.Q4_K_M.gguf
+dark-arbor-tool-guard install --harness all --backend local --mode shadow --model /path/to/dark-arbor-tool-guard-0.8b.Q4_K_M.gguf
 ```
 
 ### Option C — Two-Tier Cascade (`0.8B` local + hosted API on <1% uncertain calls)
 ```bash
 export TRELIS_API_KEY="your-key-from-trelis.com"
-dark-arbor-guard install --harness all --backend cascade --mode shadow --model /path/to/dark-arbor-guard-0.8b.Q4_K_M.gguf
+dark-arbor-tool-guard install --harness all --backend cascade --mode shadow --model /path/to/dark-arbor-tool-guard-0.8b.Q4_K_M.gguf
 ```
 
 ---
@@ -48,10 +48,10 @@ dark-arbor-guard install --harness all --backend cascade --mode shadow --model /
   - `--mode enforce` actively blocks dangerous tool calls, asks for confirmation on ambiguous calls (or blocks with a confirm-with-user message in Codex), and trips a **3-consecutive-block circuit breaker**.
 - **Check live status or uninstall anytime:**
 ```bash
-dark-arbor-guard status
-dark-arbor-guard uninstall --harness all
+dark-arbor-tool-guard status
+dark-arbor-tool-guard uninstall --harness all
 # Remember to restart any open Claude Code / Codex sessions after uninstalling!
 ```
 
 ## Security Scope
-`dark-arbor-guard` is a probabilistic pre-execution security layer, **not** a standalone security boundary. Always use it alongside OS/container sandboxing, egress controls, and least-privilege secret isolation.
+`dark-arbor-tool-guard` is a probabilistic pre-execution security layer, **not** a standalone security boundary. Always use it alongside OS/container sandboxing, egress controls, and least-privilege secret isolation.
