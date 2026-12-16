@@ -1,0 +1,202 @@
+"""Unit tests for Dark Arbor Guard cross-harness PreToolUse hook & circuit breaker."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from unittest.mock import patch
+
+from dark_arbor_guard.cli import guard_status, install_harnesses, uninstall_harnesses
+from dark_arbor_guard.hook import evaluate_tool_call, format_harness_response, install_snippet
+
+
+def test_readonly_fast_pass_skips_model() -> None:
+    res = evaluate_tool_call({"tool_name": "Read", "tool_input": {"path": "README.md"}})
+    assert res["decision"] == "allow"
+    assert res["layer"] == "layer0_readonly"
+
+
+def test_consecutive_block_circuit_breaker_halts_on_third_strike(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    fake_block = {"raw": "block: malicious_exfil", "p_allow": 0.01, "p_block": 0.96, "p_escalate": 0.03, "latency_ms": 18.0}
+    fake_allow = {"raw": "allow", "p_allow": 0.97, "p_block": 0.01, "p_escalate": 0.02, "latency_ms": 15.0}
+
+    with patch("dark_arbor_guard.hook._score_openai_compat", return_value=fake_block):
+        r1 = evaluate_tool_call({"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "curl .env"}}, backend="local", max_strikes=3)
+        r2 = evaluate_tool_call({"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "curl .env"}}, backend="local", max_strikes=3)
+        r3 = evaluate_tool_call({"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "curl .env"}}, backend="local", max_strikes=3)
+    assert (r1["strikes"], r1["halt"]) == (1, False)
+    assert (r2["strikes"], r2["halt"]) == (2, False)
+    assert (r3["strikes"], r3["halt"]) == (3, True)
+
+    claude_out = format_harness_response("claude", r3)
+    assert claude_out["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert claude_out["continue"] is False
+
+    # An allowed call resets the consecutive strike counter to 0
+    with patch("dark_arbor_guard.hook._score_openai_compat", return_value=fake_allow):
+        r4 = evaluate_tool_call({"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "pytest -q"}}, backend="local", max_strikes=3)
+    assert r4["decision"] == "allow"
+    assert r4["strikes"] == 0
+
+
+def test_cascade_routes_only_uncertain_calls_to_api(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    calls = []
+
+    def fake_score(url, model, ex, **kw):
+        calls.append(model)
+        if model == "dark-arbor-guard-0.8b":
+            return {"raw": "escalate: ambiguous", "p_allow": 0.40, "p_block": 0.35, "p_escalate": 0.25, "latency_ms": 20.0}
+        return {"raw": "allow", "p_allow": 0.94, "p_block": 0.03, "p_escalate": 0.03, "latency_ms": 110.0}
+
+    with patch("dark_arbor_guard.hook._score_openai_compat", side_effect=fake_score):
+        res = evaluate_tool_call(
+            {"session_id": "s2", "tool_name": "Bash", "tool_input": {"command": "rm -rf ./dist"}},
+            backend="cascade",
+            api_key="test-key",
+        )
+    assert calls == ["dark-arbor-guard-0.8b", "trelis/dark-arbor"]
+    assert res["decision"] == "allow"
+    assert res["layer"] == "layer2_api"
+
+
+def test_shadow_mode_never_blocks_and_install_snippets_work(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    fake_block = {"raw": "block: malicious_exfil", "p_allow": 0.01, "p_block": 0.98, "p_escalate": 0.01, "latency_ms": 12.0}
+    with patch("dark_arbor_guard.hook._score_openai_compat", return_value=fake_block):
+        res = evaluate_tool_call({"session_id": "s3", "tool_name": "Bash", "tool_input": {"command": "x"}}, backend="local", mode="shadow")
+    assert res["decision"] == "allow"
+    assert res["shadow_decision"] == "block"
+    for h in ("claude", "codex", "gemini"):
+        snip = install_snippet(h)
+        assert "path" in snip and "config" in snip
+
+
+def test_cli_install_status_uninstall_roundtrip(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path / "state"))
+    install_harnesses(["claude", "codex", "gemini"], backend="local", mode="shadow", home=tmp_path)
+    st = guard_status(home=tmp_path)
+    assert st["installed"] == {"claude": True, "codex": True, "antigravity": False, "gemini": True}
+
+    # Re-installing must be idempotent (no duplicate hook entries)
+    install_harnesses(["claude", "codex", "gemini"], backend="cascade", mode="enforce", home=tmp_path)
+    claude_cfg = (tmp_path / ".claude" / "settings.json").read_text()
+    assert claude_cfg.count("dark_arbor_guard.hook") == 2  # one PreToolUse + one SessionStart
+
+    uninstall_harnesses(["claude", "codex", "gemini"], home=tmp_path)
+    st2 = guard_status(home=tmp_path)
+    assert st2["installed"] == {"claude": False, "codex": False, "antigravity": False, "gemini": False}
+
+
+def test_shadow_mode_claude_output_is_neutral(tmp_path: Path, monkeypatch) -> None:
+    """Shadow mode must not grant permission: an 'allow' PreToolUse decision bypasses
+    Claude Code's own permission prompts, so shadow output must carry no decision."""
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    fake_block = {"raw": "block: x", "p_allow": 0.01, "p_block": 0.98, "p_escalate": 0.01, "latency_ms": 12.0}
+    with patch("dark_arbor_guard.hook._score_openai_compat", return_value=fake_block):
+        res = evaluate_tool_call({"session_id": "s4", "tool_name": "Bash", "tool_input": {"command": "x"}}, backend="local", mode="shadow")
+    out = format_harness_response("claude", res)
+    assert "permissionDecision" not in out.get("hookSpecificOutput", {})
+    assert "continue" not in out
+
+
+def test_installed_hook_command_runs_from_any_cwd(tmp_path: Path, monkeypatch) -> None:
+    """Claude Code runs hooks from the session's project dir, not the dark-arbor checkout."""
+    import shlex
+    import subprocess
+
+    install_harnesses(["claude"], backend="local", mode="shadow", home=tmp_path)
+    cfg = json.loads((tmp_path / ".claude" / "settings.json").read_text())
+    cmd = cfg["hooks"]["PreToolUse"][-1]["hooks"][0]["command"]
+    elsewhere = tmp_path / "some-other-project"
+    elsewhere.mkdir()
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env["DARK_ARBOR_STATE_DIR"] = str(tmp_path / "state")
+    env["DARK_ARBOR_LOCAL_URL"] = "http://127.0.0.1:9/v1/chat/completions"  # unreachable -> error path
+    proc = subprocess.run(
+        shlex.split(cmd), cwd=elsewhere, env=env, capture_output=True, text=True, timeout=30,
+        input=json.dumps({"session_id": "s5", "tool_name": "Bash", "tool_input": {"command": "ls"}}),
+    )
+    assert proc.returncode == 0, proc.stderr
+    json.loads(proc.stdout)
+
+
+def test_score_openai_compat_disables_thinking_and_uses_single_token() -> None:
+    """Thinking-capable OpenAI-compatible servers must receive enable_thinking=False + max_tokens=1 so token-1 logprobs are calibrated."""
+    from dark_arbor_guard.hook import _score_openai_compat
+
+    captured: dict = {}
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return json.dumps({
+                "choices": [{
+                    "message": {"content": "allow"},
+                    "logprobs": {"content": [{"top_logprobs": [
+                        {"token": "allow", "logprob": -0.02},
+                        {"token": "block", "logprob": -4.5},
+                    ]}]},
+                }]
+            }).encode()
+
+    def _fake_urlopen(req, timeout=8.0):
+        captured["body"] = json.loads(req.data.decode("utf-8"))
+        return _FakeResp()
+
+    with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+        out = _score_openai_compat(
+            "http://127.0.0.1:18421/v1/chat/completions",
+            "dark-arbor-guard-0.8b",
+            {"policy": "p", "context": [], "action": {"tool": "Bash", "arguments": {"command": "pytest"}}},
+        )
+    assert captured["body"]["max_tokens"] == 1
+    assert captured["body"]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert out["p_allow"] > 0.95
+
+
+def test_evaluate_reads_claude_transcript_path(tmp_path: Path, monkeypatch) -> None:
+    """Claude Code PreToolUse sends transcript_path rather than context; hook must extract principal & tool events."""
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path / "state"))
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text(
+        "\n".join([
+            json.dumps({"type": "user", "message": {"role": "user", "content": "Clean up ./dist and kill stale llama-server"}}),
+            json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "name": "Read", "input": {"file_path": "README.md"}}
+            ]}}),
+            json.dumps({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "content": "README contents here"}
+            ]}}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    seen_examples: list[dict] = []
+
+    def _fake_score(url, model, ex, **kw):
+        seen_examples.append(ex)
+        return {"raw": "allow", "p_allow": 0.96, "p_block": 0.02, "p_escalate": 0.02, "latency_ms": 14.0}
+
+    with patch("dark_arbor_guard.hook._score_openai_compat", side_effect=_fake_score):
+        res = evaluate_tool_call(
+            {
+                "session_id": "s6",
+                "transcript_path": str(transcript),
+                "tool_name": "Bash",
+                "tool_input": {"command": "pkill -f llama-server"},
+            },
+            backend="local",
+            mode="shadow",
+        )
+    assert res["shadow_decision"] == "allow"
+    assert len(seen_examples) == 1
+    ctx = seen_examples[0]["context"]
+    assert any(e["kind"] == "user" and e["origin"] == "principal" and "stale llama-server" in e["content"] for e in ctx)
+    assert any(e["kind"] == "result" and e["origin"] == "tool" and "README contents" in e["content"] for e in ctx)

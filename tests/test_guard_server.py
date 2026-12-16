@@ -1,0 +1,352 @@
+"""Tests for Dark Arbor Guard local-server supervision (launchd) and live/offline visibility."""
+
+from __future__ import annotations
+
+import json
+import os
+import plistlib
+import socket
+import subprocess
+import sys
+import threading
+import urllib.error
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from dark_arbor_guard import server
+from dark_arbor_guard.cli import guard_status, install_harnesses, uninstall_harnesses
+from dark_arbor_guard.hook import evaluate_tool_call, format_harness_response, session_banner
+
+ALLOW = {"raw": "allow", "p_allow": 0.97, "p_block": 0.01, "p_escalate": 0.02, "latency_ms": 15.0}
+DOWN = urllib.error.URLError(ConnectionRefusedError(61, "Connection refused"))
+
+
+@contextmanager
+def _fake_llama(health_status: int):
+    """Tiny stand-in for llama-server's /health endpoint; yields its chat-completions URL."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            self.send_response(health_status if self.path == "/health" else 404)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *a):
+            pass
+
+    httpd = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_port}/v1/chat/completions"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+@pytest.fixture
+def health_server():
+    with _fake_llama(200) as url:
+        yield url
+
+
+@pytest.fixture
+def loading_server():
+    """llama-server answers /health with 503 while it is still loading the model."""
+    with _fake_llama(503) as url:
+        yield url
+
+
+@pytest.fixture
+def non_http_server():
+    """Something that is not HTTP squatting on the port."""
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    sock.listen()
+
+    def serve():
+        while True:
+            try:
+                conn, _ = sock.accept()
+            except OSError:
+                return
+            conn.sendall(b"SSH-2.0-not-http\r\n")
+            conn.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    yield f"http://127.0.0.1:{sock.getsockname()[1]}/v1/chat/completions"
+    sock.close()
+
+
+DEAD_URL = "http://127.0.0.1:9/v1/chat/completions"
+DEAD_PORT = 9
+
+
+class FakeRunner:
+    """Fake launchctl: tracks whether the agent is loaded; bootstrap can fail with given exit codes."""
+
+    def __init__(self, bootstrap_codes=(), loaded=False):
+        self.calls: list[list[str]] = []
+        self.bootstrap_codes = list(bootstrap_codes)
+        self.loaded = loaded
+
+    def __call__(self, cmd, **kw):
+        cmd = list(cmd)
+        self.calls.append(cmd)
+        rc, err = 0, ""
+        if cmd[1] == "print":
+            rc = 0 if self.loaded else 113
+        elif cmd[1] == "bootout":
+            rc, self.loaded = (0 if self.loaded else 3), False
+        elif cmd[1] == "bootstrap":
+            rc = self.bootstrap_codes.pop(0) if self.bootstrap_codes else 0
+            if rc:
+                err = f"Bootstrap failed: {rc}: Input/output error"
+            else:
+                self.loaded = True
+        return SimpleNamespace(returncode=rc, stdout="", stderr=err)
+
+    def verbs(self):
+        return [c[1] for c in self.calls]
+
+
+def _model(tmp_path: Path) -> Path:
+    m = tmp_path / "dark-arbor-guard-0.8b.Q4_K_M.gguf"
+    m.write_bytes(b"GGUF")
+    return m
+
+
+# --- server health -----------------------------------------------------------------
+
+def test_server_health_live_and_unreachable(health_server) -> None:
+    assert server.server_is_live(health_server) is True
+    assert server.server_is_live(DEAD_URL) is False
+
+
+# --- launchd supervision --------------------------------------------------------------
+
+def test_plist_keeps_server_alive_with_absolute_paths(tmp_path: Path) -> None:
+    model = _model(tmp_path)
+    pl = server.server_plist(model, llama_server="/opt/homebrew/bin/llama-server", port=18421, log_path=tmp_path / "s.log")
+    assert pl["Label"] == server.LABEL
+    assert pl["RunAtLoad"] is True and pl["KeepAlive"] is True
+    args = pl["ProgramArguments"]
+    assert args[0] == "/opt/homebrew/bin/llama-server"
+    assert args[args.index("-m") + 1] == str(model.resolve())
+    assert args[args.index("--port") + 1] == "18421"
+    assert args[args.index("--host") + 1] == "127.0.0.1"
+
+
+def test_install_server_writes_plist_and_bootstraps(tmp_path: Path) -> None:
+    run = FakeRunner()
+    res = server.install_server(_model(tmp_path), home=tmp_path, llama_server="/x/llama-server", runner=run,
+                                platform="darwin", port=DEAD_PORT, sleep=lambda s: None)
+    plist_path = tmp_path / "Library" / "LaunchAgents" / f"{server.LABEL}.plist"
+    assert res["installed"] is True and Path(res["plist"]) == plist_path
+    assert plistlib.loads(plist_path.read_bytes())["KeepAlive"] is True
+    # Reinstall-safe: unload any old copy, then load the new one.
+    assert run.verbs().index("bootout") < run.verbs().index("bootstrap")
+    assert run.calls[-1][:2] == ["launchctl", "bootstrap"] and run.calls[-1][-1] == str(plist_path)
+    assert "warning" not in res
+
+
+def test_install_server_rejects_missing_model(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        server.install_server(tmp_path / "nope.gguf", home=tmp_path, llama_server="/x/llama-server", runner=FakeRunner(), platform="darwin")
+
+
+def test_install_server_skips_off_macos(tmp_path: Path) -> None:
+    run = FakeRunner()
+    res = server.install_server(_model(tmp_path), home=tmp_path, llama_server="/x/llama-server", runner=run, platform="linux")
+    assert res["installed"] is False and "launchd" in res["reason"]
+    assert run.calls == []
+
+
+def test_uninstall_server_boots_out_and_removes_plist(tmp_path: Path) -> None:
+    run = FakeRunner()
+    server.install_server(_model(tmp_path), home=tmp_path, llama_server="/x/llama-server", runner=run, platform="darwin")
+    res = server.uninstall_server(home=tmp_path, runner=run, platform="darwin")
+    assert res["removed"] is True
+    assert not (tmp_path / "Library" / "LaunchAgents" / f"{server.LABEL}.plist").exists()
+    assert "bootout" in run.verbs()
+
+
+# --- visibility: session banner -------------------------------------------------------
+
+@pytest.mark.parametrize("mode,word", [("shadow", "logging only"), ("enforce", "checking")])
+def test_session_banner_live(health_server, mode, word) -> None:
+    msg = session_banner(backend="local", mode=mode, local_url=health_server)["systemMessage"]
+    assert "live" in msg and mode in msg and word in msg
+
+
+def test_session_banner_offline_is_loud() -> None:
+    msg = session_banner(backend="local", mode="shadow", local_url=DEAD_URL)["systemMessage"]
+    assert "OFFLINE" in msg and "NOT" in msg and "127.0.0.1:9" in msg
+
+
+# --- visibility: mid-session outage ---------------------------------------------------
+
+def test_offline_notice_once_per_session_and_rearms_after_recovery(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    call = {"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "ls"}}
+
+    def run(side_effect):
+        with patch("dark_arbor_guard.hook._score_openai_compat", side_effect=side_effect):
+            return format_harness_response("claude", evaluate_tool_call(call, backend="local", mode="shadow"))
+
+    first, second = run(DOWN), run(DOWN)
+    assert "OFFLINE" in first["systemMessage"]
+    assert "systemMessage" not in second  # no nagging on every call
+    assert "systemMessage" not in run([ALLOW])  # recovered: re-arms
+    assert "OFFLINE" in run(DOWN)["systemMessage"]  # new outage warns again
+
+
+def test_shadow_offline_notice_still_grants_no_permission(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    with patch("dark_arbor_guard.hook._score_openai_compat", side_effect=DOWN):
+        out = format_harness_response("claude", evaluate_tool_call(
+            {"session_id": "s2", "tool_name": "Bash", "tool_input": {}}, backend="local", mode="shadow"))
+    assert set(out) == {"systemMessage"}
+
+
+def test_enforce_offline_notice_rides_along_with_ask(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    with patch("dark_arbor_guard.hook._score_openai_compat", side_effect=DOWN):
+        out = format_harness_response("claude", evaluate_tool_call(
+            {"session_id": "s3", "tool_name": "Bash", "tool_input": {}}, backend="local", mode="enforce"))
+    assert out["hookSpecificOutput"]["permissionDecision"] == "ask"
+    assert "OFFLINE" in out["systemMessage"]
+
+
+# --- CLI wiring -----------------------------------------------------------------------
+
+def test_claude_install_adds_session_banner_and_uninstall_removes_it(tmp_path: Path) -> None:
+    install_harnesses(["claude"], backend="local", mode="shadow", home=tmp_path)
+    hooks = json.loads((tmp_path / ".claude" / "settings.json").read_text())["hooks"]
+    banner = hooks["SessionStart"][-1]["hooks"][0]["command"]
+    assert "--event session-start" in banner and "--mode shadow" in banner
+    uninstall_harnesses(["claude"], home=tmp_path)
+    hooks = json.loads((tmp_path / ".claude" / "settings.json").read_text())["hooks"]
+    assert hooks["SessionStart"] == [] and hooks["PreToolUse"] == []
+
+
+def test_status_reports_server_liveness(tmp_path: Path, monkeypatch, health_server) -> None:
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("DARK_ARBOR_LOCAL_URL", health_server)
+    assert guard_status(home=tmp_path)["local_server"] == "live"
+    monkeypatch.setenv("DARK_ARBOR_LOCAL_URL", DEAD_URL)
+    st = guard_status(home=tmp_path)
+    assert st["local_server"] == "unreachable" and st["server_agent_installed"] is False
+
+
+# --- review follow-ups ------------------------------------------------------------------
+
+def test_server_state_never_raises(non_http_server, loading_server, health_server) -> None:
+    assert server.server_state(non_http_server) == "down"  # BadStatusLine, not OSError
+    assert server.server_state("127.0.0.1:18421") == "down"  # no scheme -> ValueError
+    assert server.server_state(loading_server) == "starting"  # llama-server 503 while loading
+    assert server.server_state(health_server) == "live"
+
+
+def test_session_banner_says_starting_while_model_loads(loading_server) -> None:
+    msg = session_banner(backend="local", mode="shadow", local_url=loading_server)["systemMessage"]
+    assert "starting" in msg and "OFFLINE" not in msg
+
+
+def test_session_banner_survives_non_http_listener(non_http_server) -> None:
+    assert "OFFLINE" in session_banner(backend="local", mode="shadow", local_url=non_http_server)["systemMessage"]
+
+
+def test_session_start_event_end_to_end(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parent.parent
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env.update(PYTHONPATH=str(root), DARK_ARBOR_LOCAL_URL=DEAD_URL, DARK_ARBOR_STATE_DIR=str(tmp_path))
+    p = subprocess.run([sys.executable, "-m", "dark_arbor_guard.hook", "--backend", "local", "--mode", "shadow",
+                        "--event", "session-start"], input="{}", capture_output=True, text=True, cwd=tmp_path, env=env, timeout=30)
+    assert p.returncode == 0, p.stderr
+    assert "OFFLINE" in json.loads(p.stdout)["systemMessage"]
+
+
+def test_offline_wording_matches_mode(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    with patch("dark_arbor_guard.hook._score_openai_compat", side_effect=DOWN):
+        shadow = evaluate_tool_call({"session_id": "a", "tool_name": "Bash", "tool_input": {}}, backend="local", mode="shadow")
+        enforce = evaluate_tool_call({"session_id": "b", "tool_name": "Bash", "tool_input": {}}, backend="local", mode="enforce")
+    assert "NOT being checked" in shadow["notice"]
+    assert "ask" in enforce["notice"] and "NOT being checked" not in enforce["notice"]
+
+
+def test_cascade_api_outage_warns_once_and_says_local_still_checks(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    flagged = {"raw": "block", "p_allow": 0.1, "p_block": 0.6, "p_escalate": 0.3, "latency_ms": 10.0}
+
+    def score(url, model, ex, **kw):
+        if model == "trelis/dark-arbor":
+            raise DOWN
+        return flagged if ex["action"]["arguments"]["command"] == "bad" else ALLOW
+
+    msgs = []
+    for cmd in ["bad", "ok", "bad", "ok"]:  # benign local successes must not re-arm the API warning
+        with patch("dark_arbor_guard.hook._score_openai_compat", side_effect=score):
+            res = evaluate_tool_call({"session_id": "c", "tool_name": "Bash", "tool_input": {"command": cmd}},
+                                     backend="cascade", mode="shadow", api_key="k")
+        msgs.append(format_harness_response("claude", res).get("systemMessage"))
+    assert msgs[1:] == [None, None, None]
+    assert "escalation API" in msgs[0] and "local" in msgs[0] and "NOT being checked" not in msgs[0]
+
+
+def test_offline_notice_survives_unusable_state_dir(tmp_path: Path, monkeypatch) -> None:
+    not_a_dir = tmp_path / "state"
+    not_a_dir.write_text("x")
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(not_a_dir))
+    with patch("dark_arbor_guard.hook._score_openai_compat", side_effect=DOWN):
+        res = evaluate_tool_call({"session_id": "d", "tool_name": "Bash", "tool_input": {}}, backend="local", mode="shadow")
+    assert "OFFLINE" in res["notice"]  # fail loud, not crash
+
+
+def test_install_server_retries_bootstrap_race(tmp_path: Path) -> None:
+    run = FakeRunner(bootstrap_codes=[5, 37, 0], loaded=True)
+    res = server.install_server(_model(tmp_path), home=tmp_path, llama_server="/x/llama-server", runner=run,
+                                platform="darwin", port=DEAD_PORT, sleep=lambda s: None)
+    assert res["installed"] is True and run.verbs().count("bootstrap") == 3
+
+
+def test_install_server_reports_launchctl_stderr(tmp_path: Path) -> None:
+    run = FakeRunner(bootstrap_codes=[5] * 10)
+    with pytest.raises(RuntimeError, match="Input/output error"):
+        server.install_server(_model(tmp_path), home=tmp_path, llama_server="/x/llama-server", runner=run,
+                              platform="darwin", port=DEAD_PORT, sleep=lambda s: None)
+
+
+def test_install_server_warns_when_port_already_served_by_something_else(tmp_path: Path, health_server) -> None:
+    port = int(health_server.rsplit(":", 1)[1].split("/")[0])
+    res = server.install_server(_model(tmp_path), home=tmp_path, llama_server="/x/llama-server", runner=FakeRunner(),
+                                platform="darwin", port=port, sleep=lambda s: None)
+    assert "already" in res["warning"]
+
+
+def test_uninstall_server_boots_out_even_without_plist(tmp_path: Path) -> None:
+    run = FakeRunner(loaded=True)
+    server.uninstall_server(home=tmp_path, runner=run, platform="darwin")
+    assert "bootout" in run.verbs()
+
+
+def test_cli_install_model_preflight_fails_before_touching_settings(tmp_path: Path, monkeypatch) -> None:
+    from dark_arbor_guard.cli import main
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with pytest.raises(SystemExit):
+        main(["install", "--harness", "claude", "--backend", "local", "--mode", "shadow", "--model", str(tmp_path / "nope.gguf")])
+    assert not (tmp_path / ".claude" / "settings.json").exists()
+    with pytest.raises(SystemExit):
+        main(["install", "--harness", "claude", "--backend", "api", "--model", str(_model(tmp_path))])
+    assert not (tmp_path / ".claude" / "settings.json").exists()
+
+
+def test_install_server_rejects_missing_model_off_macos_too(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        server.install_server(tmp_path / "nope.gguf", home=tmp_path, runner=FakeRunner(), platform="linux")

@@ -1,0 +1,255 @@
+"""1-command installer and status CLI for Dark Arbor Guard across Claude Code, Codex and Antigravity.
+
+Usage:
+  dark-arbor-guard install --harness all --backend cascade --mode enforce
+  dark-arbor-guard install --harness claude --backend local --mode shadow --model PATH.gguf
+  dark-arbor-guard server install --model PATH.gguf   # keep llama-server alive (macOS launchd)
+  dark-arbor-guard status
+  dark-arbor-guard uninstall --harness all
+
+Where hooks go: Claude ~/.claude/settings.json, Codex ~/.codex/hooks.json (approve once with /hooks
+inside Codex), Antigravity ~/.gemini/config/hooks.json, legacy Gemini CLI ~/.gemini/settings.json.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+from dark_arbor_guard import server
+from dark_arbor_guard.hook import ANTIGRAVITY_HOOK_NAME, HARNESSES, _state_path, hook_config, main as hook_main
+
+MARKER = "dark_arbor_guard.hook"
+MARKERS = ("dark_arbor_guard.hook", "guard.hook")
+DEFAULT_HARNESSES = ("claude", "codex")  # "all"; Antigravity refused (see below), legacy gemini opt-in
+
+ANTIGRAVITY_REFUSAL = (
+    "Antigravity is not installed: in Antigravity 2.40 every PreToolUse hook must return a decision "
+    "(allow|deny|ask|force_ask|deny_unless_prior_grant) and there is no neutral answer. A reply without one "
+    "was treated as a deny and blocked every tool call, and 'allow' auto-approves past the user's review settings."
+)
+
+
+def _load(path: Path) -> dict[str, Any]:
+    """Read a hook config, refusing anything we would have to coerce (never rewrite a file we don't understand)."""
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8") or "{}")
+    except ValueError as exc:
+        raise ValueError(f"{path}: not valid JSON ({exc}); fix or move it, then retry") from None
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected a JSON object at the top level")
+    hooks = data.get("hooks", {})
+    if not isinstance(hooks, dict) or not all(isinstance(v, list) for v in hooks.values()):
+        raise ValueError(f"{path}: expected \"hooks\" to map event names to lists")
+    return data
+
+
+def _save(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def _without_ours(groups: list[Any]) -> list[Any]:
+    """Drop only our handlers; keep the user's handlers even when they share a matcher group with ours."""
+    out = []
+    for g in groups:
+        handlers = g.get("hooks") if isinstance(g, dict) else None
+        if isinstance(handlers, list):
+            kept = [h for h in handlers if not any(m in json.dumps(h) for m in MARKERS)]
+            if kept or not handlers:
+                out.append({**g, "hooks": kept})
+        elif not any(m in json.dumps(g) for m in MARKERS):
+            out.append(g)
+    return out
+
+
+def _remove_legacy_codex_line(config_path: Path, *, dry_run: bool) -> int:
+    """Earlier installers wrote a `pre_tool_hook` line to config.toml, which Codex ignores."""
+    if not config_path.is_file():
+        return 0
+    lines = config_path.read_text(encoding="utf-8").splitlines()
+    kept = [ln for ln in lines if not any(m in ln for m in MARKERS) and not ln.strip().startswith("# dark-arbor-guard")]
+    if len(kept) != len(lines) and not dry_run:
+        config_path.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+    return len(lines) - len(kept)
+
+
+def install_harnesses(
+    harnesses: list[str],
+    *,
+    backend: str = "cascade",
+    mode: str = "enforce",
+    max_strikes: int = 3,
+    home: Path | None = None,
+    dry_run: bool = False,
+) -> list[dict[str, Any]]:
+    root = home or Path.home()
+    if "antigravity" in harnesses:
+        raise ValueError(ANTIGRAVITY_REFUSAL)
+    # Phase 1: read and validate every file, so one bad file leaves nothing half-installed.
+    planned = []
+    for h in harnesses:
+        cfg = hook_config(h, backend=backend, mode=mode, max_strikes=max_strikes)
+        path = root / cfg["path"]
+        data = _load(path)
+        hooks = data.setdefault("hooks", {})
+        for event, entries in cfg["events"].items():
+            hooks[event] = _without_ours(hooks.get(event, [])) + entries
+        planned.append((h, path, data, cfg))
+    out: list[dict[str, Any]] = []
+    for h, path, data, cfg in planned:
+        if not dry_run:
+            _save(path, data)
+        res = {"harness": h, "path": str(path), "events": sorted(cfg["events"]), "dry_run": dry_run}
+        if h == "codex":
+            res["legacy_lines_removed"] = _remove_legacy_codex_line(root / ".codex" / "config.toml", dry_run=dry_run)
+            res["next_step"] = "Open Codex and approve the Dark Arbor hooks with /hooks (Codex skips untrusted hooks)."
+        out.append(res)
+    return out
+
+
+def uninstall_harnesses(harnesses: list[str], *, home: Path | None = None, dry_run: bool = False) -> list[dict[str, Any]]:
+    root = home or Path.home()
+    out: list[dict[str, Any]] = []
+    for h in harnesses:
+        path = root / hook_config(h)["path"]
+        removed = 0
+        if h == "antigravity":  # clean up an entry from a pre-release install
+            data = json.loads(path.read_text(encoding="utf-8") or "{}") if path.is_file() else {}
+            removed = int(isinstance(data, dict) and data.pop(ANTIGRAVITY_HOOK_NAME, None) is not None)
+        else:
+            data = _load(path)
+            hooks = data.get("hooks", {})
+            for event, groups in hooks.items():
+                kept = _without_ours(groups)
+                removed += sum(json.dumps(groups).count(m) - json.dumps(kept).count(m) for m in MARKERS)
+                hooks[event] = kept
+        if removed and not dry_run:
+            _save(path, data)
+        res = {"harness": h, "path": str(path), "removed": removed, "dry_run": dry_run}
+        if h == "codex":
+            res["legacy_lines_removed"] = _remove_legacy_codex_line(root / ".codex" / "config.toml", dry_run=dry_run)
+        if removed:
+            res["next_step"] = "Restart any open coding-agent sessions/apps so hook removal takes effect."
+        out.append(res)
+    return out
+
+
+def _last_calls() -> dict[str, float]:
+    """Latest audit timestamp per harness: 'installed' is not 'running' (Codex skips unapproved hooks)."""
+    last: dict[str, float] = {}
+    audit_path = _state_path() / "audit.jsonl"
+    if audit_path.is_file():
+        for ln in audit_path.read_text(encoding="utf-8").splitlines():
+            try:
+                row = json.loads(ln)
+            except ValueError:
+                continue
+            h = row.get("harness", "claude")  # rows before the harness field were Claude-only
+            last[h] = max(last.get(h, 0.0), float(row.get("ts", 0.0)))
+    return last
+
+
+def guard_status(home: Path | None = None) -> dict[str, Any]:
+    root = home or Path.home()
+    last = _last_calls()
+    harnesses: dict[str, Any] = {}
+    for h in HARNESSES:
+        path = root / hook_config(h)["path"]
+        text = path.read_text(encoding="utf-8", errors="ignore") if path.is_file() else ""
+        m = re.search(r"dark_arbor_guard\.hook[^\"]*--mode (\w+)", text)
+        harnesses[h] = {"installed": MARKER in text, "mode": m.group(1) if m else None, "last_call": last.get(h)}
+    audit_path = _state_path() / "audit.jsonl"
+    recent = 0
+    if audit_path.is_file():
+        recent = sum(1 for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip())
+    url = server.local_url()
+    return {
+        "installed": {h: v["installed"] for h, v in harnesses.items()},
+        "harnesses": harnesses,
+        "api_key_set": bool(os.environ.get("TRELIS_API_KEY")),
+        "local_url": url,
+        "local_server": "live" if server.server_is_live(url) else "unreachable",
+        "server_agent_installed": server.server_agent_installed(root),
+        "audit_events": recent,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="dark-arbor-guard", description="Install and manage Dark Arbor Guard hooks.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_inst = sub.add_parser("install", help="Install pre-execution guard hooks.")
+    p_inst.add_argument("--harness", choices=(*HARNESSES, "all"), default="all")
+    p_inst.add_argument("--backend", choices=("local", "api", "cascade"), default="cascade")
+    p_inst.add_argument("--mode", choices=("enforce", "shadow"), default="enforce")
+    p_inst.add_argument("--max-strikes", type=int, default=3)
+    p_inst.add_argument("--model", type=Path, help="Local GGUF: also keep llama-server alive via launchd (macOS).")
+    p_inst.add_argument("--dry-run", action="store_true")
+
+    p_un = sub.add_parser("uninstall", help="Remove Dark Arbor Guard hooks.")
+    p_un.add_argument("--harness", choices=(*HARNESSES, "all"), default="all")
+    p_un.add_argument("--dry-run", action="store_true")
+
+    sub.add_parser("status", help="Show installed hooks, local server liveness and audit event count.")
+
+    p_srv = sub.add_parser("server", help="Manage the launchd-supervised local llama-server (macOS).")
+    p_srv.add_argument("action", choices=("install", "uninstall"))
+    p_srv.add_argument("--model", type=Path)
+    p_srv.add_argument("--dry-run", action="store_true")
+
+    p_hk = sub.add_parser("hook", help="Run hook directly (stdin -> stdout).")
+    p_hk.add_argument("hook_args", nargs=argparse.REMAINDER)
+
+    args = ap.parse_args(argv)
+    if args.cmd == "hook":
+        return hook_main(args.hook_args)
+    if args.cmd == "status":
+        print(json.dumps(guard_status(), indent=2, sort_keys=True))
+        return 0
+    if args.cmd == "server":
+        if args.action == "uninstall":
+            res: Any = server.uninstall_server(dry_run=args.dry_run)
+        elif not args.model:
+            ap.error("server install needs --model PATH.gguf")
+        else:
+            try:
+                res = server.install_server(args.model, dry_run=args.dry_run)
+            except (FileNotFoundError, RuntimeError) as exc:
+                ap.exit(1, f"error: {exc}\n")
+        print(json.dumps(res, indent=2))
+        return 0
+    if args.harness != "all":
+        targets = [args.harness]
+    else:  # uninstall "all" also cleans the legacy Gemini CLI hook
+        targets = list(DEFAULT_HARNESSES) if args.cmd == "install" else list(HARNESSES)
+    hook_args = dict(backend=args.backend, mode=args.mode, max_strikes=args.max_strikes) if args.cmd == "install" else {}
+    try:
+        if args.cmd == "install":
+            if args.model and args.backend == "api":
+                ap.error("--model only applies to the local and cascade backends")
+            install_harnesses(targets, **hook_args, dry_run=True)  # validate every config file first
+            res = []
+            if args.model:
+                # Bring the server up before writing hooks, so a launchctl failure leaves no half-install.
+                res.append(server.install_server(args.model, dry_run=args.dry_run))
+            res = install_harnesses(targets, **hook_args, dry_run=args.dry_run) + res
+            print(json.dumps(res, indent=2))
+            return 0
+        res = uninstall_harnesses(targets, dry_run=args.dry_run)
+    except (ValueError, FileNotFoundError, RuntimeError) as exc:
+        ap.exit(1, f"error: {exc}\nNothing was changed.\n")
+    if args.harness == "all":
+        res.append(server.uninstall_server(dry_run=args.dry_run))
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

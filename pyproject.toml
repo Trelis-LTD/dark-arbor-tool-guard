@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dark-arbor-guard"
+version = "0.1.0"
+description = "Pre-execution security guard hook and CLI for Claude Code and Codex"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+authors = [{ name = "Trelis Research" }]
+keywords = ["ai-agents", "security", "guardrails", "claude-code", "codex", "tool-use"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://trelis.com"
+Repository = "https://github.com/TrelisResearch/dark-arbor-guard"
+Issues = "https://github.com/TrelisResearch/dark-arbor-guard/issues"
+
+[project.scripts]
+dark-arbor-guard = "dark_arbor_guard.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["dark_arbor_guard"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
