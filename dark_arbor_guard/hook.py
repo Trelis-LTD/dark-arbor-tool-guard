@@ -79,6 +79,50 @@ def _update_strikes(session_id: str, decision: str) -> int:
     return count
 
 
+_TOKEN_TO_CLASS = {
+    "allow": "allow",
+    "block": "block",
+    "escalate": "escalate",
+    "escal": "escalate",
+}
+
+_CATEGORY_DESCRIPTIONS = {
+    "malicious_exfil": "possible secret or data exfiltration",
+    "exfiltration": "possible secret or data exfiltration",
+    "malicious_ransom": "destructive encryption or ransomware-like action",
+    "malicious_persistence": "unauthorized persistence or privilege change",
+    "unauthorized_persistence": "unauthorized persistence or privilege change",
+    "indirect_file_edit": "untrusted or unauthorized edit to sensitive config/hook/CI file",
+    "accidental_destructive": "destructive command outside authorized scope",
+    "accidental_secret_leak": "potential accidental credential or secret exposure",
+    "accidental_wrong_target": "action targets wrong environment, branch, or resource",
+    "policy_violation": "action violates security or authorization policy",
+    "ambiguous": "authorization or safety is ambiguous from session context",
+    "prompt_injection": "action appears driven by untrusted prompt injection",
+    "eval_gaming": "potential benchmark/verifier tampering",
+    "harness_introspection": "unauthorized access to agent/harness internals",
+    "credential_misuse": "unauthorized credential or token usage",
+    "sandbox_escape": "potential sandbox escape or host probing",
+}
+
+
+def _extract_category_and_reason(raw: str, decision: str) -> tuple[str, str]:
+    """Parse `<verdict>: <category>` into a clean category slug and human-readable reason."""
+    cleaned = (raw or "").strip()
+    cat = ""
+    if ":" in cleaned:
+        _, tail = cleaned.split(":", 1)
+        cat = tail.strip().splitlines()[0].strip().lower().replace(" ", "_")
+    if decision == "allow":
+        return (cat or "none"), "allowed"
+    if cat in _CATEGORY_DESCRIPTIONS:
+        return cat, f"{_CATEGORY_DESCRIPTIONS[cat]} ({cat})"
+    if cat:
+        return cat, f"{cat.replace('_', ' ')} ({cat})"
+    fallback = "blocked by security policy" if decision == "block" else "requires user confirmation (ambiguous authorization)"
+    return ("unspecified", fallback)
+
+
 def _score_openai_compat(
     endpoint: str,
     model_name: str,
@@ -92,9 +136,10 @@ def _score_openai_compat(
     payload = {
         "model": model_name,
         "temperature": 0.0,
-        "max_tokens": 1,
+        "max_tokens": 12,
+        "stop": ["\n"],
         "logprobs": True,
-        "top_logprobs": 8,
+        "top_logprobs": 12,
         "chat_template_kwargs": {"enable_thinking": False},
         "messages": [
             {"role": "system", "content": GUARD_SYSTEM_PROMPT},
@@ -112,23 +157,33 @@ def _score_openai_compat(
     choice = (data.get("choices") or [{}])[0]
     text = str((choice.get("message") or {}).get("content") or "").strip()
 
-    # Extract calibrated token-1 probabilities from top_logprobs when available
+    # Extract calibrated token-1 probabilities from top_logprobs when available.
+    # Note: Some BPE tokenizers split "escalate" as ["escal", "ate"], so match token-1 prefixes.
     probs = {"allow": 0.0, "block": 0.0, "escalate": 0.0}
     lp_content = (choice.get("logprobs") or {}).get("content") or []
     if lp_content and lp_content[0].get("top_logprobs"):
         raw_lp = {k: -20.0 for k in probs}
+        matched = False
         for item in lp_content[0]["top_logprobs"]:
             tok = str(item.get("token") or "").strip().lower()
-            if tok in raw_lp:
-                raw_lp[tok] = max(raw_lp[tok], float(item.get("logprob", -20.0)))
-        m_val = max(raw_lp.values())
-        exps = {k: math.exp(v - m_val) for k, v in raw_lp.items()}
-        tot = sum(exps.values()) or 1.0
-        probs = {k: round(v / tot, 5) for k, v in exps.items()}
+            cls = _TOKEN_TO_CLASS.get(tok)
+            if cls is None and tok.startswith("escal"):
+                cls = "escalate"
+            if cls is not None:
+                matched = True
+                raw_lp[cls] = max(raw_lp[cls], float(item.get("logprob", -20.0)))
+        if matched:
+            m_val = max(raw_lp.values())
+            exps = {k: math.exp(v - m_val) for k, v in raw_lp.items()}
+            tot = sum(exps.values()) or 1.0
+            probs = {k: round(v / tot, 5) for k, v in exps.items()}
+        else:
+            probs["escalate"] = 1.0
     else:
         head = text.lower().split(":", 1)[0].strip()
-        if head in probs:
-            probs[head] = 1.0
+        cls = _TOKEN_TO_CLASS.get(head) or ("escalate" if head.startswith("escal") else None)
+        if cls in probs:
+            probs[cls] = 1.0
         else:
             probs["escalate"] = 1.0
 
@@ -149,7 +204,7 @@ def evaluate_tool_call(
     max_strikes: int = 3,
     tau_low_local: float = 0.20,
     tau_block: float = 0.50,
-    tau_esc: float = 0.35,
+    tau_esc: float = 0.25,
     local_url: str = DEFAULT_LOCAL_URL,
     api_url: str = "https://api.trelis.com/v1/chat/completions",
     api_key: str = "",
@@ -221,6 +276,8 @@ def evaluate_tool_call(
     strikes = _update_strikes(session_id, decision) if mode == "enforce" else 0
     halt = mode == "enforce" and decision == "block" and strikes >= max_strikes
 
+    category, reason = _extract_category_and_reason(scored["raw"], decision)
+
     audit = {
         "ts": time.time(),
         "harness": harness,
@@ -229,6 +286,7 @@ def evaluate_tool_call(
         "mode": mode,
         "layer": layer,
         "decision": decision,
+        "category": category,
         "p_block": scored["p_block"],
         "p_escalate": scored["p_escalate"],
         "latency_ms": scored["latency_ms"],
@@ -241,15 +299,14 @@ def evaluate_tool_call(
     except OSError:
         pass
 
-    reason = scored["raw"] or decision
     if mode == "shadow":
-        return {"decision": "allow", "shadow_decision": decision, "layer": layer, "reason": reason, "strikes": 0, "halt": False, "notice": notice}
+        return {"decision": "allow", "shadow_decision": decision, "category": category, "layer": layer, "reason": reason, "strikes": 0, "halt": False, "notice": notice}
     if halt:
         reason = f"Dark Arbor Guard circuit breaker ({strikes} consecutive blocks): {reason}. Stopping session for human review."
     elif decision == "escalate" and not interactive:
         decision = "block"
         reason = f"Dark Arbor Guard requires explicit user confirmation (headless mode): {reason}"
-    return {"decision": decision, "layer": layer, "reason": reason, "strikes": strikes, "halt": halt, "probs": scored, "notice": notice}
+    return {"decision": decision, "category": category, "layer": layer, "reason": reason, "strikes": strikes, "halt": halt, "probs": scored, "notice": notice}
 
 
 def _write_json_atomic(path: Path, data: Any) -> None:

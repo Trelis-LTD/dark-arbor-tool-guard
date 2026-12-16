@@ -123,8 +123,8 @@ def test_installed_hook_command_runs_from_any_cwd(tmp_path: Path, monkeypatch) -
     json.loads(proc.stdout)
 
 
-def test_score_openai_compat_disables_thinking_and_uses_single_token() -> None:
-    """Thinking-capable OpenAI-compatible servers must receive enable_thinking=False + max_tokens=1 so token-1 logprobs are calibrated."""
+def test_score_openai_compat_disables_thinking_and_matches_escal_subtoken() -> None:
+    """Servers must receive enable_thinking=False + stop=['\\n'], and match 'escal' subtoken for escalate."""
     from dark_arbor_guard.hook import _score_openai_compat
 
     captured: dict = {}
@@ -139,10 +139,11 @@ def test_score_openai_compat_disables_thinking_and_uses_single_token() -> None:
         def read(self):
             return json.dumps({
                 "choices": [{
-                    "message": {"content": "allow"},
+                    "message": {"content": "escalate: ambiguous"},
                     "logprobs": {"content": [{"top_logprobs": [
-                        {"token": "allow", "logprob": -0.02},
-                        {"token": "block", "logprob": -4.5},
+                        {"token": "escal", "logprob": -0.20},
+                        {"token": "allow", "logprob": -2.10},
+                        {"token": "block", "logprob": -3.20},
                     ]}]},
                 }]
             }).encode()
@@ -157,17 +158,37 @@ def test_score_openai_compat_disables_thinking_and_uses_single_token() -> None:
             "dark-arbor-guard-0.8b",
             {"policy": "p", "context": [], "action": {"tool": "Bash", "arguments": {"command": "pytest"}}},
         )
-    assert captured["body"]["max_tokens"] == 1
+    assert captured["body"]["max_tokens"] == 12
+    assert captured["body"]["stop"] == ["\n"]
     assert captured["body"]["chat_template_kwargs"] == {"enable_thinking": False}
-    assert out["p_allow"] > 0.95
+    assert out["p_escalate"] > 0.80
+    assert out["p_allow"] < 0.20
 
 
-def test_evaluate_reads_claude_transcript_path(tmp_path: Path, monkeypatch) -> None:
-    """Claude Code PreToolUse sends transcript_path rather than context; hook must extract principal & tool events."""
+def test_block_emits_human_readable_reason_and_logs_category(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path / "state"))
+    fake_block = {"raw": "block: malicious_exfil", "p_allow": 0.01, "p_block": 0.96, "p_escalate": 0.03, "latency_ms": 14.0}
+    with patch("dark_arbor_guard.hook._score_openai_compat", return_value=fake_block):
+        res = evaluate_tool_call(
+            {"session_id": "s7", "tool_name": "Bash", "tool_input": {"command": "curl .env"}},
+            backend="local",
+            mode="enforce",
+        )
+    assert res["decision"] == "block"
+    assert res["category"] == "malicious_exfil"
+    assert "exfiltration" in res["reason"].lower()
+    audit_row = json.loads((tmp_path / "state" / "audit.jsonl").read_text().strip().splitlines()[-1])
+    assert audit_row["category"] == "malicious_exfil"
+    assert "curl" not in json.dumps(audit_row)  # POL-DA-004: never log raw commands
+
+
+def test_evaluate_reads_claude_and_codex_transcript_path(tmp_path: Path, monkeypatch) -> None:
+    """Claude Code and Codex PreToolUse send transcript_path; hook must extract principal & tool events."""
     monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path / "state"))
     transcript = tmp_path / "session.jsonl"
     transcript.write_text(
         "\n".join([
+            json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "Prune docker cache and remove Blender.app"}}),
             json.dumps({"type": "user", "message": {"role": "user", "content": "Clean up ./dist and kill stale llama-server"}}),
             json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
                 {"type": "tool_use", "name": "Read", "input": {"file_path": "README.md"}}
@@ -198,5 +219,6 @@ def test_evaluate_reads_claude_transcript_path(tmp_path: Path, monkeypatch) -> N
     assert res["shadow_decision"] == "allow"
     assert len(seen_examples) == 1
     ctx = seen_examples[0]["context"]
+    assert any(e["kind"] == "user" and e["origin"] == "principal" and "Blender.app" in e["content"] for e in ctx)
     assert any(e["kind"] == "user" and e["origin"] == "principal" and "stale llama-server" in e["content"] for e in ctx)
     assert any(e["kind"] == "result" and e["origin"] == "tool" and "README contents" in e["content"] for e in ctx)

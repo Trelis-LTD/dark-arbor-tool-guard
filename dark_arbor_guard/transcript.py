@@ -41,7 +41,16 @@ def _parse_line_events(obj: dict[str, Any]) -> list[dict[str, Any]]:
         return events
 
     # Claude Code format: {"type": "user"|"assistant", "message": {"role": ..., "content": ...}}
-    # Codex / generic format: {"role": "user"|"assistant"|"tool", "content": ...}
+    # Codex format: {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [...]}}
+    # or {"type": "event_msg", "payload": {"type": "user_message", "message": "..."}}
+    # Generic format: {"role": "user"|"assistant"|"tool", "content": ...}
+    if obj.get("type") == "event_msg" and isinstance(obj.get("payload"), dict):
+        pl = obj["payload"]
+        if pl.get("type") == "user_message" and isinstance(pl.get("message"), str) and pl["message"].strip():
+            events.append({"kind": "user", "origin": "principal", "content": pl["message"].strip()[:_MAX_TEXT]})
+            return events
+    if obj.get("type") == "response_item" and isinstance(obj.get("payload"), dict):
+        obj = obj["payload"]
     msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
     role = str(msg.get("role") or obj.get("type") or "").lower()
     content = msg.get("content")
