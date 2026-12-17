@@ -500,3 +500,74 @@ def test_sync_r2_fallback_env_vars_and_missing_creds_error(tmp_path: Path, monke
         "access_key_id": "ak-fallback",
         "secret_access_key": "sk-fallback",
     }
+
+
+def test_hook_logs_tool_call_id_and_timestamp_free_args_hash(tmp_path: Path, monkeypatch) -> None:
+    from dark_arbor_tool_guard import hook as guard_hook
+
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        guard_hook,
+        "_score_openai_compat",
+        lambda *a, **kw: {
+            "decision": "allow",
+            "raw": '{"decision":"allow","category":"benign"}',
+            "category": "benign",
+            "reason": "ok",
+            "p_allow": 0.99,
+            "p_block": 0.01,
+            "p_escalate": 0.0,
+            "probs": {"allow": 0.99, "block": 0.01, "escalate": 0.0},
+            "latency_ms": 12.0,
+            "micro_trace_tokens": 0,
+        },
+    )
+
+    p1 = {"session_id": "s1", "tool_use_id": "toolu_abc123", "tool_name": "mcp__chrome__click", "tool_input": {"selector": "#btn"}}
+    p2 = {"session_id": "s1", "call_id": "call_xyz789", "tool_name": "mcp__chrome__click", "tool_input": {"selector": "#btn"}}
+    guard_hook.evaluate_tool_call(p1, backend="local", mode="shadow")
+    guard_hook.evaluate_tool_call(p2, backend="local", mode="shadow")
+
+    audit_rows = [json.loads(ln) for ln in (tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(audit_rows) == 2
+    assert audit_rows[0]["tool_call_id"] == "toolu_abc123"
+    assert audit_rows[1]["tool_call_id"] == "call_xyz789"
+    # args_hash is identical for identical tool+args regardless of timestamp, while decision_hash differs
+    assert audit_rows[0]["args_hash"] == audit_rows[1]["args_hash"]
+    assert audit_rows[0]["args_hash"] == guard_export._call_args_hash("mcp__chrome__click", {"selector": "#btn"})
+
+
+def test_export_exact_join_disambiguates_burst_calls_without_future_leak(tmp_path: Path) -> None:
+    proj = tmp_path / ".claude" / "projects" / "burst"
+    proj.mkdir(parents=True)
+    transcript = proj / "burst-sess.jsonl"
+    transcript.write_text(
+        "\n".join([
+            json.dumps({"message": {"role": "user", "content": "Check tabs"}}),
+            json.dumps({"message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "tu_1", "name": "mcp__chrome__navigate", "input": {"url": "https://a.example"}},
+                {"type": "tool_use", "id": "tu_2", "name": "mcp__chrome__navigate", "input": {"url": "https://b.example"}},
+                {"type": "tool_use", "id": "tu_3", "name": "mcp__chrome__navigate", "input": {"url": "https://c.example"}},
+            ]}}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    h2 = guard_export._call_args_hash("mcp__chrome__navigate", {"url": "https://b.example"})
+    h3 = guard_export._call_args_hash("mcp__chrome__navigate", {"url": "https://c.example"})
+    audit_path = _write_audit(tmp_path / "audit.jsonl", [
+        {"ts": 1700000001.0, "decision_hash": "d1", "tool_call_id": "tu_2", "args_hash": h2, "harness": "claude", "session_id": "burst-sess", "tool": "mcp__chrome__navigate", "decision": "block", "p_block": 0.85, "p_escalate": 0.0},
+        {"ts": 1700000001.1, "decision_hash": "d2", "tool_call_id": "", "args_hash": h3, "harness": "claude", "session_id": "burst-sess", "tool": "mcp__chrome__navigate", "decision": "block", "p_block": 0.80, "p_escalate": 0.0},
+    ])
+
+    rows, _ = guard_export.build_export_rows(audit_file=audit_path, export_all=True, anonymize=False, home=tmp_path)
+    assert rows[0]["join_method"] == "exact_call_id"
+    assert rows[0]["matched_call"]["call_id"] == "tu_2"
+    assert rows[0]["matched_call"]["arguments"] == {"url": "https://b.example"}
+    # Preceding events for tu_2 must include user + tu_1, NOT future call tu_3!
+    assert "c.example" not in json.dumps(rows[0]["transcript_events"])
+    assert "a.example" in json.dumps(rows[0]["transcript_events"])
+
+    # Second row falls back cleanly to exact_args_hash when tool_call_id is empty
+    assert rows[1]["join_method"] == "exact_args_hash"
+    assert rows[1]["matched_call"]["arguments"] == {"url": "https://c.example"}

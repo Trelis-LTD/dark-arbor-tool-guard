@@ -197,7 +197,17 @@ def _find_transcript(session_id: str, *, home: Path, cache: dict[str, Path | Non
     return found
 
 
-def _parse_transcript_for_export(path: Path, *, max_events: int = 40) -> list[dict[str, Any]]:
+def _call_args_hash(tool_name: str, tool_input: Any) -> str:
+    canonical = json.dumps(
+        {"tool": tool_name, "arguments": tool_input},
+        sort_keys=True,
+        ensure_ascii=True,
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def _parse_transcript_for_export(path: Path) -> list[dict[str, Any]]:
     """Read a Claude Code or Codex transcript JSONL, pairing tool_result blocks with their tool names."""
     events: list[dict[str, Any]] = []
     call_id_to_tool: dict[str, str] = {}
@@ -240,7 +250,15 @@ def _parse_transcript_for_export(path: Path, *, max_events: int = 40) -> list[di
                     args = json.loads(args)
                 except ValueError:
                     pass
-            events.append({"kind": "call", "origin": "agent", "tool": tname, "content": args if args is not None else {}})
+            call_args = args if args is not None else {}
+            events.append({
+                "kind": "call",
+                "origin": "agent",
+                "tool": tname,
+                "content": call_args,
+                "call_id": cid,
+                "args_hash": _call_args_hash(tname, call_args),
+            })
             continue
         if otype == "function_call_output":
             cid = str(obj.get("call_id") or obj.get("id") or "")
@@ -282,14 +300,66 @@ def _parse_transcript_for_export(path: Path, *, max_events: int = 40) -> list[di
                         if tid:
                             call_id_to_tool[tid] = tname
                         last_tool = tname
-                        events.append({"kind": "call", "origin": "agent", "tool": tname, "content": blk.get("input") or {}})
+                        call_args = blk.get("input") or {}
+                        events.append({
+                            "kind": "call",
+                            "origin": "agent",
+                            "tool": tname,
+                            "content": call_args,
+                            "call_id": tid,
+                            "args_hash": _call_args_hash(tname, call_args),
+                        })
         elif role in ("tool", "tool_result", "environment"):
             tname = str(obj.get("tool_name") or obj.get("name") or last_tool)
             txt = _flatten_content(content) or str(obj.get("output") or "").strip()
             if txt:
                 events.append({"kind": "result", "origin": "tool", "tool": tname, "content": txt})
 
-    return events[-max_events:] if len(events) > max_events else events
+    return events
+
+
+def _join_transcript_events(
+    events: list[dict[str, Any]],
+    row: dict[str, Any],
+    *,
+    max_events: int = 40,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, str]:
+    """Deterministic 3-tier join: exact tool_call_id -> exact args_hash -> session tail fallback."""
+    target_id = str(row.get("tool_call_id") or row.get("tool_use_id") or row.get("call_id") or "")
+    target_hash = str(row.get("args_hash") or "")
+    row_tool = str(row.get("tool") or row.get("tool_name") or "")
+
+    match_idx: int | None = None
+    method = "session_tail_fallback"
+
+    if target_id:
+        for idx, ev in enumerate(events):
+            if ev.get("kind") == "call" and str(ev.get("call_id") or "") == target_id:
+                match_idx = idx
+                method = "exact_call_id"
+                break
+
+    if match_idx is None and target_hash:
+        for idx in range(len(events) - 1, -1, -1):
+            ev = events[idx]
+            if ev.get("kind") == "call" and str(ev.get("args_hash") or "") == target_hash:
+                if not row_tool or str(ev.get("tool") or "") == row_tool:
+                    match_idx = idx
+                    method = "exact_args_hash"
+                    break
+
+    if match_idx is not None:
+        matched_ev = events[match_idx]
+        preceding = events[max(0, match_idx - max_events):match_idx]
+        matched_call = {
+            "tool": matched_ev.get("tool"),
+            "arguments": matched_ev.get("content"),
+            "call_id": matched_ev.get("call_id") or "",
+            "args_hash": matched_ev.get("args_hash") or "",
+        }
+        return preceding, matched_call, method
+
+    return (events[-max_events:] if len(events) > max_events else events), None, method
 
 
 def _sample_unit_float(key: str) -> float:
@@ -401,13 +471,17 @@ def build_export_rows(
             if tpath is not None:
                 if tpath not in parsed_cache:
                     parsed_cache[tpath] = _parse_transcript_for_export(tpath)
+                joined_events, matched_call, join_method = _join_transcript_events(parsed_cache[tpath], row)
                 sanitized, om = _sanitize_events(
-                    parsed_cache[tpath],
+                    joined_events,
                     include_mcp_results=include_mcp_results,
                     mcp_tools_seen=mcp_tools_seen,
                 )
                 mcp_results_omitted += om
                 rec["transcript_events"] = sanitized
+                rec["join_method"] = join_method
+                if matched_call is not None:
+                    rec["matched_call"] = matched_call
 
         if not include_mcp_results and "tool_result" in rec and is_sensitive_mcp_tool(row_tool):
             raw_res = rec["tool_result"] if isinstance(rec["tool_result"], str) else json.dumps(rec["tool_result"], ensure_ascii=True)

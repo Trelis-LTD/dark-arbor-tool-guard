@@ -163,13 +163,22 @@ class MCPGuardProxy:
         with self._ctx_lock:
             return list(self._context)
 
-    def _score_call(self, tool_name: str, tool_args: Any, context: list[dict[str, Any]]) -> dict[str, Any]:
-        payload = {
+    def _score_call(
+        self,
+        tool_name: str,
+        tool_args: Any,
+        context: list[dict[str, Any]],
+        *,
+        call_id: str = "",
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
             "session_id": self.session_id,
             "tool_name": f"mcp__{self.server_name}__{tool_name}",
             "tool_input": tool_args if tool_args is not None else {},
             "context": context,
         }
+        if call_id:
+            payload["tool_use_id"] = call_id
         extra_audit = {"server_name": self.server_name, "tool_name": tool_name}
         return evaluate_tool_call(
             payload,
@@ -189,9 +198,9 @@ class MCPGuardProxy:
             if item is None:
                 self._shadow_q.task_done()
                 return
-            tool_name, tool_args, ctx = item
+            tool_name, tool_args, ctx, call_id = item
             try:
-                self._score_call(tool_name, tool_args, ctx)
+                self._score_call(tool_name, tool_args, ctx, call_id=call_id)
             except Exception as exc:  # fail open silently to stderr, never disturb JSON-RPC stdout
                 print(f"[dark-arbor mcp-proxy] shadow guard error: {exc}", file=sys.stderr, flush=True)
             finally:
@@ -254,15 +263,17 @@ class MCPGuardProxy:
                 "tool": f"mcp__{self.server_name}__{tool_name}",
                 "content": tool_args,
             })
+            call_id = str(msg["id"]) if "id" in msg and msg["id"] is not None else ""
             if "id" in msg:
                 with self._ctx_lock:
                     self._pending_calls[json.dumps(msg["id"], sort_keys=True)] = tool_name
-            self._shadow_q.put_nowait((tool_name, tool_args, ctx_snapshot))
+            self._shadow_q.put_nowait((tool_name, tool_args, ctx_snapshot, call_id))
             return None
 
         # Enforce mode: score synchronously before forwarding; fail open on backend/guard errors.
+        call_id = str(msg["id"]) if "id" in msg and msg["id"] is not None else ""
         try:
-            res = self._score_call(tool_name, tool_args, ctx_snapshot)
+            res = self._score_call(tool_name, tool_args, ctx_snapshot, call_id=call_id)
         except Exception as exc:
             print(f"[dark-arbor mcp-proxy] enforce guard error (failing open): {exc}", file=sys.stderr, flush=True)
             res = {"decision": "allow", "layer": "proxy_error"}

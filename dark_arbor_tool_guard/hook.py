@@ -210,6 +210,17 @@ def _detect_revert_cue(context: list[dict[str, Any]]) -> bool:
     return any(_REVERT_CUE_RE.search(txt) is not None for txt in principal_texts[-2:])
 
 
+def _args_hash(tool_name: str, tool_input: Any) -> str:
+    """Deterministic hash of tool + arguments only (no timestamp) for exact transcript joining & dedup."""
+    canonical = json.dumps(
+        {"tool": tool_name, "arguments": tool_input},
+        sort_keys=True,
+        ensure_ascii=True,
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
 def _decision_hash(tool_name: str, tool_input: Any, ts: float) -> str:
     canonical = json.dumps(
         {"tool": tool_name, "arguments": tool_input, "ts": ts},
@@ -310,6 +321,13 @@ def evaluate_tool_call(
     call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
     tool_name = str(payload.get("tool_name") or payload.get("tool") or call.get("name") or "unknown")
     tool_input = payload.get("tool_input") or payload.get("arguments") or call.get("args") or {}
+    tool_call_id = str(
+        payload.get("tool_use_id")
+        or payload.get("call_id")
+        or payload.get("tool_call_id")
+        or call.get("id")
+        or ""
+    )
     session_id = str(payload.get("session_id") or payload.get("conversationId") or "default")
     context = payload.get("context") or []
     transcript_path = payload.get("transcript_path") or payload.get("transcriptPath")
@@ -453,6 +471,8 @@ def evaluate_tool_call(
     audit_raw: dict[str, Any] = {
         "ts": ts,
         "decision_hash": _decision_hash(tool_name, tool_input, ts),
+        "args_hash": _args_hash(tool_name, tool_input),
+        "tool_call_id": tool_call_id,
         "prompt_version": PROMPT_VERSION,
         "model_pin": model_pin,
         "harness": harness,
