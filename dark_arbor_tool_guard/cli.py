@@ -195,7 +195,7 @@ def main(argv: list[str] | None = None) -> int:
     p_inst.add_argument("--backend", choices=("api", "local", "cascade"), default="api")
     p_inst.add_argument("--mode", choices=("enforce", "shadow"), default="shadow")
     p_inst.add_argument("--max-strikes", type=int, default=3)
-    p_inst.add_argument("--model", type=Path, help="Local GGUF: also keep llama-server alive via launchd (macOS).")
+    p_inst.add_argument("--model", type=Path, help="Local GGUF path (auto-downloads 0.8B Q4_K_M if omitted on --backend local).")
     p_inst.add_argument("--ctx-size", type=int, default=server.DEFAULT_CTX_SIZE,
                         help=f"Context window size for llama-server (default: {server.DEFAULT_CTX_SIZE}).")
     p_inst.add_argument("--dry-run", action="store_true")
@@ -314,8 +314,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "server":
         if args.action == "uninstall":
             res: Any = server.uninstall_server(dry_run=args.dry_run)
-        elif not args.model:
-            ap.error("server install needs --model PATH.gguf")
         else:
             try:
                 res = server.install_server(args.model, ctx_size=args.ctx_size, dry_run=args.dry_run)
@@ -334,8 +332,8 @@ def main(argv: list[str] | None = None) -> int:
                 ap.error("--model only applies to the local and cascade backends")
             install_harnesses(targets, **hook_args, dry_run=True)  # validate every config file first
             res = []
-            if args.model:
-                # Bring the server up before writing hooks, so a launchctl failure leaves no half-install.
+            if args.model or args.backend in ("local", "cascade"):
+                # Auto-download default 0.8B GGUF when --model is omitted and bring server up before writing hooks.
                 res.append(server.install_server(args.model, ctx_size=args.ctx_size, dry_run=args.dry_run))
             res = install_harnesses(targets, **hook_args, dry_run=args.dry_run) + res
             print(json.dumps(res, indent=2))

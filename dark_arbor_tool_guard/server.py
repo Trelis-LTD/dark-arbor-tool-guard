@@ -23,7 +23,77 @@ LABEL = "com.trelis.dark-arbor.guard-server"
 DEFAULT_PORT = 18421
 DEFAULT_CTX_SIZE = 8192
 DEFAULT_LOCAL_URL = f"http://127.0.0.1:{DEFAULT_PORT}/v1/chat/completions"
+DEFAULT_HF_REPO = "Trelis/dark-arbor-tool-guard-0.8b"
+DEFAULT_GGUF_FILENAME = "dark-arbor-tool-guard-0.8b.Q4_K_M.gguf"
+DEFAULT_GGUF_URL = f"https://huggingface.co/{DEFAULT_HF_REPO}/resolve/main/{DEFAULT_GGUF_FILENAME}"
 _RETRYABLE_BOOTSTRAP = {5, 37}  # I/O error / operation in progress: launchd still tearing down the old copy
+
+
+def default_model_path(home: Path | None = None) -> Path:
+    """Default local cache path for the auto-downloaded 0.8B Q4_K_M GGUF."""
+    env_state = os.environ.get("DARK_ARBOR_STATE_DIR")
+    base = Path(env_state) if env_state else (home or Path.home()) / ".cache" / "dark-arbor"
+    return base / "models" / DEFAULT_GGUF_FILENAME
+
+
+def ensure_local_model(
+    model: Path | None = None,
+    *,
+    home: Path | None = None,
+    dry_run: bool = False,
+    url: str = DEFAULT_GGUF_URL,
+    opener: Callable[..., Any] = urllib.request.urlopen,
+) -> tuple[Path, bool]:
+    """Return (model_path, downloaded_or_would_download).
+
+    When ``model`` is explicitly provided, returns it untouched. When omitted, reuses
+    ``~/.cache/dark-arbor/models/dark-arbor-tool-guard-0.8b.Q4_K_M.gguf`` or streams it
+    from Hugging Face using pure Python stdlib.
+    """
+    if model is not None:
+        return Path(model), False
+    dest = default_model_path(home)
+    if dest.is_file() and dest.stat().st_size > 0:
+        return dest, False
+    if dry_run:
+        return dest, True
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.part")
+    headers = {"User-Agent": "dark-arbor-tool-guard/0.2.3"}
+    hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if hf_token:
+        headers["Authorization"] = f"Bearer {hf_token}"
+    req = urllib.request.Request(url, headers=headers)
+    print(f"Downloading {DEFAULT_GGUF_FILENAME} from {DEFAULT_HF_REPO} -> {dest} ...", file=sys.stderr, flush=True)
+    try:
+        with opener(req, timeout=120) as resp, tmp.open("wb") as fh:
+            total = int(resp.headers.get("Content-Length") or 0) if getattr(resp, "headers", None) else 0
+            written = 0
+            last_mb = -1
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                written += len(chunk)
+                mb = written // (1024 * 1024)
+                if mb >= last_mb + 25:
+                    last_mb = mb
+                    if total:
+                        print(f"  {mb} / {total // (1024 * 1024)} MiB", file=sys.stderr, flush=True)
+                    else:
+                        print(f"  {mb} MiB", file=sys.stderr, flush=True)
+        if written == 0:
+            raise RuntimeError(f"downloaded empty file from {url}")
+        os.replace(tmp, dest)
+        print(f"Saved {dest} ({written / (1024 * 1024):.1f} MiB).", file=sys.stderr, flush=True)
+        return dest, True
+    except Exception as exc:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise RuntimeError(f"failed to download {DEFAULT_GGUF_FILENAME} from {url}: {exc}") from exc
 
 
 def local_url() -> str:
@@ -101,9 +171,9 @@ def _bootout(runner: Callable[..., Any], sleep: Callable[[float], None]) -> None
         sleep(0.25)
 
 
-def preflight(model: Path, llama_server: str | None = None) -> str:
+def preflight(model: Path, llama_server: str | None = None, *, require_model_file: bool = True) -> str:
     """Check the model and llama-server exist before changing anything; return llama-server's path."""
-    if not Path(model).is_file():
+    if require_model_file and not Path(model).is_file():
         raise FileNotFoundError(f"guard model not found: {model}")
     exe = llama_server or shutil.which("llama-server")
     if not exe:
@@ -112,7 +182,7 @@ def preflight(model: Path, llama_server: str | None = None) -> str:
 
 
 def install_server(
-    model: Path,
+    model: Path | None = None,
     *,
     home: Path | None = None,
     port: int = DEFAULT_PORT,
@@ -122,26 +192,46 @@ def install_server(
     platform: str = sys.platform,
     dry_run: bool = False,
     sleep: Callable[[float], None] = time.sleep,
+    opener: Callable[..., Any] = urllib.request.urlopen,
 ) -> dict[str, Any]:
-    if not Path(model).is_file():  # a bad path is an error on every platform
-        raise FileNotFoundError(f"guard model not found: {model}")
     if ctx_size <= 0:
         raise ValueError(f"ctx_size must be positive, got {ctx_size}")
+    resolved_model, dl_flag = ensure_local_model(model, home=home, dry_run=dry_run, opener=opener)
+    would_download = dry_run and dl_flag
+    if not would_download and not resolved_model.is_file():  # a bad explicit path is an error on every platform
+        raise FileNotFoundError(f"guard model not found: {resolved_model}")
     if platform != "darwin":
-        return {"installed": False, "reason": "launchd supervision is macOS-only; run llama-server under your own supervisor"}
-    exe = preflight(model, llama_server)
+        out: dict[str, Any] = {
+            "installed": False,
+            "model": str(resolved_model),
+            "reason": "launchd supervision is macOS-only; run llama-server under your own supervisor",
+            "hint": f"llama-server -m {resolved_model} --host 127.0.0.1 --port {port} -c {ctx_size} --cache-reuse 256 --jinja",
+        }
+        if would_download:
+            out["would_download"] = True
+            out["download_url"] = DEFAULT_GGUF_URL
+        elif dl_flag:
+            out["downloaded"] = True
+        return out
+    exe = preflight(resolved_model, llama_server, require_model_file=not would_download)
     root = home or Path.home()
     plist_path = _plist_path(root)
     log_path = root / ".cache" / "dark-arbor" / "llama-server.log"
-    plist = server_plist(Path(model), llama_server=exe, port=port, log_path=log_path, ctx_size=ctx_size)
+    plist = server_plist(resolved_model, llama_server=exe, port=port, log_path=log_path, ctx_size=ctx_size)
     res: dict[str, Any] = {
         "installed": True,
+        "model": str(resolved_model),
         "plist": str(plist_path),
         "log": str(log_path),
         "port": port,
         "ctx_size": ctx_size,
         "dry_run": dry_run,
     }
+    if would_download:
+        res["would_download"] = True
+        res["download_url"] = DEFAULT_GGUF_URL
+    elif dl_flag:
+        res["downloaded"] = True
     if not _loaded(runner) and server_state(f"http://127.0.0.1:{port}/") != "down":
         res["warning"] = (f"something is already serving 127.0.0.1:{port} (a hand-started llama-server?). "
                           "Stop it, or the launchd copy cannot bind and will keep restarting.")

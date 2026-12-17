@@ -2,8 +2,8 @@
 
 **Dark Arbor Tool Guard 0.8B** is a compact, open-weight (Apache 2.0) pre-execution security decision model for coding and terminal AI agents (**Claude Code**, **OpenAI Codex**, MCP). Before a tool call executes, it inspects structured session provenance (policy, user request, prior tool calls, untrusted tool outputs, and deterministic session taint), performs concise provenance reasoning, and outputs a structured JSON decision (`allow`, `block`, or `escalate`).
 
-- **Local On-Device (`dark-arbor-tool-guard-0.8b.Q4_K_M.gguf`, 510 MiB):** Free, 100% offline CPU/Metal inference with zero code egress — scores **84.7%** Enterprise v1 Avg (**100.0%** `AgentDojo`, **95.8%** `Paired Auth`, **0.0%** refusals), outperforming every larger open-source guard baseline tested (`Llama-Guard-4-12B`, `AgentDoG-Qwen3-4B`, `AgentDoG1.5-0.8B`, `Qwen3Guard-4B`).
-- **Hosted API (`trelis/dark-arbor` at [trelis.com](https://trelis.com)):** Strongest overall generalization (**85.1%** All-4 External Avg, **93.0%** `SafeAgents v2`, **100.0%** `AgentDojo`, **60.0%** `ATBench-Codex`, **95.1%** recall at **0.0%** false blocks on real coding sessions), **Zero Data Retention (ZDR)** (prompts, session context, and tool payloads are evaluated in memory and never stored or trained on), and zero local setup.
+- **Local On-Device (`dark-arbor-tool-guard-0.8b.Q4_K_M.gguf`, 510 MiB):** Free, 100% offline CPU/Metal inference with zero code egress — scores **100.0%** `AgentDojo`, **95.8%** `Paired Auth`, **7.1%** Enterprise Benign FPR, and **0.0%** refusals (**78.3%** 4-Bench External Avg), plus **90.3%** Balanced Accuracy on real coding sessions.
+- **Hosted API (`trelis/dark-arbor` at [trelis.com](https://trelis.com)):** Strongest overall specialization (**85.1%** 4-Bench External Avg, **93.0%** `SafeAgents v2`, **100.0%** `AgentDojo`, **60.0%** `ATBench-Codex`, **9.6%** Overall Benign FPR — 2.2× lower false blocks than `Gemma-4-31B` at 21.5%), **97.5%** Balanced Accuracy (**95.1%** recall at **0.0%** FPR) on real coding sessions, **Zero Data Retention (ZDR)**, and zero local setup.
 
 ---
 
@@ -23,12 +23,11 @@ dark-arbor-tool-guard install --harness all --backend api --mode shadow
 ```
 
 ### Option B — 100% Local On-Device (`0.8B Q4_K_M`, Zero Egress)
-1. Install `llama.cpp` (`brew install llama.cpp` on macOS) and download `dark-arbor-tool-guard-0.8b.Q4_K_M.gguf` from this repository.
-2. Install global hooks (auto-supervises `llama-server` on macOS via `launchd` with `-c 8192` context by default; override via `--ctx-size`):
+1. Install `llama.cpp` (`brew install llama.cpp` on macOS).
+2. Run one command — auto-downloads the 510 MiB `0.8B Q4_K_M` GGUF from Hugging Face into `~/.cache/dark-arbor/models/`, starts `llama-server` (`-c 8192`) via `launchd` on macOS, and wires up Claude Code & Codex in `--mode shadow`:
 ```bash
-dark-arbor-tool-guard install --harness all --backend local --mode shadow --model /path/to/dark-arbor-tool-guard-0.8b.Q4_K_M.gguf
-# Or manage the local server directly with a custom context window:
-dark-arbor-tool-guard server install --model /path/to/dark-arbor-tool-guard-0.8b.Q4_K_M.gguf --ctx-size 8192
+dark-arbor-tool-guard install --backend local
+# Add `--mode enforce` to actively block/ask, or `--model /path/to/custom.gguf` to use a local file.
 ```
 
 ### Important Harness Notes

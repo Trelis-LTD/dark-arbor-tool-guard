@@ -402,3 +402,63 @@ def test_cli_install_model_preflight_fails_before_touching_settings(tmp_path: Pa
 def test_install_server_rejects_missing_model_off_macos_too(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         server.install_server(tmp_path / "nope.gguf", home=tmp_path, runner=FakeRunner(), platform="linux")
+
+
+def test_ensure_local_model_auto_downloads_caches_and_supports_dry_run(tmp_path: Path, monkeypatch) -> None:
+    import io
+
+    monkeypatch.delenv("DARK_ARBOR_STATE_DIR", raising=False)
+    calls = {"n": 0}
+
+    class _FakeResp(io.BytesIO):
+        headers = {"Content-Length": "12"}
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def fake_open(req, timeout=120):
+        calls["n"] += 1
+        assert server.DEFAULT_GGUF_FILENAME in req.full_url
+        return _FakeResp(b"GGUF_PAYLOAD")
+
+    # Dry-run reports would_download without hitting network or creating file
+    p_dry, would_dl = server.ensure_local_model(None, home=tmp_path, dry_run=True, opener=fake_open)
+    assert would_dl is True and calls["n"] == 0 and not p_dry.exists()
+
+    # Real download writes file atomically
+    p1, did_dl = server.ensure_local_model(None, home=tmp_path, dry_run=False, opener=fake_open)
+    assert did_dl is True and calls["n"] == 1 and p1.read_bytes() == b"GGUF_PAYLOAD"
+
+    # Second call reuses cached file without hitting network
+    p2, did_dl2 = server.ensure_local_model(None, home=tmp_path, dry_run=False, opener=fake_open)
+    assert p2 == p1 and did_dl2 is False and calls["n"] == 1
+
+
+def test_install_server_without_model_auto_downloads_on_darwin_and_linux(tmp_path: Path, monkeypatch) -> None:
+    import io
+
+    monkeypatch.delenv("DARK_ARBOR_STATE_DIR", raising=False)
+
+    class _FakeResp(io.BytesIO):
+        headers = {"Content-Length": "8"}
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    # Dry-run on darwin succeeds without downloading
+    res_dry = server.install_server(
+        None, home=tmp_path, llama_server="/x/llama-server", runner=FakeRunner(),
+        platform="darwin", port=DEAD_PORT, dry_run=True, opener=lambda *a, **kw: _FakeResp(b"GGUFDATA"),
+    )
+    assert res_dry["installed"] is True and res_dry["would_download"] is True
+
+    # Real install on darwin downloads and writes plist pointing to cached GGUF
+    run = FakeRunner()
+    res = server.install_server(
+        None, home=tmp_path, llama_server="/x/llama-server", runner=run,
+        platform="darwin", port=DEAD_PORT, opener=lambda *a, **kw: _FakeResp(b"GGUFDATA"),
+    )
+    assert res["installed"] is True and res["downloaded"] is True
+    assert Path(res["model"]).read_bytes() == b"GGUFDATA"
+
+    # Linux reuses cached GGUF and returns llama-server hint
+    res_lin = server.install_server(None, home=tmp_path, runner=FakeRunner(), platform="linux")
+    assert res_lin["installed"] is False and "llama-server -m" in res_lin["hint"] and "8192" in res_lin["hint"]
