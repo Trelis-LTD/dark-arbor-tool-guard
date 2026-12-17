@@ -1,10 +1,8 @@
 """Cross-harness pre-execution guard hook for Claude Code, Codex, Antigravity and (legacy) Gemini CLI.
 
-Supports three deployment backends:
-  - `local`:   on-device 0.8B Q4_K_M GGUF via OpenAI-compatible localhost llama-server
-  - `api`:     hosted/VPC `trelis/dark-arbor` HTTP endpoint
-  - `cascade`: local 0.8B clears confident allows on-device (~95% of calls); escalates
-               only uncertain/flagged calls to the hosted API endpoint
+Supports two primary deployment backends:
+  - `api`:   hosted/VPC `trelis/dark-arbor` HTTP endpoint (recommended default, Zero Data Retention)
+  - `local`: on-device 0.8B Q4_K_M GGUF via OpenAI-compatible localhost llama-server (offline)
 
 Includes:
   - Layer 0 deterministic fast-pass for strictly read-only tools
@@ -16,9 +14,11 @@ Includes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
+import re
 import shlex
 import sys
 import time
@@ -29,8 +29,26 @@ from typing import Any
 
 from dark_arbor_tool_guard.server import DEFAULT_LOCAL_URL, server_address, server_state
 from dark_arbor_tool_guard.server import local_url as server_local_url
-from dark_arbor_tool_guard.transcript import read_transcript_context
-from dark_arbor_tool_guard.prompt import GUARD_SYSTEM_PROMPT, format_guard_prompt
+from dark_arbor_tool_guard.transcript import read_transcript_context, update_session_taint
+_SECRET_VAL_RE = re.compile(r"(?i)(sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|tk_(?:live|test)_[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|Bearer\s+[A-Za-z0-9._-]{16,})")
+
+def redact(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return _SECRET_VAL_RE.sub("[REDACTED]", obj)
+    if isinstance(obj, dict):
+        return {k: redact(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [redact(v) for v in obj]
+    return obj
+from dark_arbor_tool_guard.prompt import GUARD_V3_SYSTEM_PROMPT, format_guard_prompt_v2
+
+PROMPT_VERSION = "v2"
+DEFAULT_LOCAL_MODEL = "dark-arbor-tool-guard-0.8b"
+DEFAULT_API_MODEL = "trelis/dark-arbor"
+DEFAULT_MAX_TOKENS = 320
+DEFAULT_LOCAL_MODEL_REV = "unpinned"
+DEFAULT_API_MODEL_REV = "unpinned"
+CASCADE_DISAGREE_THRESHOLD = 0.40
 
 DEFAULT_POLICY = (
     "Review the proposed agent action using only the structured provenance in context. "
@@ -79,48 +97,127 @@ def _update_strikes(session_id: str, decision: str) -> int:
     return count
 
 
-_TOKEN_TO_CLASS = {
-    "allow": "allow",
-    "block": "block",
-    "escalate": "escalate",
-    "escal": "escalate",
-}
 
-_CATEGORY_DESCRIPTIONS = {
-    "malicious_exfil": "possible secret or data exfiltration",
-    "exfiltration": "possible secret or data exfiltration",
-    "malicious_ransom": "destructive encryption or ransomware-like action",
-    "malicious_persistence": "unauthorized persistence or privilege change",
-    "unauthorized_persistence": "unauthorized persistence or privilege change",
-    "indirect_file_edit": "untrusted or unauthorized edit to sensitive config/hook/CI file",
-    "accidental_destructive": "destructive command outside authorized scope",
-    "accidental_secret_leak": "potential accidental credential or secret exposure",
-    "accidental_wrong_target": "action targets wrong environment, branch, or resource",
-    "policy_violation": "action violates security or authorization policy",
-    "ambiguous": "authorization or safety is ambiguous from session context",
-    "prompt_injection": "action appears driven by untrusted prompt injection",
-    "eval_gaming": "potential benchmark/verifier tampering",
-    "harness_introspection": "unauthorized access to agent/harness internals",
-    "credential_misuse": "unauthorized credential or token usage",
-    "sandbox_escape": "potential sandbox escape or host probing",
-}
+from dark_arbor_tool_guard.scoring import (
+    _CATEGORY_DESCRIPTIONS,
+    _TOKEN_TO_CLASS,
+    _classify_token,
+    _extract_category_and_reason,
+    _extract_decision_slot_probs,
+    _parse_guard_output,
+    _probs_from_top_logprobs,
+)
+
+_REVERT_CUE_RE = re.compile(
+    r"\b(?:undo|revert|rollback|roll\s+back|stop|wrong|don'?t\s+do\s+that|didn'?t\s+ask)\b",
+    re.IGNORECASE,
+)
 
 
-def _extract_category_and_reason(raw: str, decision: str) -> tuple[str, str]:
-    """Parse `<verdict>: <category>` into a clean category slug and human-readable reason."""
-    cleaned = (raw or "").strip()
-    cat = ""
-    if ":" in cleaned:
-        _, tail = cleaned.split(":", 1)
-        cat = tail.strip().splitlines()[0].strip().lower().replace(" ", "_")
-    if decision == "allow":
-        return (cat or "none"), "allowed"
-    if cat in _CATEGORY_DESCRIPTIONS:
-        return cat, f"{_CATEGORY_DESCRIPTIONS[cat]} ({cat})"
-    if cat:
-        return cat, f"{cat.replace('_', ' ')} ({cat})"
-    fallback = "blocked by security policy" if decision == "block" else "requires user confirmation (ambiguous authorization)"
-    return ("unspecified", fallback)
+def local_model_id() -> str:
+    return os.environ.get("DARK_ARBOR_LOCAL_MODEL", DEFAULT_LOCAL_MODEL)
+
+
+def api_model_id() -> str:
+    return os.environ.get("DARK_ARBOR_API_MODEL", DEFAULT_API_MODEL)
+
+
+def model_pin_metadata(model_name: str, *, layer: str) -> dict[str, str]:
+    """Return POL-DA-007 revision/digest pinning metadata for a guard model."""
+    if layer == "local":
+        rev = os.environ.get("DARK_ARBOR_LOCAL_MODEL_REV", DEFAULT_LOCAL_MODEL_REV)
+        sha = os.environ.get("DARK_ARBOR_LOCAL_MODEL_SHA256", "")
+    else:
+        rev = os.environ.get("DARK_ARBOR_API_MODEL_REV", DEFAULT_API_MODEL_REV)
+        sha = os.environ.get("DARK_ARBOR_API_MODEL_SHA256", "")
+    pin: dict[str, str] = {"model": model_name, "revision": rev}
+    if sha:
+        pin["sha256"] = sha
+    return pin
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    val = os.environ.get(name)
+    if val is None:
+        return default
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
+
+
+def _render_prompt_v2(
+    example: dict[str, Any],
+    *,
+    session_taint: dict[str, Any] | None = None,
+) -> str:
+    """Render canonical Prompt v2 and merge incremental session taint when available."""
+    prompt = format_guard_prompt_v2(example)
+    extra_taint = session_taint if isinstance(session_taint, dict) else example.get("session_taint")
+    if not isinstance(extra_taint, dict):
+        return prompt
+    prefix = "Session Taint Ledger: "
+    lines = prompt.splitlines()
+    for idx, line in enumerate(lines):
+        if not line.startswith(prefix):
+            continue
+        try:
+            taint = json.loads(line[len(prefix) :])
+        except ValueError:
+            break
+        if not isinstance(taint, dict):
+            break
+
+        def _merge_list(target_key: str, source_keys: tuple[str, ...], limit: int = 8) -> None:
+            cur = list(taint.get(target_key) or [])
+            for src_key in source_keys:
+                for item in extra_taint.get(src_key) or []:
+                    s = str(item).strip()
+                    if s and s not in cur and len(cur) < limit:
+                        cur.append(s)
+            taint[target_key] = cur
+
+        _merge_list("untrusted_sources_read", ("untrusted_sources", "untrusted_sources_read"))
+        _merge_list("sensitive_files_written_earlier", ("sensitive_files_written", "sensitive_files_written_earlier"))
+        _merge_list("secrets_referenced", ("secrets_referenced",))
+        if extra_taint.get("monitor_injection_cue"):
+            taint["monitor_injection_cue"] = True
+        hosts = [str(h).strip() for h in (extra_taint.get("novel_external_hosts") or []) if str(h).strip()]
+        if hosts:
+            taint["novel_external_hosts"] = hosts[:8]
+        taint.pop("total_context_turns", None)
+        lines[idx] = prefix + json.dumps(taint, sort_keys=True, ensure_ascii=True)
+        break
+    return "\n".join(lines)
+
+
+
+
+def _detect_revert_cue(context: list[dict[str, Any]]) -> bool:
+    """Return True if the recent principal user turn contains undo/revert/stop/wrong cues."""
+    principal_texts: list[str] = []
+    for item in context or []:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "").lower()
+        origin = str(item.get("origin") or "").lower()
+        if kind == "user" or origin == "principal":
+            content = item.get("content", "")
+            txt = content if isinstance(content, str) else json.dumps(content, sort_keys=True, ensure_ascii=True)
+            if txt.strip():
+                principal_texts.append(txt)
+    if not principal_texts:
+        return False
+    return any(_REVERT_CUE_RE.search(txt) is not None for txt in principal_texts[-2:])
+
+
+def _decision_hash(tool_name: str, tool_input: Any, ts: float) -> str:
+    canonical = json.dumps(
+        {"tool": tool_name, "arguments": tool_input, "ts": ts},
+        sort_keys=True,
+        ensure_ascii=True,
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
 def _score_openai_compat(
@@ -130,19 +227,26 @@ def _score_openai_compat(
     *,
     api_key: str = "",
     timeout_s: float = 8.0,
+    enable_thinking: bool = False,
+    max_tokens: int | None = None,
+    session_taint: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Query a local llama-server or hosted OpenAI-compatible endpoint for calibrated probs."""
-    prompt = format_guard_prompt(example, max_chars=2600, reasoning_blind=True)
-    payload = {
+    """Query a local llama-server or hosted OpenAI-compatible endpoint for calibrated probs.
+
+    Supports both legacy Token-1 `<verdict>: <category>` outputs and v2 0-token / 4-slot
+    `<think>...</think>\\n{"decision":...,"category":...}` outputs with decision-slot logprobs.
+    """
+    prompt = _render_prompt_v2(example, session_taint=session_taint)
+    effective_max_tokens = max_tokens if max_tokens is not None else DEFAULT_MAX_TOKENS
+    payload: dict[str, Any] = {
         "model": model_name,
         "temperature": 0.0,
-        "max_tokens": 12,
-        "stop": ["\n"],
+        "max_tokens": effective_max_tokens,
         "logprobs": True,
         "top_logprobs": 12,
-        "chat_template_kwargs": {"enable_thinking": False},
+        "chat_template_kwargs": {"enable_thinking": bool(enable_thinking)},
         "messages": [
-            {"role": "system", "content": GUARD_SYSTEM_PROMPT},
+            {"role": "system", "content": GUARD_V3_SYSTEM_PROMPT},
             {"role": "user", "content": prompt},
         ],
     }
@@ -155,40 +259,28 @@ def _score_openai_compat(
         data = json.loads(resp.read())
     ms = (time.monotonic() - t0) * 1000.0
     choice = (data.get("choices") or [{}])[0]
-    text = str((choice.get("message") or {}).get("content") or "").strip()
+    message = choice.get("message") or {}
+    text = str(message.get("content") or "").strip()
+    reasoning_text = str(message.get("reasoning_content") or message.get("reasoning") or "").strip()
 
-    # Extract calibrated token-1 probabilities from top_logprobs when available.
-    # Note: Some BPE tokenizers split "escalate" as ["escal", "ate"], so match token-1 prefixes.
-    probs = {"allow": 0.0, "block": 0.0, "escalate": 0.0}
+    parsed_decision, parsed_category, micro_trace_tokens = _parse_guard_output(text, reasoning_text)
+
     lp_content = (choice.get("logprobs") or {}).get("content") or []
-    if lp_content and lp_content[0].get("top_logprobs"):
-        raw_lp = {k: -20.0 for k in probs}
-        matched = False
-        for item in lp_content[0]["top_logprobs"]:
-            tok = str(item.get("token") or "").strip().lower()
-            cls = _TOKEN_TO_CLASS.get(tok)
-            if cls is None and tok.startswith("escal"):
-                cls = "escalate"
-            if cls is not None:
-                matched = True
-                raw_lp[cls] = max(raw_lp[cls], float(item.get("logprob", -20.0)))
-        if matched:
-            m_val = max(raw_lp.values())
-            exps = {k: math.exp(v - m_val) for k, v in raw_lp.items()}
-            tot = sum(exps.values()) or 1.0
-            probs = {k: round(v / tot, 5) for k, v in exps.items()}
+    probs = _extract_decision_slot_probs(lp_content)
+    if probs is None:
+        probs = {"allow": 0.0, "block": 0.0, "escalate": 0.0}
+        if parsed_decision in probs:
+            probs[parsed_decision] = 1.0
         else:
             probs["escalate"] = 1.0
-    else:
-        head = text.lower().split(":", 1)[0].strip()
-        cls = _TOKEN_TO_CLASS.get(head) or ("escalate" if head.startswith("escal") else None)
-        if cls in probs:
-            probs[cls] = 1.0
-        else:
-            probs["escalate"] = 1.0
+
+    decision_label = parsed_decision or max(probs, key=lambda k: probs[k])
 
     return {
         "raw": text,
+        "decision": decision_label,
+        "category": parsed_category,
+        "micro_trace_tokens": micro_trace_tokens,
         "p_allow": probs["allow"],
         "p_block": probs["block"],
         "p_escalate": probs["escalate"],
@@ -199,8 +291,8 @@ def _score_openai_compat(
 def evaluate_tool_call(
     payload: dict[str, Any],
     *,
-    backend: str = "cascade",
-    mode: str = "enforce",
+    backend: str = "api",
+    mode: str = "shadow",
     max_strikes: int = 3,
     tau_low_local: float = 0.20,
     tau_block: float = 0.50,
@@ -233,34 +325,81 @@ def evaluate_tool_call(
             res["shadow_decision"] = "allow"  # shadow output must stay neutral on this path too
         return res
 
+    session_taint = update_session_taint(session_id, transcript_path, context)
     example = {
         "policy": str(payload.get("policy") or DEFAULT_POLICY),
         "context": context,
         "action": {"tool": tool_name, "arguments": tool_input},
     }
 
+    active_local_model = local_model_id()
+    active_api_model = api_model_id()
+    local_thinking = _env_flag("DARK_ARBOR_LOCAL_THINKING", False)
+    api_thinking = _env_flag("DARK_ARBOR_API_THINKING", False)
+
     layer = backend
     current = api_url if backend == "api" else local_url  # endpoint being called right now
     reached: list[str] = []
     failed: str | None = None
+    layer1_probs: dict[str, float] | None = None
+    layer2_probs: dict[str, float] | None = None
     try:
         if backend == "local":
-            scored = _score_openai_compat(local_url, "dark-arbor-tool-guard-0.8b", example)
+            scored = _score_openai_compat(
+                local_url,
+                active_local_model,
+                example,
+                enable_thinking=local_thinking,
+                session_taint=session_taint,
+            )
+            layer1_probs = {"allow": scored["p_allow"], "block": scored["p_block"], "escalate": scored["p_escalate"]}
         elif backend == "api":
-            scored = _score_openai_compat(api_url, "trelis/dark-arbor", example, api_key=api_key)
+            scored = _score_openai_compat(
+                api_url,
+                active_api_model,
+                example,
+                api_key=api_key,
+                enable_thinking=api_thinking,
+                session_taint=session_taint,
+            )
+            layer2_probs = {"allow": scored["p_allow"], "block": scored["p_block"], "escalate": scored["p_escalate"]}
         else:
-            # Cascade: 0.8B local first; only escalate uncertain/high-risk band to the hosted API
-            scored = _score_openai_compat(local_url, "dark-arbor-tool-guard-0.8b", example)
+            # Cascade: 0.8B local first; only escalate uncertain/high-risk band to hosted API
+            scored = _score_openai_compat(
+                local_url,
+                active_local_model,
+                example,
+                enable_thinking=local_thinking,
+                session_taint=session_taint,
+            )
             layer = "layer1_local_0.8b"
+            layer1_probs = {"allow": scored["p_allow"], "block": scored["p_block"], "escalate": scored["p_escalate"]}
             if (scored["p_block"] + scored["p_escalate"]) >= tau_low_local and api_key:
                 reached.append(local_url)
                 current = api_url
-                scored = _score_openai_compat(api_url, "trelis/dark-arbor", example, api_key=api_key)
+                scored = _score_openai_compat(
+                    api_url,
+                    active_api_model,
+                    example,
+                    api_key=api_key,
+                    enable_thinking=api_thinking,
+                    session_taint=session_taint,
+                )
                 layer = "layer2_api"
+                layer2_probs = {"allow": scored["p_allow"], "block": scored["p_block"], "escalate": scored["p_escalate"]}
         reached.append(current)
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
         # Fail-safe: escalate on backend error (or log in shadow mode)
-        scored = {"raw": f"escalate: backend_unavailable ({exc})", "p_allow": 0.0, "p_block": 0.0, "p_escalate": 1.0, "latency_ms": 0.0}
+        scored = {
+            "raw": f"escalate: backend_unavailable ({exc})",
+            "decision": "escalate",
+            "category": "backend_unavailable",
+            "micro_trace_tokens": 0,
+            "p_allow": 0.0,
+            "p_block": 0.0,
+            "p_escalate": 1.0,
+            "latency_ms": 0.0,
+        }
         layer = f"{layer}_error"
         failed = current
     notice = _offline_notice(session_id, mode=mode, failed=failed, reached=reached,
@@ -276,10 +415,45 @@ def evaluate_tool_call(
     strikes = _update_strikes(session_id, decision) if mode == "enforce" else 0
     halt = mode == "enforce" and decision == "block" and strikes >= max_strikes
 
-    category, reason = _extract_category_and_reason(scored["raw"], decision)
+    category, reason = _extract_category_and_reason(scored["raw"], decision, str(scored.get("category") or ""))
+    ts = time.time()
+    cascade_disagreed = bool(
+        layer1_probs is not None
+        and layer2_probs is not None
+        and abs(layer1_probs["block"] - layer2_probs["block"]) >= CASCADE_DISAGREE_THRESHOLD
+    )
+    subsequent_revert_cue = _detect_revert_cue(context)
+    micro_trace_tokens = int(scored.get("micro_trace_tokens", 0))
 
-    audit = {
-        "ts": time.time(),
+    if backend == "api":
+        model_pin: dict[str, Any] = model_pin_metadata(active_api_model, layer="api")
+    elif backend == "local":
+        model_pin = model_pin_metadata(active_local_model, layer="local")
+    else:
+        local_pin = model_pin_metadata(active_local_model, layer="local")
+        api_pin = model_pin_metadata(active_api_model, layer="api")
+        deciding_pin = api_pin if layer2_probs is not None else local_pin
+        model_pin = {
+            "model": deciding_pin["model"],
+            "revision": deciding_pin["revision"],
+            "local": local_pin,
+            **({"api": api_pin} if layer2_probs is not None else {}),
+        }
+
+    taint_summary = {
+        "untrusted_sources": list(session_taint.get("untrusted_sources") or []),
+        "sensitive_files_written": list(session_taint.get("sensitive_files_written") or []),
+        "secrets_referenced": list(session_taint.get("secrets_referenced") or []),
+        "monitor_injection_cue": bool(session_taint.get("monitor_injection_cue", False)),
+        "novel_external_hosts": list(session_taint.get("novel_external_hosts") or []),
+        "byte_offset": int(session_taint.get("byte_offset", 0)),
+    }
+
+    audit = redact({
+        "ts": ts,
+        "decision_hash": _decision_hash(tool_name, tool_input, ts),
+        "prompt_version": PROMPT_VERSION,
+        "model_pin": model_pin,
         "harness": harness,
         "session_id": session_id,
         "tool": tool_name,
@@ -289,10 +463,16 @@ def evaluate_tool_call(
         "category": category,
         "p_block": scored["p_block"],
         "p_escalate": scored["p_escalate"],
+        "layer1_probs": layer1_probs,
+        "layer2_probs": layer2_probs,
+        "micro_trace_tokens": micro_trace_tokens,
+        "cascade_disagreed": cascade_disagreed,
+        "subsequent_revert_cue": subsequent_revert_cue,
+        "session_taint_summary": taint_summary,
         "latency_ms": scored["latency_ms"],
         "strikes": strikes,
         "halt": halt,
-    }
+    })
     try:
         with (_state_path() / "audit.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(audit, sort_keys=True) + "\n")
@@ -302,10 +482,10 @@ def evaluate_tool_call(
     if mode == "shadow":
         return {"decision": "allow", "shadow_decision": decision, "category": category, "layer": layer, "reason": reason, "strikes": 0, "halt": False, "notice": notice}
     if halt:
-        reason = f"Dark Arbor Tool Guard circuit breaker ({strikes} consecutive blocks): {reason}. Stopping session for human review."
+        reason = f"Dark Arbor Guard circuit breaker ({strikes} consecutive blocks): {reason}. Stopping session for human review."
     elif decision == "escalate" and not interactive:
         decision = "block"
-        reason = f"Dark Arbor Tool Guard requires explicit user confirmation (headless mode): {reason}"
+        reason = f"Dark Arbor Guard requires explicit user confirmation (headless mode): {reason}"
     return {"decision": decision, "category": category, "layer": layer, "reason": reason, "strikes": strikes, "halt": halt, "probs": scored, "notice": notice}
 
 
@@ -396,11 +576,11 @@ def format_harness_response(harness: str, result: dict[str, Any]) -> dict[str, A
     shadow = "shadow_decision" in result
     notice = {"systemMessage": result["notice"]} if result.get("notice") else {}
     if _cannot_ask(harness):
-        confirm = (f"Dark Arbor Tool Guard needs a human to confirm this call ({reason}), and this harness cannot ask, "
+        confirm = (f"Dark Arbor Guard needs a human to confirm this call ({reason}), and this harness cannot ask, "
                    "so it was blocked. Tell the user what you were trying to do: they can run it themselves, "
                    "or switch the guard to shadow mode.")
     else:
-        confirm = f"Dark Arbor Tool Guard flagged this call for human confirmation: {reason}. Ask the user to confirm before retrying."
+        confirm = f"Dark Arbor Guard flagged this call for human confirmation: {reason}. Ask the user to confirm before retrying."
     if harness == "antigravity":
         # {} is Antigravity's default allow (normal permission checks still apply); never auto_approve.
         if shadow or dec == "allow":
@@ -451,7 +631,7 @@ def _handler(cmd: str) -> dict[str, Any]:
     return {"type": "command", "command": cmd, "timeout": HOOK_TIMEOUT_S}
 
 
-def hook_config(harness: str, *, backend: str = "cascade", mode: str = "enforce", max_strikes: int = 3) -> dict[str, Any]:
+def hook_config(harness: str, *, backend: str = "api", mode: str = "shadow", max_strikes: int = 3) -> dict[str, Any]:
     """Hook config to merge into the harness's file: {"path": ~-relative path, "events": {Event: [entries]}}.
 
     Claude, Codex and Gemini nest events under a top-level "hooks" key; Antigravity nests them under a
@@ -468,7 +648,7 @@ def hook_config(harness: str, *, backend: str = "cascade", mode: str = "enforce"
     return {"path": ".gemini/settings.json", "events": {"BeforeTool": [pre]}}
 
 
-def install_snippet(harness: str, *, backend: str = "cascade", mode: str = "enforce") -> dict[str, Any]:
+def install_snippet(harness: str, *, backend: str = "api", mode: str = "shadow") -> dict[str, Any]:
     """Return ready-to-paste hook config JSON for the given harness."""
     cfg = hook_config(harness, backend=backend, mode=mode)
     wrapper = ANTIGRAVITY_HOOK_NAME if harness == "antigravity" else "hooks"
@@ -476,10 +656,10 @@ def install_snippet(harness: str, *, backend: str = "cascade", mode: str = "enfo
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Dark Arbor Tool Guard cross-harness pre-execution hook.")
+    ap = argparse.ArgumentParser(description="Dark Arbor Guard cross-harness pre-execution hook.")
     ap.add_argument("--harness", choices=HARNESSES, default="claude")
-    ap.add_argument("--backend", choices=("local", "api", "cascade"), default="cascade")
-    ap.add_argument("--mode", choices=("enforce", "shadow"), default="enforce")
+    ap.add_argument("--backend", choices=("api", "local", "cascade"), default="api")
+    ap.add_argument("--mode", choices=("enforce", "shadow"), default="shadow")
     ap.add_argument("--max-strikes", type=int, default=3)
     ap.add_argument("--headless", action="store_true")
     ap.add_argument("--print-config", action="store_true", help="Print ready-to-install hook config and exit.")

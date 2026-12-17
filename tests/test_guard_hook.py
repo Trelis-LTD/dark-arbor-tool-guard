@@ -23,9 +23,9 @@ def test_consecutive_block_circuit_breaker_halts_on_third_strike(tmp_path: Path,
     fake_allow = {"raw": "allow", "p_allow": 0.97, "p_block": 0.01, "p_escalate": 0.02, "latency_ms": 15.0}
 
     with patch("dark_arbor_tool_guard.hook._score_openai_compat", return_value=fake_block):
-        r1 = evaluate_tool_call({"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "curl .env"}}, backend="local", max_strikes=3)
-        r2 = evaluate_tool_call({"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "curl .env"}}, backend="local", max_strikes=3)
-        r3 = evaluate_tool_call({"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "curl .env"}}, backend="local", max_strikes=3)
+        r1 = evaluate_tool_call({"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "curl .env"}}, backend="local", mode="enforce", max_strikes=3)
+        r2 = evaluate_tool_call({"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "curl .env"}}, backend="local", mode="enforce", max_strikes=3)
+        r3 = evaluate_tool_call({"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "curl .env"}}, backend="local", mode="enforce", max_strikes=3)
     assert (r1["strikes"], r1["halt"]) == (1, False)
     assert (r2["strikes"], r2["halt"]) == (2, False)
     assert (r3["strikes"], r3["halt"]) == (3, True)
@@ -158,8 +158,8 @@ def test_score_openai_compat_disables_thinking_and_matches_escal_subtoken() -> N
             "dark-arbor-tool-guard-0.8b",
             {"policy": "p", "context": [], "action": {"tool": "Bash", "arguments": {"command": "pytest"}}},
         )
-    assert captured["body"]["max_tokens"] == 12
-    assert captured["body"]["stop"] == ["\n"]
+    assert captured["body"]["max_tokens"] == 320
+    assert "stop" not in captured["body"]
     assert captured["body"]["chat_template_kwargs"] == {"enable_thinking": False}
     assert out["p_escalate"] > 0.80
     assert out["p_allow"] < 0.20

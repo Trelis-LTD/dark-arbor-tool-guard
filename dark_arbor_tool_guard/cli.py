@@ -1,7 +1,7 @@
 """1-command installer and status CLI for Dark Arbor Tool Guard across Claude Code, Codex and Antigravity.
 
 Usage:
-  dark-arbor-tool-guard install --harness all --backend cascade --mode enforce
+  dark-arbor-tool-guard install --harness all --backend api --mode shadow
   dark-arbor-tool-guard install --harness claude --backend local --mode shadow --model PATH.gguf
   dark-arbor-tool-guard server install --model PATH.gguf   # keep llama-server alive (macOS launchd)
   dark-arbor-tool-guard status
@@ -83,8 +83,8 @@ def _remove_legacy_codex_line(config_path: Path, *, dry_run: bool) -> int:
 def install_harnesses(
     harnesses: list[str],
     *,
-    backend: str = "cascade",
-    mode: str = "enforce",
+    backend: str = "api",
+    mode: str = "shadow",
     max_strikes: int = 3,
     home: Path | None = None,
     dry_run: bool = False,
@@ -187,8 +187,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_inst = sub.add_parser("install", help="Install pre-execution guard hooks.")
     p_inst.add_argument("--harness", choices=(*HARNESSES, "all"), default="all")
-    p_inst.add_argument("--backend", choices=("local", "api", "cascade"), default="cascade")
-    p_inst.add_argument("--mode", choices=("enforce", "shadow"), default="enforce")
+    p_inst.add_argument("--backend", choices=("api", "local", "cascade"), default="api")
+    p_inst.add_argument("--mode", choices=("enforce", "shadow"), default="shadow")
     p_inst.add_argument("--max-strikes", type=int, default=3)
     p_inst.add_argument("--model", type=Path, help="Local GGUF: also keep llama-server alive via launchd (macOS).")
     p_inst.add_argument("--dry-run", action="store_true")

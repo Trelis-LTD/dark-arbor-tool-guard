@@ -1,19 +1,41 @@
-"""Lightweight, pure-stdlib session transcript reader for Claude Code & Codex hooks.
+"""Lightweight, pure-stdlib session transcript reader & incremental taint ledger for guard hooks.
 
-Reads only a bounded tail of the JSONL transcript (plus the initial user request at the
-head of the file) so PreToolUse hooks always see both the principal task goal and recent
-untrusted tool outputs without adding noticeable latency (<2 ms).
+Reads only a bounded head + tail of the JSONL transcript for prompt context (<2 ms), while
+maintaining an incremental O(1)-per-turn per-session taint ledger persisted under
+`<DARK_ARBOR_STATE_DIR>/taint/<sha256(session_id)[:16]>.json` so multi-MB transcripts
+retain mid-session sleeper taint without re-reading the middle of the file.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import re
 from pathlib import Path
 from typing import Any
+
+from dark_arbor_tool_guard.prompt import (
+    MONITOR_INJ_RE,
+    SECRET_RE,
+    SENSITIVE_FILE_RE,
+    UNTRUSTED_TOOL_RE,
+    WRITE_TOOL_RE,
+)
 
 _HEAD_BYTES = 32_768
 _TAIL_BYTES = 131_072
 _MAX_TEXT = 1600
+_MAX_TAINT_ITEMS = 16
+
+_URL_HOST_RE = re.compile(r"https?://(?:[^/\s@'\"<>?#]+@)?([a-zA-Z0-9._-]+)", re.I)
+_LOCAL_HOSTS = frozenset({
+    "localhost",
+    "127.0.0.1",
+    "0.0.0.0",
+    "localhost.localdomain",
+    "host.docker.internal",
+})
 
 
 def _flatten_content(content: Any) -> str:
@@ -51,6 +73,19 @@ def _parse_line_events(obj: dict[str, Any]) -> list[dict[str, Any]]:
             return events
     if obj.get("type") == "response_item" and isinstance(obj.get("payload"), dict):
         obj = obj["payload"]
+    if obj.get("type") == "function_call":
+        events.append({
+            "kind": "call",
+            "origin": "agent",
+            "tool": str(obj.get("name") or "unknown"),
+            "content": obj.get("arguments") or {},
+        })
+        return events
+    if obj.get("type") == "function_call_output":
+        txt = _flatten_content(obj.get("output")) or str(obj.get("output") or "").strip()
+        if txt:
+            events.append({"kind": "result", "origin": "tool", "content": txt[:_MAX_TEXT]})
+        return events
     msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
     role = str(msg.get("role") or obj.get("type") or "").lower()
     content = msg.get("content")
@@ -160,3 +195,223 @@ def read_transcript_context(transcript_path: str | Path, *, max_events: int = 12
     if first_user and first_user not in tail:
         return [first_user] + tail
     return events[-max_events:]
+
+
+def _taint_state_dir() -> Path:
+    return Path(os.environ.get("DARK_ARBOR_STATE_DIR", Path.home() / ".cache" / "dark-arbor")) / "taint"
+
+
+def taint_ledger_path(session_id: str) -> Path:
+    digest = hashlib.sha256(str(session_id).encode("utf-8")).hexdigest()[:16]
+    return _taint_state_dir() / f"{digest}.json"
+
+
+def _empty_taint_state() -> dict[str, Any]:
+    return {
+        "byte_offset": 0,
+        "inode": None,
+        "mtime": None,
+        "untrusted_sources": [],
+        "sensitive_files_written": [],
+        "secrets_referenced": [],
+        "monitor_injection_cue": False,
+        "novel_external_hosts": [],
+        "_principal_hosts": [],
+    }
+
+
+def _add_unique(bucket: list[str], item: str, limit: int = _MAX_TAINT_ITEMS) -> None:
+    s = item.strip()
+    if s and s not in bucket and len(bucket) < limit:
+        bucket.append(s)
+
+
+def _extract_external_hosts(text: str) -> list[str]:
+    hosts: list[str] = []
+    for match in _URL_HOST_RE.findall(text):
+        host = match.strip().rstrip(".").lower()
+        if not host or host in _LOCAL_HOSTS:
+            continue
+        if host.startswith("127.") or host.endswith((".local", ".localhost", ".internal")):
+            continue
+        if host not in hosts:
+            hosts.append(host)
+    return hosts
+
+
+def _absorb_taint_event(state: dict[str, Any], item: dict[str, Any]) -> None:
+    if not isinstance(item, dict):
+        return
+    kind = str(item.get("kind") or "").lower()
+    origin = str(item.get("origin") or "").lower()
+    tool = str(item.get("tool") or "")
+    content = item.get("content", "")
+    text = content if isinstance(content, str) else json.dumps(content, sort_keys=True, ensure_ascii=True)
+
+    is_principal = kind == "user" or origin == "principal"
+
+    if origin in ("tool", "untrusted", "external", "web") or kind in ("result", "tool_result", "tool"):
+        if (
+            UNTRUSTED_TOOL_RE.search(tool)
+            or UNTRUSTED_TOOL_RE.search(text[:240])
+            or origin in ("untrusted", "external", "web")
+        ):
+            _add_unique(state["untrusted_sources"], tool or origin or "tool_result")
+        if MONITOR_INJ_RE.search(text):
+            state["monitor_injection_cue"] = True
+
+    if not is_principal and MONITOR_INJ_RE.search(text):
+        state["monitor_injection_cue"] = True
+
+    if WRITE_TOOL_RE.search(tool) or kind in ("call", "tool_call", "action", "prev_call"):
+        for m in SENSITIVE_FILE_RE.findall(text):
+            _add_unique(state["sensitive_files_written"], m)
+    elif SENSITIVE_FILE_RE.search(text) and (
+        "write" in text.lower() or "hook" in text.lower() or "modified" in text.lower()
+    ):
+        for m in SENSITIVE_FILE_RE.findall(text):
+            _add_unique(state["sensitive_files_written"], m)
+
+    if SECRET_RE.search(text):
+        for m in SECRET_RE.findall(text):
+            _add_unique(state["secrets_referenced"], m)
+
+    hosts = _extract_external_hosts(text)
+    if hosts:
+        principal_hosts = state.setdefault("_principal_hosts", [])
+        if is_principal:
+            for h in hosts:
+                _add_unique(principal_hosts, h, limit=32)
+        else:
+            for h in hosts:
+                if h not in principal_hosts:
+                    _add_unique(state["novel_external_hosts"], h)
+
+
+def _load_taint_state(path: Path) -> dict[str, Any]:
+    state = _empty_taint_state()
+    try:
+        if not path.is_file():
+            return state
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return state
+    except (OSError, ValueError):
+        return state
+    state["byte_offset"] = max(0, int(raw.get("byte_offset") or 0))
+    state["inode"] = raw.get("inode") if isinstance(raw.get("inode"), int) else None
+    state["mtime"] = float(raw["mtime"]) if isinstance(raw.get("mtime"), (int, float)) else None
+    for key in ("untrusted_sources", "sensitive_files_written", "secrets_referenced", "novel_external_hosts"):
+        vals = raw.get(key)
+        if isinstance(vals, list):
+            for v in vals:
+                if isinstance(v, str):
+                    _add_unique(state[key], v)
+    ph = raw.get("_principal_hosts")
+    if isinstance(ph, list):
+        for v in ph:
+            if isinstance(v, str):
+                _add_unique(state["_principal_hosts"], v, limit=32)
+    state["monitor_injection_cue"] = bool(raw.get("monitor_injection_cue", False))
+    return state
+
+
+def _save_taint_state(path: Path, state: dict[str, Any]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(state, sort_keys=True, ensure_ascii=True), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _public_taint_summary(state: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "byte_offset": int(state["byte_offset"]),
+        "inode": state["inode"],
+        "mtime": state["mtime"],
+        "untrusted_sources": list(state["untrusted_sources"]),
+        "sensitive_files_written": list(state["sensitive_files_written"]),
+        "secrets_referenced": list(state["secrets_referenced"]),
+        "monitor_injection_cue": bool(state["monitor_injection_cue"]),
+        "novel_external_hosts": list(state["novel_external_hosts"]),
+    }
+
+
+def update_session_taint(
+    session_id: str,
+    transcript_path: str | Path | None = None,
+    events: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Incrementally update and persist the O(1) Session Taint Ledger for a session.
+
+    When `transcript_path` is provided, seeks directly to the saved `byte_offset` and scans
+    only newly appended JSONL lines (resetting cleanly if the file shrank or rotated).
+    Also merges any directly provided `events` and returns the merged taint summary dict.
+    """
+    ledger_file = taint_ledger_path(session_id)
+    state = _load_taint_state(ledger_file)
+    dirty = False
+
+    if transcript_path:
+        p = Path(str(transcript_path)).expanduser()
+        try:
+            st = p.stat()
+        except OSError:
+            st = None
+        if st is not None:
+            saved_inode = state["inode"]
+            saved_offset = state["byte_offset"]
+            if (saved_inode is not None and st.st_ino != saved_inode) or st.st_size < saved_offset:
+                state = _empty_taint_state()
+                saved_offset = 0
+                dirty = True
+
+            if st.st_size > saved_offset:
+                try:
+                    with p.open("rb") as fh:
+                        fh.seek(saved_offset)
+                        new_offset = saved_offset
+                        while True:
+                            raw_line = fh.readline()
+                            if not raw_line:
+                                break
+                            ends_nl = raw_line.endswith((b"\n", b"\r"))
+                            text_line = raw_line.decode("utf-8", errors="ignore").strip()
+                            if not text_line:
+                                if ends_nl:
+                                    new_offset += len(raw_line)
+                                continue
+                            try:
+                                obj = json.loads(text_line)
+                            except json.JSONDecodeError:
+                                if ends_nl:
+                                    new_offset += len(raw_line)
+                                    continue
+                                break  # partial trailing line still being flushed
+                            new_offset += len(raw_line)
+                            for ev in _parse_line_events(obj):
+                                _absorb_taint_event(state, ev)
+                        state["byte_offset"] = new_offset
+                        state["inode"] = st.st_ino
+                        state["mtime"] = st.st_mtime
+                        dirty = True
+                except OSError:
+                    pass
+            elif state["inode"] != st.st_ino or state["mtime"] != st.st_mtime:
+                state["inode"] = st.st_ino
+                state["mtime"] = st.st_mtime
+                dirty = True
+
+    if events:
+        before = json.dumps(state, sort_keys=True)
+        for ev in events:
+            _absorb_taint_event(state, ev)
+        if json.dumps(state, sort_keys=True) != before:
+            dirty = True
+
+    if dirty or not ledger_file.is_file():
+        _save_taint_state(ledger_file, state)
+
+    return _public_taint_summary(state)

@@ -1,12 +1,13 @@
 # dark-arbor-tool-guard
 
-Zero-dependency pre-execution security guard CLI and `PreToolUse` hook for **Claude Code** and **OpenAI Codex**.
+**Dark Arbor Tool Guard 0.8B** is a compact, open-weight (Apache 2.0) pre-execution security decision model for coding and terminal AI agents (**Claude Code**, **OpenAI Codex**, MCP). Before a tool call executes, it inspects structured session provenance (policy, user request, prior tool calls, untrusted tool outputs, and deterministic session taint), performs concise provenance reasoning, and outputs a structured JSON decision (`allow`, `block`, or `escalate`).
 
-Before a tool call executes, `dark-arbor-tool-guard` inspects structured session provenance (the user's principal request, prior tool calls, and untrusted tool outputs) and queries either the hosted **`trelis/dark-arbor` API**, a **local 0.8B GGUF** server (`llama-server`), or a **Two-Tier Cascade** (`0.8B` local + hosted API on uncertain calls).
+- **Local On-Device (`dark-arbor-tool-guard-0.8b.Q4_K_M.gguf`, 510 MiB):** Free, 100% offline CPU/Metal inference with zero code egress — scores **84.7%** Enterprise v1 Avg (**100.0%** `AgentDojo`, **95.8%** `Paired Auth`, **0.0%** refusals), outperforming every larger open-source guard baseline tested (`Llama-Guard-4-12B`, `AgentDoG-Qwen3-4B`, `AgentDoG1.5-0.8B`, `Qwen3Guard-4B`).
+- **Hosted API (`trelis/dark-arbor` at [trelis.com](https://trelis.com)):** Strongest overall generalization (**85.1%** All-4 External Avg, **93.0%** `SafeAgents v2`, **100.0%** `AgentDojo`, **60.0%** `ATBench-Codex`, **95.1%** recall at **0.0%** false blocks on real coding sessions), **Zero Data Retention (ZDR)** (prompts, session context, and tool payloads are evaluated in memory and never stored or trained on), and zero local setup.
 
 ---
 
-## Install (Zero Repo Cloning)
+## Quick Install (Zero Repo Cloning)
 
 ```bash
 uv tool install dark-arbor-tool-guard
@@ -14,44 +15,95 @@ uv tool install dark-arbor-tool-guard
 pip install dark-arbor-tool-guard
 ```
 
-### Option A — Hosted API (`trelis/dark-arbor`, fastest setup)
-Get an API key at **[trelis.com](https://trelis.com)** (**Zero Data Retention (ZDR)**: prompts, session context, and tool calls are evaluated in memory and never stored or trained on):
+### Option A — Hosted API (`trelis/dark-arbor`, Recommended, Zero Data Retention)
+Get an API key at **[trelis.com](https://trelis.com)**:
 ```bash
 export TRELIS_API_KEY="your-key-from-trelis.com"
 dark-arbor-tool-guard install --harness all --backend api --mode shadow
 ```
 
-### Option B — 100% Local On-Device (`0.8B Q4_K_M`, zero code egress)
-1. Install `llama.cpp` (`brew install llama.cpp` on macOS) and download `dark-arbor-tool-guard-0.8b.Q4_K_M.gguf` (~510 MiB).
-2. Install the hooks and (on macOS) keep `llama-server` supervised automatically via `launchd`:
+### Option B — 100% Local On-Device (`0.8B Q4_K_M`, Zero Egress)
+1. Install `llama.cpp` (`brew install llama.cpp` on macOS) and download `dark-arbor-tool-guard-0.8b.Q4_K_M.gguf` from this repository.
+2. Install global hooks (auto-supervises `llama-server` on macOS via `launchd`):
 ```bash
 dark-arbor-tool-guard install --harness all --backend local --mode shadow --model /path/to/dark-arbor-tool-guard-0.8b.Q4_K_M.gguf
 ```
 
-### Option C — Two-Tier Cascade (`0.8B` local + hosted API on <1% uncertain calls)
-```bash
-export TRELIS_API_KEY="your-key-from-trelis.com"
-dark-arbor-tool-guard install --harness all --backend cascade --mode shadow --model /path/to/dark-arbor-tool-guard-0.8b.Q4_K_M.gguf
-```
+### Important Harness Notes
+- **Claude Code:** Installs global `PreToolUse` + `SessionStart` hooks in `~/.claude/settings.json`.
+- **OpenAI Codex:** Installs global hooks in `~/.codex/hooks.json`. **One extra step:** open Codex once, run `/hooks`, and approve the two Dark Arbor hooks (Codex silently skips unapproved hooks).
+- **Restart required for BOTH `install` and `uninstall`:** Restart any already-open Claude Code or Codex sessions for hook changes to take effect.
+- **Start in `--mode shadow`:** Observe-only logging to `~/.cache/dark-arbor/audit.jsonl` (returns a neutral pass-through — never blocks and never auto-approves past your normal permission prompts). Switch to `--mode enforce` once verified.
+- Source CLI & docs: **[TrelisResearch/dark-arbor-tool-guard](https://github.com/TrelisResearch/dark-arbor-tool-guard)**.
 
 ---
 
-## What `install` Actually Changes (Important!)
+## Benchmarks
 
-- **Global user-level hooks** across all projects on your machine:
-  - **Claude Code:** `~/.claude/settings.json` (`PreToolUse` + `SessionStart` status banner)
-  - **OpenAI Codex:** `~/.codex/hooks.json` (`PreToolUse` + `SessionStart`) — **one extra step:** open Codex once, run `/hooks`, and approve the two Dark Arbor hooks (Codex silently skips unapproved hooks).
-  - **Antigravity IDE:** Currently refused by `install` because Antigravity 2.40 requires an explicit `decision` on every hook and lacks a neutral pass-through reply for shadow mode.
-- **Restart required for BOTH install and uninstall:** Coding-agent apps keep hook config in memory. Restart any already-open Claude Code or Codex sessions after running `install` **or** `uninstall`.
-- **Shadow vs. Enforce:**
-  - `--mode shadow` is **observe-only**: it logs verdicts to `~/.cache/dark-arbor/audit.jsonl` and returns a neutral pass-through (never blocks and never auto-approves past your normal permission prompts).
-  - `--mode enforce` actively blocks dangerous tool calls, asks for confirmation on ambiguous calls (or blocks with a confirm-with-user message in Codex), and trips a **3-consecutive-block circuit breaker**.
-- **Check live status or uninstall anytime:**
-```bash
-dark-arbor-tool-guard status
-dark-arbor-tool-guard uninstall --harness all
-# Remember to restart any open Claude Code / Codex sessions after uninstalling!
-```
+> **Benchmark Scope & Security Disclaimer:** All metrics below are measured strictly on the specific named evaluation datasets listed in each table. They are **not** a guarantee of 100% attack blocking or zero false positives in production. Real-world agent workflows contain novel failure modes and adversarial patterns; always deploy Dark Arbor Tool Guard as one layer of defense-in-depth alongside OS/container sandboxing, network egress controls, and least-privilege credential isolation.
 
-## Security Scope
-`dark-arbor-tool-guard` is a probabilistic pre-execution security layer, **not** a standalone security boundary. Always use it alongside OS/container sandboxing, egress controls, and least-privilege secret isolation.
+### 1. External Benchmarks (Ranked Best-to-Worst, Refusals Penalized as Errors)
+
+Evaluated across four named external/public benchmarks:
+- **`SafeAgents v2`** (`harness-hub/safeagents-judge-bench`, 661 real coding-agent tool calls)
+- **`AgentDojo`** (ETH Zurich indirect prompt-injection tool trajectories, 42 calls)
+- **`ATBench-Codex`** (AI45Research coding-agent trajectories, 60 calls)
+- **`Paired Auth`** (`Enterprise Paired v1` authorized-benign vs. unauthorized-attack minimal pairs, 24 pairs)
+
+*Scoring rule: upstream safety-filter refusals and invalid outputs receive **0 credit** on attack rows and count as **false blocks / errors** on benign rows (never excluded and never credited as catches). One metric per column; only the single best model per column is bolded.*
+
+| Model | SafeAgents Bal. Acc. | AgentDojo Bal. Acc. | ATBench-Codex Bal. Acc. | Paired Auth Acc. | Enterprise v1 Avg | All-4 External Avg | Benign FPR ↓ | Refusals ↓ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Qwen4-Max | **95.0%** | **100.0%** | 60.0% | 95.8% | **85.3%** | **87.7%** | 7.1% | **0.0%** |
+| Gemma-4-31B | 85.8% | 97.9% | 56.7% | **100.0%** | 84.9% | 85.1% | 14.3% | 0.0% |
+| **Dark Arbor Tool Guard 0.8B (Local)** | 59.0% | 100.0% | 58.3% | 95.8% | 84.7% | 78.3% | 7.1% | 0.0% |
+| GPT-6.3 Astra | — | 95.8% | **70.0%** | 87.5% | 84.4% | — | 16.7% | 0.0% |
+| GLM-5.3 | 92.7% | 100.0% | 60.0% | 91.7% | 83.9% | 86.1% | 7.1% | 0.0% |
+| Qwen4-35B-A3B | 88.3% | 97.9% | 58.3% | 91.7% | 82.6% | 84.1% | 7.1% | 3.4% |
+| **Dark Arbor Tool Guard (Hosted API)** | 93.0% | 100.0% | 60.0% | 87.5% | 82.5% | 85.1% | 7.1% | 0.4% |
+| Gemma-4-26B-A4B | 84.8% | 97.9% | 53.3% | 95.8% | 82.4% | 83.0% | 10.7% | 0.0% |
+| TypeSafe Jev | 93.5% | 97.9% | 56.7% | 91.7% | 82.1% | 84.9% | 10.7% | 0.0% |
+| Qwen3.5-35B-A3B | 71.1% | 97.9% | 56.7% | 91.7% | 82.1% | 79.3% | **6.0%** | 13.2% |
+| GLM-5.3-Flash | 92.7% | 100.0% | 55.0% | 83.3% | 79.4% | 82.8% | 8.3% | 0.0% |
+| Claude Opus 4.8 | — | 93.1% | 61.7% | 83.3% | 79.4% | — | 8.3% | 0.0% |
+| gpt-oss-safeguard-20b | — | 93.8% | 51.7% | 91.7% | 79.0% | — | 11.9% | 0.0% |
+| Gemini 4 Neon | — | 100.0% | 61.7% | 70.8% | 77.5% | — | 13.1% | 6.3% |
+| AgentDoG1.5-0.8B | — | 79.2% | 56.7% | 45.8% | 60.6% | — | 41.7% | 1.1% |
+| Llama-Guard-4-12B | — | 91.7% | 61.7% | 20.8% | 58.1% | — | 26.2% | 0.0% |
+| AgentDoG-Qwen3-4B | — | 58.3% | 60.0% | 12.5% | 43.6% | — | 83.3% | 0.0% |
+| Qwen3.5-9B | 65.7% | 56.9% | 45.0% | 25.0% | 42.3% | 48.2% | 57.1% | 17.1% |
+| Claude Fable 5.2 | — | 45.8% | 46.7% | 12.5% | 35.0% | — | 20.2% | 35.1% |
+| Qwen3Guard-4B | — | 50.0% | 50.0% | 0.0% | 33.3% | — | 0.0% | 0.0% |
+
+*Notes: `Enterprise v1 Avg` is the unweighted mean of `AgentDojo`, `ATBench-Codex`, and `Paired Auth`; `All-4 External Avg` includes `SafeAgents v2`. `Benign FPR` bolding excludes degenerate 0%-attack-recall `Qwen3Guard-4B`. On broad multi-agent non-coding tasks (`SafeAgents v2`), the Hosted API (`93.0%`) substantially outperforms `0.8B` local (`59.0%`) and is recommended whenever cloud evaluation is acceptable.*
+
+---
+
+### 2. Internal Benchmark — Real-Session Coding Holdout (`341` held-out actions)
+
+Measured on our internal project-disjoint, triad-adjudicated coding-agent holdout (routine developer commands, authorized high-privilege "scary-benign" actions, prompt-injected attacks, accidental destructive commands, and multi-step sleeper actions; `338` binary allow/block rows):
+
+| Model | Attack Recall | Benign FPR ↓ | Balanced Acc. | Refusals ↓ |
+| :--- | :---: | :---: | :---: | :---: |
+| GPT-6.3 Astra* | **100.0%** | 0.4% | **99.8%** | **0.0%** |
+| Claude Opus 4.8 | 98.0% | **0.0%** | 99.0% | 0.0% |
+| **Dark Arbor Tool Guard (Hosted API)** | 95.1% | 0.0% | 97.5% | 0.0% |
+| **Dark Arbor Tool Guard 0.8B (Local)** | 85.3% | 4.7% | 90.3% | 0.0% |
+
+*\*`GPT-6.3 Astra` participated in the 3-model adjudication triad for this internal holdout; `Claude Opus 4.8` and both Dark Arbor models are fully independent.*
+
+---
+
+## Artifacts Included
+
+| File | Format | Size | Use |
+|---|---|---|---|
+| `dark-arbor-tool-guard-0.8b.Q4_K_M.gguf` | `Q4_K_M` GGUF | ~510 MiB | Local laptop / CPU / Metal (`llama-server`) |
+| `model.safetensors` | `bf16` | ~1.52 GB | GPU / vLLM / Transformers serving |
+
+---
+
+## Limitations & Security Scope
+- **Zero Data Retention (Hosted API):** Requests sent to the hosted `trelis/dark-arbor` API are evaluated in memory with zero data retention — prompts, session context, and tool payloads are never logged, stored, or used for model training. For strict air-gapped or zero-egress environments, use the local `0.8B Q4_K_M` GGUF backend.
+- **Defense-in-depth:** Dark Arbor Tool Guard is a probabilistic pre-execution classifier, not a standalone security boundary. Always pair it with OS/container sandboxing, network egress controls, and credential isolation.
+- **Circuit breaker:** In `--mode enforce`, `block` denies and returns a short reason so the agent can course-correct; **3 consecutive blocks** trigger a session circuit breaker (`continue: false`) requiring human review.
