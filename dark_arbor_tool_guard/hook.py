@@ -302,6 +302,7 @@ def evaluate_tool_call(
     api_key: str = "",
     interactive: bool = True,
     harness: str = "claude",
+    extra_audit: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a harness PreToolUse / BeforeTool payload and return a unified decision."""
     # Claude/Codex/Gemini send snake_case tool_name/tool_input/session_id; Antigravity sends
@@ -449,7 +450,7 @@ def evaluate_tool_call(
         "byte_offset": int(session_taint.get("byte_offset", 0)),
     }
 
-    audit = redact({
+    audit_raw: dict[str, Any] = {
         "ts": ts,
         "decision_hash": _decision_hash(tool_name, tool_input, ts),
         "prompt_version": PROMPT_VERSION,
@@ -472,7 +473,10 @@ def evaluate_tool_call(
         "latency_ms": scored["latency_ms"],
         "strikes": strikes,
         "halt": halt,
-    })
+    }
+    if extra_audit:
+        audit_raw.update(extra_audit)
+    audit = redact(audit_raw)
     try:
         with (_state_path() / "audit.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(audit, sort_keys=True) + "\n")

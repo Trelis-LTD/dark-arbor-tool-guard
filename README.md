@@ -24,9 +24,11 @@ dark-arbor-tool-guard install --harness all --backend api --mode shadow
 
 ### Option B — 100% Local On-Device (`0.8B Q4_K_M`, Zero Egress)
 1. Install `llama.cpp` (`brew install llama.cpp` on macOS) and download `dark-arbor-tool-guard-0.8b.Q4_K_M.gguf` from this repository.
-2. Install global hooks (auto-supervises `llama-server` on macOS via `launchd`):
+2. Install global hooks (auto-supervises `llama-server` on macOS via `launchd` with `-c 8192` context by default; override via `--ctx-size`):
 ```bash
 dark-arbor-tool-guard install --harness all --backend local --mode shadow --model /path/to/dark-arbor-tool-guard-0.8b.Q4_K_M.gguf
+# Or manage the local server directly with a custom context window:
+dark-arbor-tool-guard server install --model /path/to/dark-arbor-tool-guard-0.8b.Q4_K_M.gguf --ctx-size 8192
 ```
 
 ### Important Harness Notes
@@ -35,6 +37,51 @@ dark-arbor-tool-guard install --harness all --backend local --mode shadow --mode
 - **Restart required for BOTH `install` and `uninstall`:** Restart any already-open Claude Code or Codex sessions for hook changes to take effect.
 - **Start in `--mode shadow`:** Observe-only logging to `~/.cache/dark-arbor/audit.jsonl` (returns a neutral pass-through — never blocks and never auto-approves past your normal permission prompts). Switch to `--mode enforce` once verified.
 - Source CLI & docs: **[TrelisResearch/dark-arbor-tool-guard](https://github.com/TrelisResearch/dark-arbor-tool-guard)**.
+
+---
+
+## MCP Proxy (`mcp-proxy`)
+
+Wrap any stdio JSON-RPC 2.0 MCP server (for Claude Desktop, Cursor, or any MCP client) to guard `tools/call` requests without modifying the server:
+
+```bash
+# Shadow mode (default): zero-latency passthrough, async scoring to ~/.cache/dark-arbor/audit.jsonl
+dark-arbor-tool-guard mcp-proxy --server-name gmail --backend api --mode shadow -- npx -y @modelcontextprotocol/server-gmail
+
+# Enforce mode: blocks high-risk tool calls with JSON-RPC isError=true (fails open if backend is unreachable)
+dark-arbor-tool-guard mcp-proxy --server-name github --backend local --mode enforce -- npx -y @modelcontextprotocol/server-github
+```
+
+Supports both newline-delimited JSON-RPC and `Content-Length` framed transports.
+
+---
+
+## Local Audit Export & Explicit Inbox Sync
+
+### Local Export (`export` — 100% Offline)
+Export sanitized audit records and optional Claude/Codex transcripts to local JSONL for review before sharing:
+
+```bash
+# Default: last 50 rows, deterministic anonymization ON, sensitive personal MCP tool results OMITTED
+dark-arbor-tool-guard export --min-risk 0.15 --sample-benign 0.05 -o review.jsonl
+
+# Metadata only (no transcript hydration), or opt in to MCP results:
+dark-arbor-tool-guard export --flagged-only --metadata-only
+dark-arbor-tool-guard export --last 100 --include-mcp-results
+```
+
+By default, `export` scrubs secrets/API keys/PEM keys, home paths (`/Users/<name>`, `/home/<name>`), emails, IPv4s, phone numbers, and host/workspace names into stable per-export placeholders (`<user_1>`, `<email_1>`, `<host_1>`), and replaces sensitive personal MCP results (`gmail`, `calendar`, `granola`, `slack`, `mail`, `messages`, `whatsapp`, `imessage`, `drive`, `notes`, `notion`, `linear`, `outlook`, `teams`, `contacts`) with `[MCP_RESULT_OMITTED: <N> chars]`.
+
+### Explicit Manual Sync (`sync`)
+Upload an already-reviewed export file (or filtered local export) to a Cloudflare R2 inbox (`dark-arbor/inbox/<source_id>/<YYYY-MM-DD>/<run_id>.jsonl`) using pure-stdlib AWS SigV4. Never runs automatically, and **defaults to dry-run** unless `--yes` is passed:
+
+```bash
+# Dry-run preview (default — writes preview JSONL, prints exact target key/size, does not upload)
+dark-arbor-tool-guard sync --from-file review.jsonl
+
+# Explicitly upload (requires DARK_ARBOR_INBOX_* or R2_* env vars; skips duplicates via sync_state.json)
+dark-arbor-tool-guard sync --from-file review.jsonl --yes
+```
 
 ---
 

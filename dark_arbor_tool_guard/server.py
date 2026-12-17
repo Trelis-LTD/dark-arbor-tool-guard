@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 
 LABEL = "com.trelis.dark-arbor.guard-server"
 DEFAULT_PORT = 18421
+DEFAULT_CTX_SIZE = 8192
 DEFAULT_LOCAL_URL = f"http://127.0.0.1:{DEFAULT_PORT}/v1/chat/completions"
 _RETRYABLE_BOOTSTRAP = {5, 37}  # I/O error / operation in progress: launchd still tearing down the old copy
 
@@ -53,14 +54,23 @@ def _plist_path(home: Path) -> Path:
     return home / "Library" / "LaunchAgents" / f"{LABEL}.plist"
 
 
-def server_plist(model: Path, *, llama_server: str, port: int, log_path: Path) -> dict[str, Any]:
+def server_plist(
+    model: Path,
+    *,
+    llama_server: str,
+    port: int,
+    log_path: Path,
+    ctx_size: int = DEFAULT_CTX_SIZE,
+) -> dict[str, Any]:
+    if ctx_size <= 0:
+        raise ValueError(f"ctx_size must be positive, got {ctx_size}")
     return {
         "Label": LABEL,
         # launchd has a minimal PATH, so every path must be absolute.
         "ProgramArguments": [
             llama_server, "-m", str(model.resolve()),
             "--host", "127.0.0.1", "--port", str(port),
-            "-c", "2048", "--cache-reuse", "256", "--jinja",
+            "-c", str(ctx_size), "--cache-reuse", "256", "--jinja",
         ],
         "RunAtLoad": True,
         "KeepAlive": True,
@@ -106,6 +116,7 @@ def install_server(
     *,
     home: Path | None = None,
     port: int = DEFAULT_PORT,
+    ctx_size: int = DEFAULT_CTX_SIZE,
     llama_server: str | None = None,
     runner: Callable[..., Any] = subprocess.run,
     platform: str = sys.platform,
@@ -114,14 +125,23 @@ def install_server(
 ) -> dict[str, Any]:
     if not Path(model).is_file():  # a bad path is an error on every platform
         raise FileNotFoundError(f"guard model not found: {model}")
+    if ctx_size <= 0:
+        raise ValueError(f"ctx_size must be positive, got {ctx_size}")
     if platform != "darwin":
         return {"installed": False, "reason": "launchd supervision is macOS-only; run llama-server under your own supervisor"}
     exe = preflight(model, llama_server)
     root = home or Path.home()
     plist_path = _plist_path(root)
     log_path = root / ".cache" / "dark-arbor" / "llama-server.log"
-    plist = server_plist(Path(model), llama_server=exe, port=port, log_path=log_path)
-    res: dict[str, Any] = {"installed": True, "plist": str(plist_path), "log": str(log_path), "port": port, "dry_run": dry_run}
+    plist = server_plist(Path(model), llama_server=exe, port=port, log_path=log_path, ctx_size=ctx_size)
+    res: dict[str, Any] = {
+        "installed": True,
+        "plist": str(plist_path),
+        "log": str(log_path),
+        "port": port,
+        "ctx_size": ctx_size,
+        "dry_run": dry_run,
+    }
     if not _loaded(runner) and server_state(f"http://127.0.0.1:{port}/") != "down":
         res["warning"] = (f"something is already serving 127.0.0.1:{port} (a hand-started llama-server?). "
                           "Stop it, or the launchd copy cannot bind and will keep restarting.")

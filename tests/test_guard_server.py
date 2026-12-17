@@ -139,6 +139,58 @@ def test_plist_keeps_server_alive_with_absolute_paths(tmp_path: Path) -> None:
     assert args[args.index("-m") + 1] == str(model.resolve())
     assert args[args.index("--port") + 1] == "18421"
     assert args[args.index("--host") + 1] == "127.0.0.1"
+    assert args[args.index("-c") + 1] == "8192"
+
+
+def test_plist_and_install_server_support_custom_ctx_size(tmp_path: Path) -> None:
+    model = _model(tmp_path)
+    pl = server.server_plist(
+        model,
+        llama_server="/opt/homebrew/bin/llama-server",
+        port=18421,
+        log_path=tmp_path / "s.log",
+        ctx_size=16384,
+    )
+    args = pl["ProgramArguments"]
+    assert args[args.index("-c") + 1] == "16384"
+
+    run = FakeRunner()
+    res = server.install_server(
+        model,
+        home=tmp_path,
+        llama_server="/x/llama-server",
+        runner=run,
+        platform="darwin",
+        port=DEAD_PORT,
+        ctx_size=12288,
+        sleep=lambda s: None,
+    )
+    assert res["ctx_size"] == 12288
+    plist_path = tmp_path / "Library" / "LaunchAgents" / f"{server.LABEL}.plist"
+    written = plistlib.loads(plist_path.read_bytes())["ProgramArguments"]
+    assert written[written.index("-c") + 1] == "12288"
+
+    with pytest.raises(ValueError):
+        server.server_plist(model, llama_server="/x/llama-server", port=18421, log_path=tmp_path / "s.log", ctx_size=0)
+
+
+def test_cli_passes_default_and_custom_ctx_size(tmp_path: Path, monkeypatch) -> None:
+    from dark_arbor_tool_guard.cli import main
+
+    model = _model(tmp_path)
+    seen: list[int] = []
+
+    def fake_install_server(m, *, ctx_size=server.DEFAULT_CTX_SIZE, dry_run=False, **kw):
+        seen.append(ctx_size)
+        return {"installed": True, "ctx_size": ctx_size, "dry_run": dry_run}
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with patch("dark_arbor_tool_guard.server.install_server", side_effect=fake_install_server):
+        assert main(["server", "install", "--model", str(model), "--dry-run"]) == 0
+        assert main(["server", "install", "--model", str(model), "--ctx-size", "16384", "--dry-run"]) == 0
+        assert main(["install", "--harness", "claude", "--backend", "local", "--model", str(model),
+                     "--ctx-size", "4096", "--dry-run"]) == 0
+    assert seen == [8192, 16384, 4096]
 
 
 def test_install_server_writes_plist_and_bootstraps(tmp_path: Path) -> None:

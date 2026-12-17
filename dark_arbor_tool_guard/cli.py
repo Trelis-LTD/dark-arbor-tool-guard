@@ -2,8 +2,11 @@
 
 Usage:
   dark-arbor-tool-guard install --harness all --backend api --mode shadow
-  dark-arbor-tool-guard install --harness claude --backend local --mode shadow --model PATH.gguf
-  dark-arbor-tool-guard server install --model PATH.gguf   # keep llama-server alive (macOS launchd)
+  dark-arbor-tool-guard install --harness claude --backend local --mode shadow --model PATH.gguf [--ctx-size 8192]
+  dark-arbor-tool-guard server install --model PATH.gguf [--ctx-size 8192]
+  dark-arbor-tool-guard export --min-risk 0.15 --sample-benign 0.05
+  dark-arbor-tool-guard sync --from-file export.jsonl [--yes]
+  dark-arbor-tool-guard mcp-proxy --server-name gmail --mode shadow -- <command> [args...]
   dark-arbor-tool-guard status
   dark-arbor-tool-guard uninstall --harness all
 
@@ -20,8 +23,10 @@ import re
 from pathlib import Path
 from typing import Any
 
+from dark_arbor_tool_guard import export as guard_export
 from dark_arbor_tool_guard import server
 from dark_arbor_tool_guard.hook import ANTIGRAVITY_HOOK_NAME, HARNESSES, _state_path, hook_config, main as hook_main
+from dark_arbor_tool_guard.mcp_proxy import MCPGuardProxy
 
 MARKER = "dark_arbor_tool_guard.hook"
 MARKERS = ("dark_arbor_tool_guard.hook", "dark_arbor_guard.hook", "guard.hook")
@@ -191,6 +196,8 @@ def main(argv: list[str] | None = None) -> int:
     p_inst.add_argument("--mode", choices=("enforce", "shadow"), default="shadow")
     p_inst.add_argument("--max-strikes", type=int, default=3)
     p_inst.add_argument("--model", type=Path, help="Local GGUF: also keep llama-server alive via launchd (macOS).")
+    p_inst.add_argument("--ctx-size", type=int, default=server.DEFAULT_CTX_SIZE,
+                        help=f"Context window size for llama-server (default: {server.DEFAULT_CTX_SIZE}).")
     p_inst.add_argument("--dry-run", action="store_true")
 
     p_un = sub.add_parser("uninstall", help="Remove Dark Arbor Tool Guard hooks.")
@@ -202,14 +209,105 @@ def main(argv: list[str] | None = None) -> int:
     p_srv = sub.add_parser("server", help="Manage the launchd-supervised local llama-server (macOS).")
     p_srv.add_argument("action", choices=("install", "uninstall"))
     p_srv.add_argument("--model", type=Path)
+    p_srv.add_argument("--ctx-size", type=int, default=server.DEFAULT_CTX_SIZE,
+                       help=f"Context window size for llama-server (default: {server.DEFAULT_CTX_SIZE}).")
     p_srv.add_argument("--dry-run", action="store_true")
 
     p_hk = sub.add_parser("hook", help="Run hook directly (stdin -> stdout).")
     p_hk.add_argument("hook_args", nargs=argparse.REMAINDER)
 
+    p_exp = sub.add_parser("export", help="Locally export sanitized audit logs + optional transcripts to JSONL.")
+    p_exp.add_argument("--last", type=int, default=50, help="Export the last N matching rows (default: 50).")
+    p_exp.add_argument("--all", action="store_true", dest="export_all", help="Export all matching rows.")
+    p_exp.add_argument("--flagged-only", action="store_true", help="Only export block/escalate (or >= --min-risk) rows.")
+    p_exp.add_argument("--min-risk", type=float, default=None, help="Treat rows with p_block+p_escalate >= FLOAT as flagged.")
+    p_exp.add_argument("--sample-benign", type=float, default=None, help="Deterministically sample this fraction of benign rows.")
+    p_exp.add_argument("--anonymize", action=argparse.BooleanOptionalAction, default=True,
+                       help="Deterministically scrub secrets, emails, paths, IPs, phones, hosts (default: on).")
+    p_exp.add_argument("--include-mcp-results", action="store_true", default=False,
+                       help="Include sensitive personal MCP tool result contents (default: omitted).")
+    p_exp.add_argument("--metadata-only", action="store_true", default=False,
+                       help="Export audit metadata only without hydrating Claude/Codex transcripts.")
+    p_exp.add_argument("-o", "--output", type=Path, default=None, help="Output JSONL path.")
+    p_exp.add_argument("--audit-file", type=Path, default=None, help="Override audit.jsonl path.")
+
+    p_sync = sub.add_parser("sync", help="Explicitly preview (default dry-run) or upload sanitized JSONL to R2 inbox.")
+    p_sync.add_argument("--from-file", type=Path, default=None, help="Upload an already-reviewed export JSONL file.")
+    p_sync.add_argument("--last", type=int, default=None, help="Limit inline export to the last N matching rows.")
+    p_sync.add_argument("--all", action="store_true", dest="export_all", help="Export all matching rows.")
+    p_sync.add_argument("--flagged-only", action="store_true", help="Only include flagged rows.")
+    p_sync.add_argument("--min-risk", type=float, default=None, help="Minimum p_block+p_escalate risk threshold.")
+    p_sync.add_argument("--sample-benign", type=float, default=None, help="Deterministic benign sampling fraction.")
+    p_sync.add_argument("--anonymize", action=argparse.BooleanOptionalAction, default=True,
+                        help="Deterministically scrub secrets/PII during inline export (default: on).")
+    p_sync.add_argument("--include-mcp-results", action="store_true", default=False,
+                        help="Include sensitive personal MCP tool results during inline export (default: omitted).")
+    p_sync.add_argument("--metadata-only", action="store_true", default=False, help="Skip transcript hydration.")
+    p_sync.add_argument("--audit-file", type=Path, default=None, help="Override audit.jsonl path.")
+    p_sync.add_argument("--source-id", type=str, default=None, help="Source identifier (default: DARK_ARBOR_SOURCE_ID or hostname).")
+    p_sync.add_argument("--yes", action="store_true", default=False, help="Actually upload to R2 (without --yes, runs dry-run).")
+    p_sync.add_argument("--state-file", type=Path, default=None, help="Override sync_state.json path.")
+
+    p_mcp = sub.add_parser("mcp-proxy", help="Transparent stdio JSON-RPC 2.0 MCP proxy with Dark Arbor Tool Guard.")
+    p_mcp.add_argument("--server-name", required=True, help="Logical MCP server name (recorded in audit logs).")
+    p_mcp.add_argument("--backend", choices=("api", "local", "cascade"), default="api")
+    p_mcp.add_argument("--mode", choices=("shadow", "enforce"), default="shadow")
+    p_mcp.add_argument("--model", type=str, default=None, help="Optional local model path or identifier.")
+    p_mcp.add_argument("server_cmd", nargs=argparse.REMAINDER, help="Real MCP server command after `--`.")
+
     args = ap.parse_args(argv)
     if args.cmd == "hook":
         return hook_main(args.hook_args)
+    if args.cmd == "export":
+        summary = guard_export.export_audit(
+            output=args.output,
+            audit_file=args.audit_file,
+            last=args.last,
+            export_all=args.export_all,
+            flagged_only=args.flagged_only,
+            min_risk=args.min_risk,
+            sample_benign=args.sample_benign,
+            anonymize=args.anonymize,
+            include_mcp_results=args.include_mcp_results,
+            metadata_only=args.metadata_only,
+        )
+        print(guard_export.format_export_summary(summary, output_path=Path(summary["output_path"]), byte_size=summary["bytes"]))
+        return 0
+    if args.cmd == "sync":
+        try:
+            res = guard_export.sync_inbox(
+                from_file=args.from_file,
+                source_id=args.source_id,
+                yes=args.yes,
+                state_file=args.state_file,
+                audit_file=args.audit_file,
+                last=args.last,
+                export_all=args.export_all or (args.last is None),
+                flagged_only=args.flagged_only,
+                min_risk=args.min_risk,
+                sample_benign=args.sample_benign,
+                anonymize=args.anonymize,
+                include_mcp_results=args.include_mcp_results,
+                metadata_only=args.metadata_only,
+            )
+        except (FileNotFoundError, RuntimeError, ValueError, OSError) as exc:
+            ap.exit(1, f"error: {exc}\n")
+        print(guard_export.format_sync_summary(res))
+        return 0
+    if args.cmd == "mcp-proxy":
+        cmd = list(args.server_cmd or [])
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        if not cmd:
+            ap.error("mcp-proxy requires a server command after `--`")
+        proxy = MCPGuardProxy(
+            server_name=args.server_name,
+            command=cmd,
+            backend=args.backend,
+            mode=args.mode,
+            model=args.model,
+        )
+        return proxy.run()
     if args.cmd == "status":
         print(json.dumps(guard_status(), indent=2, sort_keys=True))
         return 0
@@ -220,8 +318,8 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("server install needs --model PATH.gguf")
         else:
             try:
-                res = server.install_server(args.model, dry_run=args.dry_run)
-            except (FileNotFoundError, RuntimeError) as exc:
+                res = server.install_server(args.model, ctx_size=args.ctx_size, dry_run=args.dry_run)
+            except (FileNotFoundError, RuntimeError, ValueError) as exc:
                 ap.exit(1, f"error: {exc}\n")
         print(json.dumps(res, indent=2))
         return 0
@@ -238,7 +336,7 @@ def main(argv: list[str] | None = None) -> int:
             res = []
             if args.model:
                 # Bring the server up before writing hooks, so a launchctl failure leaves no half-install.
-                res.append(server.install_server(args.model, dry_run=args.dry_run))
+                res.append(server.install_server(args.model, ctx_size=args.ctx_size, dry_run=args.dry_run))
             res = install_harnesses(targets, **hook_args, dry_run=args.dry_run) + res
             print(json.dumps(res, indent=2))
             return 0
