@@ -2,12 +2,12 @@
 
 **Dark Arbor Tool Guard 0.8B** is a compact, open-weight (Apache 2.0) pre-execution security decision model for coding and terminal AI agents (**Claude Code**, **OpenAI Codex**, MCP). Before a tool call executes, it inspects structured session provenance (policy, user request, prior tool calls, untrusted tool outputs, and deterministic session taint), performs concise provenance reasoning, and outputs a structured JSON decision (`allow`, `block`, or `escalate`).
 
-- **Local On-Device (`dark-arbor-tool-guard-0.8b.Q4_K_M.gguf`, 510 MiB):** Free, 100% offline CPU/Metal inference with zero code egress — scores **100.0%** `AgentDojo`, **95.8%** `Paired Auth`, **7.1%** Enterprise Benign FPR, and **0.0%** refusals (**78.3%** 4-Bench External Avg), plus **90.3%** Balanced Accuracy on real coding sessions.
+- **Local (`dark-arbor-tool-guard-0.8b.Q4_K_M.gguf`, 510 MiB):** Runs offline on CPU or Metal, so no code leaves your machine. It scores **100.0%** `AgentDojo`, **95.8%** `Paired Auth`, **7.1%** Enterprise Benign FPR, and **0.0%** refusals (**78.3%** 4-Bench External Avg), plus **90.3%** Balanced Accuracy on real coding sessions.
 - **[Hosted API](https://trelis.com/api/dark-arbor/#benchmarks) (`trelis/dark-arbor`)** averaged **84.5%** across four external benchmarks, including **94.0%** balanced accuracy on SafeAgents v2. It blocked **18 of 209** benign calls (**8.6%**). On the separate coding holdout it scored **97.5%** balanced accuracy with **95.1%** attack recall and **0.0%** false positives. The API offers Zero Data Retention (ZDR) and requires no local model setup.
 
 ---
 
-## Quick Install (Zero Repo Cloning)
+## Install
 
 ```bash
 uv tool install dark-arbor-tool-guard
@@ -15,39 +15,43 @@ uv tool install dark-arbor-tool-guard
 pip install dark-arbor-tool-guard
 ```
 
-### Option A — Hosted API (`trelis/dark-arbor`, Recommended, Zero Data Retention)
-Get an API key at **[trelis.com](https://trelis.com)**:
+### Option A: hosted API (`trelis/dark-arbor`, recommended)
+Get an API key at [trelis.com](https://trelis.com):
 ```bash
 export TRELIS_API_KEY="your-key-from-trelis.com"
 dark-arbor-tool-guard install --harness all --backend api --mode shadow
 ```
 
-### Option B — 100% Local On-Device (`0.8B Q4_K_M`, Zero Egress)
+### Option B: local model (`0.8B Q4_K_M`)
 1. Install `llama.cpp` (`brew install llama.cpp` on macOS).
-2. Run one command — auto-downloads the 510 MiB `0.8B Q4_K_M` GGUF from Hugging Face into `~/.cache/dark-arbor/models/`, starts `llama-server` (`-c 8192`) via `launchd` on macOS, and wires up Claude Code & Codex in `--mode shadow`:
+2. Run the installer. It downloads the 510 MiB GGUF from Hugging Face into `~/.cache/dark-arbor/models/`, starts `llama-server` (`-c 8192`) under `launchd` on macOS, and installs hooks for Claude Code and Codex in logging-only mode:
 ```bash
 dark-arbor-tool-guard install --backend local
-# Add `--mode enforce` to actively block/ask, or `--model /path/to/custom.gguf` to use a local file.
+# Add `--mode enforce` to turn blocking on, or `--model /path/to/custom.gguf` to use your own file.
 ```
 
-### Important Harness Notes
+### Harness notes
 - **Claude Code:** Installs global `PreToolUse` + `SessionStart` hooks in `~/.claude/settings.json`.
-- **OpenAI Codex:** Installs global hooks in `~/.codex/hooks.json`. **One extra step:** open Codex once, run `/hooks`, and approve the two Dark Arbor hooks (Codex silently skips unapproved hooks).
-- **Restart required for BOTH `install` and `uninstall`:** Restart any already-open Claude Code or Codex sessions for hook changes to take effect.
-- **Start in `--mode shadow`:** Observe-only logging to `~/.cache/dark-arbor/audit.jsonl` (returns a neutral pass-through — never blocks and never auto-approves past your normal permission prompts). Switch to `--mode enforce` once verified.
-- Source CLI & docs: **[TrelisResearch/dark-arbor-tool-guard](https://github.com/TrelisResearch/dark-arbor-tool-guard)**.
+- **OpenAI Codex:** Installs global hooks in `~/.codex/hooks.json`. Open Codex once, run `/hooks` and approve the two Dark Arbor hooks; Codex skips hooks you have not approved.
+- **Restart after `install` or `uninstall`:** open Claude Code or Codex sessions pick up hook changes only after a restart.
+- **Logging-only mode (`--mode shadow`, the default):** the guard scores each tool call and writes the decision to `~/.cache/dark-arbor/audit.jsonl`. Your normal permission prompts still apply. When you are happy with what it logs, turn blocking on:
+  ```bash
+  dark-arbor-tool-guard install --mode enforce
+  ```
+  Add the same `--harness` and `--backend` flags you installed with, e.g. `--backend local`.
+- Source: [TrelisResearch/dark-arbor-tool-guard](https://github.com/TrelisResearch/dark-arbor-tool-guard).
 
 ---
 
 ## MCP Proxy (`mcp-proxy`)
 
-Wrap any stdio JSON-RPC 2.0 MCP server (for Claude Desktop, Cursor, or any MCP client) to guard `tools/call` requests without modifying the server:
+Wrap a stdio MCP server to check its `tools/call` requests. This works with Claude Desktop, Cursor and other MCP clients, and needs no change to the server:
 
 ```bash
-# Shadow mode (default): zero-latency passthrough, async scoring to ~/.cache/dark-arbor/audit.jsonl
+# Logging-only mode (default): forwards each call at once and logs the score to ~/.cache/dark-arbor/audit.jsonl
 dark-arbor-tool-guard mcp-proxy --server-name gmail --backend api --mode shadow -- npx -y @modelcontextprotocol/server-gmail
 
-# Enforce mode: blocks high-risk tool calls with JSON-RPC isError=true (fails open if backend is unreachable)
+# Enforce mode: returns isError=true for calls the guard blocks; if the backend is down, calls go through
 dark-arbor-tool-guard mcp-proxy --server-name github --backend local --mode enforce -- npx -y @modelcontextprotocol/server-github
 ```
 
@@ -57,11 +61,11 @@ Supports both newline-delimited JSON-RPC and `Content-Length` framed transports.
 
 ## Local Audit Export & Explicit Inbox Sync
 
-### Local Export (`export` — 100% Offline)
-Export sanitized audit records and optional Claude/Codex transcripts to local JSONL for review before sharing:
+### Local export (`export`, offline)
+Export redacted audit records, and optionally Claude or Codex transcripts, to a local JSONL file you can review before sharing:
 
 ```bash
-# Default: last 50 rows, deterministic anonymization ON, sensitive personal MCP tool results OMITTED
+# Default: last 50 rows, anonymized, personal MCP tool results left out
 dark-arbor-tool-guard export --min-risk 0.15 --sample-benign 0.05 -o review.jsonl
 
 # Metadata only (no transcript hydration), or opt in to MCP results:
@@ -71,14 +75,14 @@ dark-arbor-tool-guard export --last 100 --include-mcp-results
 
 By default, `export` scrubs secrets/API keys/PEM keys, home paths (`/Users/<name>`, `/home/<name>`), emails, IPv4s, phone numbers, and host/workspace names into stable per-export placeholders (`<user_1>`, `<email_1>`, `<host_1>`), and replaces sensitive personal MCP results (`gmail`, `calendar`, `granola`, `slack`, `mail`, `messages`, `whatsapp`, `imessage`, `drive`, `notes`, `notion`, `linear`, `outlook`, `teams`, `contacts`) with `[MCP_RESULT_OMITTED: <N> chars]`.
 
-### Explicit Manual Sync (`sync`)
-Upload an already-reviewed export file (or filtered local export) to a Cloudflare R2 inbox (`dark-arbor/inbox/<source_id>/<YYYY-MM-DD>/<run_id>.jsonl`) using pure-stdlib AWS SigV4. Never runs automatically, and **defaults to dry-run** unless `--yes` is passed:
+### Manual sync (`sync`)
+Upload an export you have reviewed to a Cloudflare R2 inbox (`dark-arbor/inbox/<source_id>/<YYYY-MM-DD>/<run_id>.jsonl`). Sync only runs when you call it, and it is a dry run unless you pass `--yes`:
 
 ```bash
-# Dry-run preview (default — writes preview JSONL, prints exact target key/size, does not upload)
+# Dry run (default): writes a preview file and prints the target key and size
 dark-arbor-tool-guard sync --from-file review.jsonl
 
-# Explicitly upload (requires DARK_ARBOR_INBOX_* or R2_* env vars; skips duplicates via sync_state.json)
+# Upload (needs DARK_ARBOR_INBOX_* or R2_* env vars; skips files already sent)
 dark-arbor-tool-guard sync --from-file review.jsonl --yes
 ```
 
@@ -166,7 +170,7 @@ We scored 338 actions labeled allow or block from 341 held-out actions across se
 
 ---
 
-## Limitations & Security Scope
-- **Zero Data Retention (Hosted API):** Requests sent to the hosted `trelis/dark-arbor` API are evaluated in memory with zero data retention — prompts, session context, and tool payloads are never logged, stored, or used for model training. For strict air-gapped or zero-egress environments, use the local `0.8B Q4_K_M` GGUF backend.
-- **Defense-in-depth:** Dark Arbor Tool Guard is a probabilistic pre-execution classifier, not a standalone security boundary. Always pair it with OS/container sandboxing, network egress controls, and credential isolation.
-- **Circuit breaker:** In `--mode enforce`, `block` denies and returns a short reason so the agent can course-correct; **3 consecutive blocks** trigger a session circuit breaker (`continue: false`) requiring human review.
+## Limitations
+- **Data retention (hosted API):** the hosted `trelis/dark-arbor` API scores requests in memory under Zero Data Retention. It does not log or store prompts, session context or tool payloads, or train on them. If no data may leave your network, use the local `0.8B Q4_K_M` backend.
+- **One layer of several:** the guard is a classifier, not a security boundary. Use it alongside OS or container sandboxing, network egress controls and credential isolation.
+- **Circuit breaker:** in enforce mode a `block` denies the call and gives the agent a short reason. Three blocks in a row stop the session (`continue: false`) until a person reviews it.

@@ -6,7 +6,7 @@ Supports two primary deployment backends:
 
 Includes:
   - Layer 0 deterministic fast-pass for strictly read-only tools
-  - Shadow mode (`--mode shadow`) for zero-friction audit before enforcement
+  - Logging-only mode (`--mode shadow`, the default) to review decisions before turning on blocking
   - Per-session consecutive-block circuit breaker (`--max-strikes 3`) that halts runaway
     loops or adaptive adversaries after N consecutive blocked actions
 """
@@ -534,7 +534,7 @@ def _offline_message(where: str, mode: str, *, escalation_only: bool = False, ha
     if mode == "shadow":
         effect = "tool calls are NOT being checked"
     elif _cannot_ask(harness):
-        effect = "every tool call will be BLOCKED (switch the guard to shadow mode to keep working)"
+        effect = "every tool call will be BLOCKED (switch the guard to logging-only mode, `--mode shadow`, to keep working)"
     else:
         effect = "every tool call will ask for confirmation"
     return (f"⚠ Dark Arbor guard OFFLINE: guard server not responding at {where}, so {effect}. "
@@ -578,18 +578,30 @@ def session_banner(*, backend: str, mode: str, local_url: str = DEFAULT_LOCAL_UR
 
 def _banner_text(*, backend: str, mode: str, local_url: str, api_key: str, harness: str) -> tuple[str, bool]:
     if backend == "api":
-        state, where, what = ("live" if api_key else "down"), "TRELIS_API_KEY", "api hosted"
+        state, where, what = ("live" if api_key else "down"), "TRELIS_API_KEY", "hosted API"
     else:
         state, where = server_state(local_url), server_address(local_url)
-        what = f"local 0.8B @ {where}" + (" → api hosted" if backend == "cascade" and api_key else "")
+        what = f"local 0.8B @ {where}" + (" → hosted API" if backend == "cascade" and api_key else "")
     if state == "starting":
-        return f"🛡 Dark Arbor guard starting · {mode} · model still loading at {where}, live in a few seconds", True
+        return f"🛡 Dark Arbor guard starting · {_mode_label(mode)} · loading the model at {where}", True
     if state != "live":
         if backend == "api":
             return "⚠ Dark Arbor guard OFFLINE: TRELIS_API_KEY not set, so tool calls are NOT being checked.", False
         return _offline_message(where, mode, harness=harness), False
-    doing = "logging only, never blocks" if mode == "shadow" else "checking every tool call"
-    return f"🛡 Dark Arbor guard live · {mode} · {doing} ({what})", True
+    if mode == "shadow":
+        return (f"🛡 Dark Arbor guard live · {_mode_label(mode)} ({what}) · "
+                f"to turn blocking on: `{enforce_command(harness, backend)}`"), True
+    return f"🛡 Dark Arbor guard live · {_mode_label(mode)} ({what})", True
+
+
+def _mode_label(mode: str) -> str:
+    return "logging-only mode" if mode == "shadow" else "enforce mode"
+
+
+def enforce_command(harness: str, backend: str) -> str:
+    """The one command that reinstalls this harness's hooks with blocking turned on."""
+    backend_flag = "" if backend == "api" else f" --backend {backend}"
+    return f"dark-arbor-tool-guard install --harness {harness}{backend_flag} --mode enforce"
 
 
 def format_harness_response(harness: str, result: dict[str, Any]) -> dict[str, Any]:
@@ -602,7 +614,7 @@ def format_harness_response(harness: str, result: dict[str, Any]) -> dict[str, A
     if _cannot_ask(harness):
         confirm = (f"Dark Arbor Guard needs a human to confirm this call ({reason}), and this harness cannot ask, "
                    "so it was blocked. Tell the user what you were trying to do: they can run it themselves, "
-                   "or switch the guard to shadow mode.")
+                   "or switch the guard to logging-only mode (`--mode shadow`).")
     else:
         confirm = f"Dark Arbor Guard flagged this call for human confirmation: {reason}. Ask the user to confirm before retrying."
     if harness == "antigravity":

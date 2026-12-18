@@ -1,10 +1,10 @@
 """Transparent stdio JSON-RPC 2.0 MCP proxy with Dark Arbor Tool Guard scoring (stdlib only).
 
 Wraps any stdio MCP server subprocess and intercepts client -> server `tools/call` requests:
-  - `--mode shadow` (default): forwards immediately with zero blocking latency and scores
-    asynchronously on a daemon worker thread, logging redacted decisions to `audit.jsonl`.
-  - `--mode enforce`: scores synchronously before forwarding; on `block`, returns a JSON-RPC
-    2.0 `isError: true` result without invoking the real MCP server (fails open if backend is down).
+  - `--mode shadow` (default, logging-only): forwards each call at once and scores it on a
+    background thread, logging redacted decisions to `audit.jsonl`.
+  - `--mode enforce`: scores before forwarding; on `block`, returns a JSON-RPC 2.0
+    `isError: true` result without calling the real MCP server. If the backend is down, calls go through.
 
 Supports both newline-delimited JSON-RPC (standard MCP stdio) and `Content-Length` framing.
 """

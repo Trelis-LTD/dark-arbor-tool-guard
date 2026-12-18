@@ -229,10 +229,20 @@ def test_uninstall_server_boots_out_and_removes_plist(tmp_path: Path) -> None:
 
 # --- visibility: session banner -------------------------------------------------------
 
-@pytest.mark.parametrize("mode,word", [("shadow", "logging only"), ("enforce", "checking")])
+@pytest.mark.parametrize("mode,word", [("shadow", "logging-only mode"), ("enforce", "enforce mode")])
 def test_session_banner_live(health_server, mode, word) -> None:
     msg = session_banner(backend="local", mode=mode, local_url=health_server)["systemMessage"]
-    assert "live" in msg and mode in msg and word in msg
+    assert "live" in msg and word in msg
+    assert "never" not in msg
+
+
+def test_logging_only_banner_gives_the_enforce_command(health_server) -> None:
+    shadow = session_banner(backend="local", mode="shadow", local_url=health_server)["systemMessage"]
+    assert "`dark-arbor-tool-guard install --harness claude --backend local --mode enforce`" in shadow
+    enforce = session_banner(backend="local", mode="enforce", local_url=health_server)["systemMessage"]
+    assert "install" not in enforce
+    api = session_banner(backend="api", mode="shadow", api_key="k", harness="codex")["systemMessage"]
+    assert "`dark-arbor-tool-guard install --harness codex --mode enforce`" in api
 
 
 def test_session_banner_offline_is_loud() -> None:
