@@ -279,6 +279,14 @@ def test_cli_reports_a_failed_server_uninstall_without_a_traceback(tmp_path: Pat
         assert exc.value.code == 1 and "nothing was stopped" in capsys.readouterr().err
 
 
+def test_linux_unit_uses_an_absolute_llama_server_path(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    run = lambda cmd, **_kw: SimpleNamespace(returncode=3 if "is-active" in cmd else 0, stdout="", stderr="")  # noqa: E731
+    res = server.install_server(_model(tmp_path), home=tmp_path, llama_server="bin/llama-server", runner=run,
+                                platform="linux", port=DEAD_PORT)
+    assert f'ExecStart="{tmp_path}/bin/llama-server"' in Path(res["unit"]).read_text()
+
+
 def test_linux_without_a_user_service_manager_gives_the_command_to_run(tmp_path: Path) -> None:
     no_bus = lambda cmd, **_kw: SimpleNamespace(returncode=1, stdout="", stderr="Failed to connect to bus")  # noqa: E731
     res = server.install_server(_model(tmp_path), home=tmp_path, llama_server="/x/llama-server", runner=no_bus, platform="linux")

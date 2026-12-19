@@ -22,6 +22,9 @@ def _masked(command: str) -> str:
     ("PASSWORD=hunter2secret deploy", "hunter2secret"),
     ("cd x && API_KEY=abc123def ./run > out.txt", "abc123def"),
     ("deploy --password=hunter2secret && ls", "hunter2secret"),
+    ("env -u TOKEN PASSWORD=hunter2secret deploy", "hunter2secret"),
+    ("x --token PASSWORD=abcdef", "abcdef"),
+    ("TOKEN=$T PASSWORD=hunter2secret deploy", "hunter2secret"),
     ("psql postgres://me:hunter2secret@db/x", "me:hunter2secret"),
 ])
 def test_masks_the_value_and_keeps_the_command(command: str, secret: str) -> None:

@@ -44,12 +44,11 @@ def _looks_literal(value: str) -> bool:
 
 def _mask_named(m: re.Match[str]) -> str:
     value = m["quoted"] or m["bare"]
-    flag = m["name"].startswith("--")
-    if not flag and not m["sep"].strip():
-        return m[0]  # prose such as "token abc"
+    prose = not m["sep"].strip() and not m["name"].startswith("--")  # "token abc"
     attached = m["sep"] == "=" and not m["scheme"]  # NAME=VALUE: the name stays visible in the same word
-    if "$" in value or not (attached and len(value) >= 6 or _looks_literal(value)):
-        return m[0]
+    if prose or "$" in value or not (attached and len(value) >= 6 or _looks_literal(value)):
+        head = len(m["name"])  # leave this one, but check the rest: `-u TOKEN PASSWORD=...`
+        return m[0][:head] + _NAMED_RE.sub(_mask_named, m[0][head:])
     return f"{m['name']}{m['sep']}{m['scheme'] or ''}{m['quote'] or ''}{REDACTED}"
 
 

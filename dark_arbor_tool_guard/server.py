@@ -207,7 +207,7 @@ def preflight(model: Path, llama_server: str | None = None, *, require_model_fil
     exe = llama_server or shutil.which("llama-server")
     if not exe:
         raise FileNotFoundError("llama-server not on PATH (install with: brew install llama.cpp)")
-    return exe
+    return os.path.abspath(exe)  # launchd and systemd need an absolute path
 
 
 def install_server(
@@ -231,7 +231,7 @@ def install_server(
         raise FileNotFoundError(f"guard model not found: {resolved_model}")
     exe_linux = llama_server or shutil.which("llama-server")
     if platform == "linux" and exe_linux and _has_user_systemd(runner):
-        unit = _install_unit(resolved_model, exe=exe_linux, port=port, ctx_size=ctx_size, home=home or Path.home(),
+        unit = _install_unit(resolved_model, exe=os.path.abspath(exe_linux), port=port, ctx_size=ctx_size, home=home or Path.home(),
                              runner=runner, dry_run=dry_run)
         extra = {"would_download": True, "download_url": DEFAULT_GGUF_URL} if would_download else {"downloaded": True} if dl_flag else {}
         return {**unit, "model": str(resolved_model), "ctx_size": ctx_size, **extra}

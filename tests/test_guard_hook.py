@@ -262,6 +262,7 @@ def test_both_keeps_the_local_verdict_when_hosted_fails(tmp_path: Path, monkeypa
     with patch("dark_arbor_tool_guard.hook._score_openai_compat", side_effect=[block, urllib.error.URLError("down")]):
         res = evaluate_tool_call(call, backend="both", mode="shadow", api_key="k")
     assert res["decision"] == "allow" and res["shadow_decision"] == "block"
+    assert "local 0.8B is still checking." in res["notice"]
     row = json.loads((tmp_path / "audit.jsonl").read_text().splitlines()[-1])
     assert row["layer"] == "layer2_api_error" and row["model_pin"]["model"] == DEFAULT_LOCAL_MODEL
     allow = {"raw": "allow", "p_allow": 0.98, "p_block": 0.01, "p_escalate": 0.01, "latency_ms": 9.0}

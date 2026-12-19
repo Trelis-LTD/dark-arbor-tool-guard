@@ -451,6 +451,9 @@ def evaluate_tool_call(
                              escalation_only=layer1_probs is not None and failed == api_url, harness=harness)
     if notice and local_failed and layer2_probs is not None:
         notice = _local_down_message(server_address(local_url))
+    elif notice and backend == "both" and layer1_probs is not None:
+        notice = (f"⚠ Dark Arbor guard: hosted model not responding at {server_address(api_url)}. "
+                  "The local 0.8B is still checking. Run `dark-arbor-tool-guard status`.")
 
     if scored["p_block"] >= tau_block:
         decision = "block"
