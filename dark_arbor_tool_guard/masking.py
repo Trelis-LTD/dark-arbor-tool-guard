@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from typing import Any
 
 REDACTED = "[REDACTED]"
@@ -19,7 +20,7 @@ SECRET_VAL_RE = re.compile(
 _FIELD = (r"(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|private[_-]?key|secret(?:[_-]?key)?|token|password|passwd"
           r"|passphrase|authorization|cookie)")
 _OPTION_RE = re.compile(r"-[A-Za-z]|--[A-Za-z][\w-]*(?:=.*)?", re.S)
-_MASKED_NAME_RE = re.compile(r"""(\w[\w-]*)\\?["']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?\\?["']?\[REDACTED\]""", re.I)
+_MASKED_NAME_RE = re.compile(r"""(?<![\w-])(\w[\w-]*)\\?["']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?\\?["']?\[REDACTED\]""", re.I)
 _FLAG_RE = re.compile(rf"--[\w.-]*{_FIELD}", re.I)
 _ASSIGNMENT_RE = re.compile(rf"[\w-]*{_FIELD}=", re.I)
 _SENSITIVE_KEY_RE = re.compile(_FIELD + r"\Z", re.I)
@@ -70,6 +71,7 @@ def _mask_named(text: str) -> str:
         value = m["quoted"] or m["bare"]
         flag = m["name"].startswith("--")
         prose = not m["sep"].strip() and not flag  # "token abc"
+        prose = prose or m["sep"] == ":" and value[0] in "-=+?"  # ${TOKEN:-command}
         attached = m["sep"] == "=" and not m["scheme"]  # NAME=VALUE: the name stays visible in the same word
         if prose or not _is_secret(value, quote=m["quote"] or "", attached=attached, flag=flag):
             start = m.end("name")  # leave this one, but check what follows: `-u TOKEN PASSWORD=...`
@@ -148,10 +150,11 @@ def mask_action(action: Any) -> Any:
     """Mask a proposed action, or raise `NotSent` if that would hide part of what it runs."""
     masked = _mask_action(action)
     texts = _strings(masked)
-    names = [name.lower() for text in texts for name in _MASKED_NAME_RE.findall(text)]
-    for name in set(names):
-        uses = sum(len(re.findall(rf"(?<!\w){re.escape(name)}(?!\w)", text, re.I)) for text in texts)
-        if uses > names.count(name):  # `TOKEN=whoami; "$TOKEN"`: the hidden value may be what runs
+    # Compare last words ("token" for "my-token"), counted once so a long call stays fast.
+    names = Counter(re.findall(r"\w+", name.lower())[-1] for text in texts for name in _MASKED_NAME_RE.findall(text))
+    words = Counter(word for text in texts for word in re.findall(r"\w+", text.lower())) if names else {}
+    for name, masked_uses in names.items():
+        if words[name] > masked_uses:  # `TOKEN=whoami; "$TOKEN"`: the hidden value may be what runs
             raise NotSent(f"{name} is used again in this call, so its value cannot be hidden")
     return masked
 
