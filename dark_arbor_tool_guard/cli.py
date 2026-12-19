@@ -172,7 +172,9 @@ def guard_status(home: Path | None = None) -> dict[str, Any]:
         m = re.search(r"(?:dark_arbor_tool_guard|dark_arbor_guard|guard)\.hook[^\"]*--mode (\w+)", text)
         b = re.search(r"(?:dark_arbor_tool_guard|dark_arbor_guard|guard)\.hook[^\"]*--backend (\w+)", text)
         harnesses[h] = {"installed": MARKER in text, "mode": m.group(1) if m else None,
-                        "backend": b.group(1) if b else None, "last_call": last.get(h)}
+                        "backend": b.group(1) if b else None, "last_call": last.get(h),
+                        # Before 0.2.8 the command could import code from the project folder.
+                        "reinstall_needed": bool(re.search(r"-m (?:dark_arbor_tool_guard|dark_arbor_guard|guard)\.hook", text))}
     audit_path = _state_path() / "audit.jsonl"
     rows = [ln for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip()] if audit_path.is_file() else []
     # A failed call is logged as "escalate", which looks like a verdict: count failures separately.
