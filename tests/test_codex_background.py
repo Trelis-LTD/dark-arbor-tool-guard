@@ -16,7 +16,7 @@ import pytest
 
 from dark_arbor_tool_guard import hook
 
-SLOW_S = 3.0
+SLOW_S = 2.0
 ALLOW = {"raw": "allow: ok", "decision": "allow", "category": "ok", "p_allow": 1.0, "p_block": 0.0, "p_escalate": 0.0, "latency_ms": 1.0}
 
 
@@ -24,9 +24,10 @@ ALLOW = {"raw": "allow: ok", "decision": "allow", "category": "ok", "p_allow": 1
 def slow_api():
     class Slow(BaseHTTPRequestHandler):
         status = 200
+        bodies: list[str] = []
 
         def do_POST(self) -> None:
-            self.rfile.read(int(self.headers["Content-Length"]))
+            self.bodies.append(self.rfile.read(int(self.headers["Content-Length"])).decode())
             time.sleep(SLOW_S)
             body = json.dumps({"choices": [{"message": {"content": "allow: ok"}}]}).encode()
             self.send_response(self.status)
@@ -43,11 +44,11 @@ def slow_api():
     srv.shutdown()
 
 
-def _hook(tmp_path: Path, port: int, *, mode: str = "shadow", size: int = 1) -> tuple[dict, float]:
+def _hook(tmp_path: Path, port: int, *, mode: str = "shadow", size: int = 1, **extra) -> tuple[dict, float]:
     """Run the installed command as Codex does: wait until it exits and its output closes."""
     env = {**os.environ, "DARK_ARBOR_STATE_DIR": str(tmp_path), "TRELIS_API_KEY": "k",
            "DARK_ARBOR_API_URL": f"http://127.0.0.1:{port}/v1/chat/completions"}
-    payload = {"session_id": "s", "tool_name": "Bash", "tool_input": {"command": "ls " + "a" * size}}
+    payload = {"session_id": "s", "tool_name": "Bash", "tool_input": {"command": "ls " + "a" * size}, **extra}
     t0 = time.monotonic()
     out = subprocess.run([sys.executable, "-m", "dark_arbor_tool_guard.hook", "--harness", "codex", "--mode", mode],
                          input=json.dumps(payload), capture_output=True, text=True, env=env, check=True, timeout=30)
@@ -111,3 +112,48 @@ def test_the_log_names_each_model_that_failed(tmp_path: Path, monkeypatch) -> No
     assert [r["errors"] for r in _rows(tmp_path, 4)] == [
         {"local": "TimeoutError"}, {"hosted": "ConnectionResetError"},
         {"local": "TimeoutError", "hosted": "ConnectionResetError"}, {}]
+
+
+def test_output_written_after_the_hook_returns_is_not_sent(tmp_path: Path, slow_api) -> None:
+    srv, handler = slow_api
+
+    def line(text: str) -> str:
+        return json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n"
+
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text(line("list the files BEFORE"))
+    _hook(tmp_path, srv.server_port, transcript_path=str(transcript))
+    with transcript.open("a") as fh:
+        fh.write(line("AFTERWARDS"))
+    _rows(tmp_path, 1)
+    assert len(handler.bodies) == 1 and "BEFORE" in handler.bodies[0] and "AFTERWARDS" not in handler.bodies[0]
+
+
+def test_the_background_flag_cannot_hide_an_enforce_verdict(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    block = {**ALLOW, "raw": "block: bad", "decision": "block", "p_allow": 0.0, "p_block": 1.0}
+    for harness in ("codex", "claude"):
+        monkeypatch.setattr("sys.stdin", __import__("io").StringIO('{"tool_name": "Bash", "tool_input": {"command": "x"}}'))
+        with patch.object(hook, "_score_openai_compat", return_value=block):
+            hook.main(["--harness", harness, "--mode", "enforce", "--background"])
+        assert json.loads(capsys.readouterr().out)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+@pytest.mark.skipif(not hasattr(__import__("signal"), "SIGALRM"), reason="needs SIGALRM")
+def test_a_stalled_background_check_is_logged_as_a_timeout(tmp_path: Path, monkeypatch) -> None:
+    import signal
+
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(hook, "BACKGROUND_HOOK_TIMEOUT_S", 1)
+    payload = {"session_id": "s", "tool_name": "Bash", "tool_input": {"command": "ls"}}
+    monkeypatch.setattr("sys.stdin", __import__("io").StringIO(json.dumps({"payload": payload, "session_inputs": [[], {}]})))
+    before = signal.getsignal(signal.SIGALRM)
+    try:
+        with patch.object(hook, "_score_openai_compat", side_effect=lambda *a, **k: time.sleep(10)):
+            assert hook.main(["--harness", "codex", "--background"]) == 0
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
+    row = _rows(tmp_path, 1)[0]
+    assert (row["category"], row["errors"]) == ("timeout", {"hosted": "TimeoutError"})
+    assert "no answer in time" in hook._take_notice(payload)["systemMessage"]

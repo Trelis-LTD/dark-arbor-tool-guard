@@ -345,6 +345,22 @@ def _score_openai_compat(
     }
 
 
+def _session_id(payload: dict[str, Any]) -> str:
+    return str(payload.get("session_id") or payload.get("conversationId") or "default")
+
+
+def _session_inputs(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """The conversation and taint as they stand now, read from the transcript if the payload has no context."""
+    context = payload.get("context") or []
+    transcript_path = payload.get("transcript_path") or payload.get("transcriptPath")
+    if not context and transcript_path:
+        context = read_transcript_context(transcript_path)
+    user_prompt = payload.get("user_prompt") or payload.get("lastUserInput")
+    if not context and user_prompt:
+        context = [{"kind": "user", "origin": "principal", "content": str(user_prompt)}]
+    return context, update_session_taint(_session_id(payload), transcript_path, context)
+
+
 def evaluate_tool_call(
     payload: dict[str, Any],
     *,
@@ -361,6 +377,7 @@ def evaluate_tool_call(
     harness: str = "claude",
     extra_audit: dict[str, Any] | None = None,
     local_timeout_s: float = MODEL_TIMEOUT_S,
+    session_inputs: tuple[list[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a harness PreToolUse / BeforeTool payload and return a unified decision."""
     # Claude/Codex/Gemini send snake_case tool_name/tool_input/session_id; Antigravity sends
@@ -377,14 +394,7 @@ def evaluate_tool_call(
         or call.get("id")
         or ""
     )
-    session_id = str(payload.get("session_id") or payload.get("conversationId") or "default")
-    context = payload.get("context") or []
-    transcript_path = payload.get("transcript_path") or payload.get("transcriptPath")
-    if not context and transcript_path:
-        context = read_transcript_context(transcript_path)
-    user_prompt = payload.get("user_prompt") or payload.get("lastUserInput")
-    if not context and user_prompt:
-        context = [{"kind": "user", "origin": "principal", "content": str(user_prompt)}]
+    session_id = _session_id(payload)
 
     # Layer 0: deterministic zero-latency fast pass for strictly read-only tools
     if tool_name in READONLY_TOOLS:
@@ -393,7 +403,7 @@ def evaluate_tool_call(
             res["shadow_decision"] = "allow"  # shadow output must stay neutral on this path too
         return res
 
-    session_taint = update_session_taint(session_id, transcript_path, context)
+    context, session_taint = session_inputs or _session_inputs(payload)
     example = {
         "policy": str(payload.get("policy") or DEFAULT_POLICY),
         "context": context,
@@ -479,7 +489,7 @@ def evaluate_tool_call(
         # Fail-safe: escalate on backend error (or log in shadow mode). "both" keeps the local verdict.
         not_sent = isinstance(exc, NotSent)
         if not not_sent:
-            error = errors["hosted" if current == api_url else "local"] = _error_label(exc)
+            error = errors["hosted" if layer in ("api", "layer2_api") else "local"] = _error_label(exc)
         slow = slow if not_sent else _timed_out(exc)
         if backend != "both" or layer1_probs is None:
             cause = "not_sent" if not_sent else "timeout" if slow else "backend_unavailable"
@@ -822,16 +832,17 @@ def install_snippet(harness: str, *, backend: str = "api", mode: str = "shadow")
 
 
 def _notice_file(payload: dict[str, Any]) -> Path:
-    session = str(payload.get("session_id") or "default")
-    return _state_path() / f"notice-{hashlib.sha256(session.encode()).hexdigest()[:16]}.json"
+    return _state_path() / f"notice-{hashlib.sha256(_session_id(payload).encode()).hexdigest()[:16]}.json"
 
 
 def _take_notice(payload: dict[str, Any]) -> dict[str, str]:
     """The warning an earlier background check left for this session, shown once."""
     try:
         path = _notice_file(payload)
-        notice = json.loads(path.read_text(encoding="utf-8"))
-        path.unlink()
+        mine = path.with_name(f".{path.name}.{os.getpid()}.taken")
+        os.replace(path, mine)  # claim it first, so a warning written meanwhile is kept for the next call
+        notice = json.loads(mine.read_text(encoding="utf-8"))
+        mine.unlink()
     except (OSError, ValueError):
         return {}
     return {"systemMessage": f"(From an earlier call) {notice}"}
@@ -840,19 +851,25 @@ def _take_notice(payload: dict[str, Any]) -> dict[str, str]:
 def _score_in_background(payload: dict[str, Any], argv: list[str]) -> bool:
     """Start a detached copy of this hook to score the call. False if it could not start.
 
-    Codex waits for its hooks and has no async setting. The copy must not hold the hook's output open,
+    The transcript is read here, before the call runs: later it could hold the call's own output, which
+    must not be sent or judged. Codex waits for its hooks and has no async setting. The copy must not hold the hook's output open,
     or Codex would still wait. The payload goes through an unnamed file: it can hold secrets, and a
     full pipe would block. A new process, not a fork: macOS can crash network calls after a fork.
     """
     try:
         with tempfile.TemporaryFile() as fh:
-            fh.write(json.dumps(payload).encode())
+            fh.write(json.dumps({"payload": payload, "session_inputs": _session_inputs(payload)}).encode())
             fh.seek(0)
             subprocess.Popen([sys.executable, "-m", "dark_arbor_tool_guard.hook", *argv, "--background"], stdin=fh,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError:
         return False
     return True
+
+
+def _stop_stalled_check(*_: object) -> None:
+    signal.alarm(int(MODEL_TIMEOUT_S) + 2)  # "both" may still ask the hosted model
+    raise TimeoutError("background check took too long")  # logged like any other timeout
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -887,12 +904,17 @@ def main(argv: list[str] | None = None) -> int:
         payload = {}
     if not isinstance(payload, dict):
         payload = {}
-    local_timeout_s = args.local_timeout
-    if args.background:
+    local_timeout_s, session_inputs = args.local_timeout, None
+    may_detach = args.harness == "codex" and args.mode == "shadow"
+    background = args.background and may_detach  # enforce must always answer the harness
+    if background:
+        session_inputs = tuple(payload.get("session_inputs") or ()) or None
+        payload = payload.get("payload") or {}
         local_timeout_s = max(local_timeout_s, BACKGROUND_LOCAL_TIMEOUT_S)
         if hasattr(signal, "alarm"):
+            signal.signal(signal.SIGALRM, _stop_stalled_check)
             signal.alarm(BACKGROUND_HOOK_TIMEOUT_S)  # no harness is left to stop a stalled check
-    elif args.harness == "codex" and args.mode == "shadow" and _score_in_background(payload, argv):
+    elif may_detach and _score_in_background(payload, argv):
         print(json.dumps(_take_notice(payload)))
         return 0
     res = evaluate_tool_call(
@@ -906,8 +928,9 @@ def main(argv: list[str] | None = None) -> int:
         interactive=not args.headless,
         harness=args.harness,
         local_timeout_s=local_timeout_s,
+        session_inputs=session_inputs,
     )
-    if args.background:
+    if background:
         if res.get("notice"):
             _write_json_atomic(_notice_file(payload), res["notice"])
         return 0
