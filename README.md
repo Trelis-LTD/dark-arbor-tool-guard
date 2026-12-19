@@ -36,7 +36,7 @@ To compare the two models, `--backend both` scores every call with the local and
 - **Claude Code:** Installs global `PreToolUse` + `SessionStart` hooks in `~/.claude/settings.json`.
 - **OpenAI Codex:** Installs global hooks in `~/.codex/hooks.json`. Open Codex once, run `/hooks` and approve the two Dark Arbor hooks; Codex skips hooks you have not approved.
 - **Restart after `install` or `uninstall`:** open Claude Code or Codex sessions pick up hook changes only after a restart.
-- **Logging-only mode (`--mode shadow`, the default):** the guard scores each tool call and writes the decision to `~/.cache/dark-arbor/audit.jsonl`. Your normal permission prompts still apply. In Claude Code the scoring runs in the background, so it adds no delay. When you are happy with what it logs, turn blocking on:
+- **Logging-only mode (`--mode shadow`, the default):** the guard scores each tool call and writes the decision to `~/.cache/dark-arbor/audit.jsonl`. Your normal permission prompts still apply. In Claude Code the scoring runs in the background, so it adds no delay and can wait up to 25 seconds for a busy local model. When you are happy with what it logs, turn blocking on:
   ```bash
   dark-arbor-tool-guard install --mode enforce
   ```
