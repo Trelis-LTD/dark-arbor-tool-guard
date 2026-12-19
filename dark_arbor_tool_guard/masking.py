@@ -39,7 +39,7 @@ _NAMED_RE = re.compile(
 
 
 # "password": "any text", also when the JSON is itself inside a string.
-_QUOTED_FIELD_RE = re.compile(rf"""(?P<head>{_FIELD}\\*["']\s*:\s*)(?P<quote>\\*["'])(?P<value>(?:(?!(?P=quote))(?:\\.|[^\\])){{0,4096}})(?P=quote)""", re.I | re.S)
+_QUOTED_FIELD_RE = re.compile(rf"""(?P<head>{_FIELD}\\*["']\s*:\s*)(?P<quote>\\*["'])(?P<value>(?:(?!(?P=quote))(?:\\.|[^\\\r\n])){{0,4096}})(?P=quote)""", re.I | re.S)
 _VARIABLE_RE = re.compile(r"(?:(?:bearer|basic)\s+)?\$\{?\w+\}?", re.I)
 
 
