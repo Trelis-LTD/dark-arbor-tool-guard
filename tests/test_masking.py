@@ -45,7 +45,9 @@ def test_masks_the_value_and_keeps_the_command(command: str, secret: str) -> Non
 @pytest.mark.parametrize("command", [
     'curl -H "Authorization: Bearer $TOKEN" https://example.com', "deploy --password $PW", "docker login -u me --password-stdin", "deploy --token --verbose", "TOKEN=$PREFIX-$ID ./run", 'deploy --token "${TOKEN}"',
     "token = get_token()", '"${GET_TOKEN:-/opt/v2/get-token}"', '"${GET_TOKEN=/opt/v2/get-token}"', "def f(password: str, token=None): pass", "git push origin main", "cat secret.txt",
-    'api_key = os.environ["API_KEY"]', "pytest -k token",
+    "./scripts/task-delete-production-database.sh", "./sk-delete-production-database.sh", "disk-usage-report-2026-12-19-full",
+    "git checkout risk-assessment-2026-model-v2", "python train.py --tokenizer Qwen2Tokenizer --max-tokens 4096",
+    "kubectl delete secret prod-db-credentials-2026", 'api_key = os.environ["API_KEY"]', "pytest -k token",
 ])
 def test_ordinary_code_and_variable_references_are_sent_unchanged(command: str) -> None:
     assert _masked(command) == command
@@ -56,8 +58,8 @@ def test_ordinary_code_and_variable_references_are_sent_unchanged(command: str) 
     "TOKEN= evil1script", ">out TOKEN= evil1script", "X=token: evil1script", "> --password evil1script",
     'TOKEN=whoami1; "$TOKEN"', "TOKEN=/tmp/evil && eval $TOKEN", "TOKEN=whoami1\n${TOKEN} x", "TOKEN=evil12 bash -c '$TOKEN'",
     """pwsh -Command '$token="whoami"; & $TOKEN'""", 'TOKEN=whoami; timeout 5 "$TOKEN"', "python -c 'import os;TOKEN=\"whoami\";os.system(TOKEN)'",
-    "deploy --password '$(abc)'", "echo --password\nevil1script", "echo sk-aaaaaaaaaaaaaaaaaaaa",
-    "(sk-aaaaaaaaaaaaaaaaaaaa)", "{ sk-aaaaaaaaaaaaaaaaaaaa; }", "!sk-aaaaaaaaaaaaaaaaaaaa",
+    "deploy --password '$(abc)'", "echo --password\nevil1script", "echo sk-a1aaaaaaaaaaaaaaaaaa",
+    "(sk-a1aaaaaaaaaaaaaaaaaa)", "{ sk-a1aaaaaaaaaaaaaaaaaa; }", "!sk-a1aaaaaaaaaaaaaaaaaa",
 ])
 def test_a_call_is_kept_back_when_masking_would_hide_a_whole_word(command: str) -> None:
     with pytest.raises(NotSent):
