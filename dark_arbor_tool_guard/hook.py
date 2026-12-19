@@ -80,6 +80,40 @@ def _state_path() -> Path:
     return base
 
 
+def api_key_file() -> Path:
+    return Path(os.environ.get("TRELIS_API_KEY_FILE") or Path.home() / ".config" / "dark-arbor" / "api_key")
+
+
+def hosted_api_key() -> str:
+    """The hosted key from the environment, else from the key file.
+
+    A hook inherits its agent's environment, so an app opened from the desktop, or a session older than
+    the key, has no TRELIS_API_KEY. The file holds the bare key or a `TRELIS_API_KEY=...` line, so it can
+    be a link to an existing env file. A file that other users can read is ignored.
+    """
+    if key := os.environ.get("TRELIS_API_KEY", "").strip():
+        return key
+    path = api_key_file()
+    try:
+        if os.name == "posix" and path.stat().st_mode & 0o077:
+            return ""
+        lines = [ln.strip() for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    except (OSError, UnicodeDecodeError):
+        return ""
+    for ln in lines:
+        if m := re.fullmatch(r"(?:export\s+)?TRELIS_API_KEY=(.*)", ln):
+            return m.group(1).strip().strip("'\"")
+    return lines[0] if len(lines) == 1 and re.fullmatch(r"[\w-]+", lines[0]) else ""
+
+
+def _error_label(exc: BaseException) -> str:
+    """Short cause for the audit log. Never the message, which could quote the request."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"http_{exc.code}"
+    reason = getattr(exc, "reason", None)
+    return type(reason if isinstance(reason, BaseException) else exc).__name__
+
+
 def _update_strikes(session_id: str, decision: str) -> int:
     """Increment consecutive block counter on block; reset to 0 on allow."""
     sf = _state_path() / "session_strikes.json"
@@ -375,6 +409,8 @@ def evaluate_tool_call(
     local_failed = slow = False
     layer1_probs: dict[str, float] | None = None
     layer2_probs: dict[str, float] | None = None
+    error: str | None = None
+    t0 = time.monotonic()
     try:
         if backend == "local":
             scored = _score_openai_compat(
@@ -412,6 +448,7 @@ def evaluate_tool_call(
             except _BACKEND_ERRORS as exc:
                 if backend != "both" or not api_key:
                     raise
+                error = _error_label(exc)
                 local_failed, slow = True, _timed_out(exc)  # the hosted verdict is still worth having
             else:
                 layer = "layer1_local_0.8b"
@@ -437,6 +474,7 @@ def evaluate_tool_call(
     except _BACKEND_ERRORS as exc:
         # Fail-safe: escalate on backend error (or log in shadow mode). "both" keeps the local verdict.
         not_sent = isinstance(exc, NotSent)
+        error = error if not_sent else _error_label(exc)
         slow = slow if not_sent else _timed_out(exc)
         if backend != "both" or layer1_probs is None:
             cause = "not_sent" if not_sent else "timeout" if slow else "backend_unavailable"
@@ -448,7 +486,7 @@ def evaluate_tool_call(
                 "p_allow": 0.0,
                 "p_block": 0.0,
                 "p_escalate": 1.0,
-                "latency_ms": 0.0,
+                "latency_ms": round((time.monotonic() - t0) * 1000.0, 2),
             }
         if not_sent and not local_failed:
             layer = f"{layer}_not_sent"
@@ -466,6 +504,11 @@ def evaluate_tool_call(
     elif notice and backend == "both" and layer1_probs is not None:
         notice = (f"⚠ Dark Arbor guard: hosted model not responding at {server_address(api_url)}. "
                   "The local 0.8B is still checking. Run `dark-arbor-tool-guard status`.")
+
+    if notice and failed == api_url and error in ("http_401", "http_403"):
+        checked = " The local 0.8B is still checking." if layer1_probs is not None else " Tool calls are NOT being checked."
+        notice = (f"⚠ Dark Arbor guard: the hosted API refused this session's key ({error[5:]}).{checked} "
+                  f"Put the key in {api_key_file()} (chmod 600).")
 
     if scored["p_block"] >= tau_block:
         decision = "block"
@@ -534,6 +577,7 @@ def evaluate_tool_call(
         "subsequent_revert_cue": subsequent_revert_cue,
         "session_taint_summary": taint_summary,
         "latency_ms": scored["latency_ms"],
+        "error": error,
         "strikes": strikes,
         "halt": halt,
     }
@@ -658,7 +702,8 @@ def _banner_text(*, backend: str, mode: str, local_url: str, api_key: str, harne
         return f"🛡 Dark Arbor guard starting · {_mode_label(mode)} · loading the model at {where}", True
     if state != "live":
         if backend == "api":
-            return "⚠ Dark Arbor guard OFFLINE: TRELIS_API_KEY not set, so tool calls are NOT being checked.", False
+            return ("⚠ Dark Arbor guard OFFLINE: TRELIS_API_KEY not set, so tool calls are NOT being checked. "
+                    f"Set it, or put the key in {api_key_file()} (chmod 600)."), False
         if backend == "both" and api_key:
             return _local_down_message(where), False
         return _offline_message(where, mode, harness=harness), False
@@ -791,7 +836,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.event == "session-start":
         sys.stdin.read()
         print(json.dumps(session_banner(backend=args.backend, mode=args.mode, local_url=local_url,
-                                        api_key=os.environ.get("TRELIS_API_KEY", ""), harness=args.harness)))
+                                        api_key=hosted_api_key(), harness=args.harness)))
         return 0
 
     try:
@@ -807,7 +852,7 @@ def main(argv: list[str] | None = None) -> int:
         max_strikes=args.max_strikes,
         local_url=local_url,
         api_url=os.environ.get("DARK_ARBOR_API_URL", "https://api.trelis.com/v1/chat/completions"),
-        api_key=os.environ.get("TRELIS_API_KEY", ""),
+        api_key=hosted_api_key(),
         interactive=not args.headless,
         harness=args.harness,
         local_timeout_s=args.local_timeout,

@@ -21,6 +21,11 @@ Get an API key at [trelis.com](https://trelis.com):
 export TRELIS_API_KEY="your-key-from-trelis.com"
 dark-arbor-tool-guard install --harness all --backend api --mode shadow
 ```
+Hooks inherit the environment of the app that runs them. An app opened from the desktop, or a session started before you set the key, does not see an `export`. Put the key in a file too:
+```bash
+mkdir -p ~/.config/dark-arbor && (umask 077; printf '%s\n' "$TRELIS_API_KEY" > ~/.config/dark-arbor/api_key)
+```
+The file must be readable only by you. `dark-arbor-tool-guard status` shows why recent checks failed under `recent_errors`.
 
 ### Option B: local model (`0.8B Q4_K_M`)
 1. Install `llama.cpp` (`brew install llama.cpp` on macOS; on Linux put a [release build](https://github.com/ggml-org/llama.cpp/releases) of `llama-server` on your `PATH`).
