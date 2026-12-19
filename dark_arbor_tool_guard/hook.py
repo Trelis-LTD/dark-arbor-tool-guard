@@ -22,7 +22,6 @@ import os
 import re
 import shlex
 import signal
-import site
 import subprocess
 import sys
 import tempfile
@@ -790,17 +789,16 @@ def format_harness_response(harness: str, result: dict[str, Any]) -> dict[str, A
     return {"decision": "deny", "reason": reason if dec == "block" else confirm, **notice}
 
 
-# Harnesses run hooks in the agent's project folder. Start without that folder on the import path and with
-# PYTHONPATH ignored (-E), so a project that holds its own `dark_arbor_tool_guard` or `json` cannot run in
-# place of the guard. Not `-m`, which puts the folder first. -s also ignores PYTHONUSERBASE; it is left out
-# only where user packages are on (never in a venv, so not for uv or pipx), or a `pip install --user` copy is lost.
-_START = ("import sys; sys.path[:] = [p for p in sys.path if p]; "
+# Harnesses run hooks in the agent's project folder. Start without that folder on the import path (`-m` puts
+# it first) and with Python's environment variables and user packages ignored (-I), so a project that holds
+# its own `dark_arbor_tool_guard` or `json` cannot run in place of the guard. The first argument is the folder
+# this copy is installed in, so a `pip install --user` copy is still found.
+_START = ("import sys; sys.path[:] = [*filter(None, sys.path), sys.argv.pop(1)]; "
           "from dark_arbor_tool_guard.hook import main; sys.exit(main())")
 
 
 def _start_command() -> list[str]:
-    flags = ["-E"] if site.ENABLE_USER_SITE else ["-E", "-s"]
-    return [sys.executable or "python3", *flags, "-c", _START]
+    return [sys.executable or "python3", "-I", "-c", _START, str(Path(__file__).resolve().parent.parent)]
 
 
 def hook_command(harness: str, backend: str, mode: str, max_strikes: int = 3, *, event: str = "pre-tool-use") -> str:

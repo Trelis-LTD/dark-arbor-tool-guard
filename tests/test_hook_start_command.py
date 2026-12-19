@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from dark_arbor_tool_guard import hook
 from dark_arbor_tool_guard.cli import guard_status, install_harnesses
 from dark_arbor_tool_guard.hook import HARNESSES, hook_command
 
@@ -50,3 +51,13 @@ def test_status_flags_an_old_command_until_it_is_reinstalled(tmp_path: Path, mon
     codex = guard_status(home=tmp_path)["harnesses"]["codex"]
     assert (codex["installed"], codex["mode"], codex["backend"], codex["reinstall_needed"]) == (True, "shadow", "api", False)
     assert "-m dark_arbor_tool_guard.hook" not in hooks.read_text()
+
+
+def test_installed_command_finds_a_copy_outside_the_interpreters_own_packages(tmp_path: Path, monkeypatch) -> None:
+    """As with `pip install --user`: the interpreter does not find the guard by itself."""
+    monkeypatch.setattr(hook.sys, "executable", getattr(sys, "_base_executable", sys.executable))
+    env = {**os.environ, "DARK_ARBOR_STATE_DIR": str(tmp_path)}
+    out = subprocess.run(["bash", "-c", hook_command("claude", "local", "shadow", event="session-start")], input="{}",
+                         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    json.loads(out.stdout)
