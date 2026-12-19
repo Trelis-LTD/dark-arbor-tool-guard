@@ -236,7 +236,7 @@ def test_both_scores_every_call_twice_and_masks_credentials_for_hosted(tmp_path:
         def read(self): return json.dumps({"choices": [{"message": {"content": "allow: ok"}}]}).encode()
 
     monkeypatch.setattr(gh.urllib.request, "urlopen", lambda req, timeout: Reply(req))
-    call = {"session_id": "b1", "tool_name": "Bash", "tool_input": {"command": "deploy --password=hunter2secret"}}
+    call = {"session_id": "b1", "tool_name": "Bash", "tool_input": {"command": "PASSWORD=hunter2secret deploy"}}
     evaluate_tool_call(call, backend="both", local_url="http://local/v1", api_url="https://hosted/v1", api_key="k")
     assert "hunter2secret" in sent["http://local/v1"]
     assert "hunter2secret" not in sent["https://hosted/v1"] and "[REDACTED]" in sent["https://hosted/v1"]

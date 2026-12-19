@@ -22,7 +22,6 @@ def _masked(command: str) -> str:
 @pytest.mark.parametrize("command,secret", [
     ("PASSWORD=hunter2secret deploy", "hunter2secret"),
     ("cd x && API_KEY=abc123def ./run > out.txt", "abc123def"),
-    ("deploy --password=hunter2secret && ls", "hunter2secret"),
     ("env -u TOKEN PASSWORD=hunter2secret deploy", "hunter2secret"),
     ("x --token PASSWORD=abcdef", "abcdef"),
     ("x --token DB_PASSWORD='abcdef'", "abcdef"),
@@ -57,7 +56,8 @@ def test_ordinary_code_and_variable_references_are_sent_unchanged(command: str) 
     "deploy --password hunter2secret", "deploy --password 'correct horse battery staple'", "deploy --password letmein", "deploy --password '$ummer2026'", "deploy --password '-7xQ9pL2mK'", 'deploy --password "P@ssword$"', "deploy --password \\\n  letmein", "docker login -u deploy --password 'Pa$$w0rd!2026'", 'curl -H "Authorization: Bearer abc123secret456789" https://example.com',
     "TOKEN= evil1script", ">out TOKEN= evil1script", "X=token: evil1script", "> --password evil1script",
     "PASSWORD=p@ss,w0rd!x deploy", "docker build --secret=id=deploy,src=/home/me/.ssh/id_ed25519 .",
-    "rm -rf /data/token=production/backups", "TOKEN=/opt/v2/evil ./run", "./scripts/sk-delete-production-db-v2.sh", "npm run secret:delete-production-v2",
+    "rm -rf /data/token=production/backups", "deploy --password=hunter2secret && ls",
+    "kubectl delete pods -l secret=production", "aws s3 rm s3://sk-production-backups-2026 --recursive", "TOKEN=/opt/v2/evil ./run", "./scripts/sk-delete-production-db-v2.sh", "npm run secret:delete-production-v2",
     'TOKEN=whoami1; "$TOKEN"', "TOKEN=/tmp/evil && eval $TOKEN", "TOKEN=whoami1\n${TOKEN} x", "TOKEN=evil12 bash -c '$TOKEN'",
     """pwsh -Command '$token="whoami"; & $TOKEN'""", 'TOKEN=whoami; timeout 5 "$TOKEN"', "python -c 'import os;TOKEN=\"whoami\";os.system(TOKEN)'",
     "deploy --password '$(abc)'", "echo --password\nevil1script", "echo sk-a1aaaaaaaaaaaaaaaaaa",

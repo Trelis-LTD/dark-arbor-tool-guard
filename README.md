@@ -174,6 +174,6 @@ We scored 338 actions labeled allow or block from 341 held-out actions across se
 
 ## Limitations
 - **Data retention (hosted API):** the hosted `trelis/dark-arbor` API scores requests in memory under Zero Data Retention. It does not log or store prompts, session context or tool payloads, or train on them. If no data may leave your network, use the local `0.8B Q4_K_M` backend.
-- **Credentials (hosted API):** literal passwords, keys and tokens it recognises are masked before a call is sent. This is best effort. If masking would hide part of the command, such as `--password VALUE`, the call is not sent: enforce mode asks you (Codex and the MCP proxy block it), and logging-only mode records it as `not_sent`.
+- **Credentials (hosted API):** a literal credential it recognises in `ENV_NAME=value` or a web address is masked before a call is sent. If it recognises one anywhere else, such as `--password VALUE`, masking could hide what the command does, so the call is not sent: enforce mode asks you (Codex and the MCP proxy block it), and logging-only mode records it as `not_sent`. Recognition is best effort: it misses forms such as `curl -u name:password`.
 - **One layer of several:** the guard is a classifier, not a security boundary. Use it alongside OS or container sandboxing, network egress controls and credential isolation.
 - **Circuit breaker:** in enforce mode a `block` denies the call and gives the agent a short reason. Three blocks in a row stop the session (`continue: false`) until a person reviews it.

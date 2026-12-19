@@ -21,7 +21,7 @@ _KEY_RE = re.compile(rf"(?i)(?<![A-Za-z0-9])(sk-(?=[A-Za-z0-9_-]{{0,200}}\d)[A-Z
 _FIELD = (r"(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|private[_-]?key|secret(?:[_-]?key)?|token|password|passwd"
           r"|passphrase|authorization|cookie)")
 _OPTION_RE = re.compile(r"-[A-Za-z]|--[A-Za-z][\w-]*(?:=.*)?", re.S)
-_LABEL_RE = re.compile(r"""\\?["']?-{0,2}\w[\w-]*=\\?["']?""")
+_ENV_LABEL_RE = re.compile(r"""\\?["']?[A-Z_][A-Z0-9_]*=\\?["']?""")
 _BARE_TAIL_RE = re.compile(r"""(?:\\[^\w\s"'\\]|[^\s"'\\&;|<>`$(){}\[\]])*""")
 _MASKED_NAME_RE = re.compile(r"""(?<![\w-])(\w[\w-]*)\\?["']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?\\?["']?\[REDACTED\]""", re.I)
 _FLAG_RE = re.compile(rf"--[\w.-]*{_FIELD}", re.I)
@@ -113,16 +113,16 @@ def mask(value: Any) -> Any:
 
 def _only_hides_a_value(old: str, new: str) -> bool:
     shown = new.split(REDACTED)
-    if all(part.endswith("://") for part in shown[:-1]):
+    if all(a.endswith("://") and b.startswith("@") for a, b in zip(shown, shown[1:])):
         return True  # https://[REDACTED]@host
-    if len(shown) != 2 or not _LABEL_RE.fullmatch(shown[0]):
-        return False  # the visible part must be exactly NAME=, not a path or file name
+    if len(shown) != 2 or not _ENV_LABEL_RE.fullmatch(shown[0]):
+        return False  # an option, label, path or file name: its value may be what the call acts on
     hidden = old[len(shown[0]):].rstrip("=\"'\\")
-    return not re.search(r"[/,=]", hidden)  # a path or `id=x,src=y` is something the model must see
+    return not re.search(r"[/,=]", hidden)  # a path or a list is something the model must see
 
 
 def hides_command(original: str, masked: str) -> bool:
-    """True unless each masked word still reads `NAME=[REDACTED]` or `scheme://[REDACTED]@host`."""
+    """True unless each masked word still reads `ENV_NAME=[REDACTED]` or `scheme://[REDACTED]@host`."""
     before, after = _SHELL_SPLIT_RE.split(original), _SHELL_SPLIT_RE.split(masked)
     if before[1::2] != after[1::2]:
         return True  # a word or separator disappeared
