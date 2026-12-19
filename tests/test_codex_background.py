@@ -168,7 +168,7 @@ def test_warnings_from_parallel_checks_are_all_shown_once(tmp_path: Path, monkey
     assert "first" in shown and "second" in shown and hook._take_notice({"session_id": "s"}) == {}
 
 
-@pytest.mark.parametrize("pythonpath", ["", ".", os.pathsep + "x"])
+@pytest.mark.parametrize("pythonpath", ["", ".", os.pathsep + "x", "../project"])
 def test_the_background_check_never_imports_from_the_project(tmp_path: Path, monkeypatch, pythonpath: str) -> None:
     monkeypatch.setenv("PYTHONPATH", pythonpath)
     monkeypatch.setenv("TRELIS_API_KEY", "not-a-real-key")

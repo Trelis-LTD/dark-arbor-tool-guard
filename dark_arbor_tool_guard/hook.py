@@ -857,9 +857,9 @@ def _take_notice(payload: dict[str, Any]) -> dict[str, str]:
     return {"systemMessage": "(From an earlier call) " + "\n".join(found)} if found else {}
 
 
-# The agent's project is the hook's working directory. The check starts in the root folder without the
-# current folder on its import path, so a project that holds its own `dark_arbor_tool_guard` or `json`
-# cannot run in place of the guard, even with `.` in PYTHONPATH.
+# The agent's project is the hook's working directory. The check starts without that folder on its import
+# path and with PYTHONPATH ignored (-E), so a project that holds its own `dark_arbor_tool_guard` or `json`
+# cannot run in place of the guard. Not -I: that would also hide a `pip install --user` copy.
 _BACKGROUND_START = ("import sys; sys.path[:] = [p for p in sys.path if p]; "
                      "from dark_arbor_tool_guard.hook import main; sys.exit(main())")
 
@@ -872,16 +872,11 @@ def _score_in_background(payload: dict[str, Any], argv: list[str]) -> bool:
     or Codex would still wait. The payload goes through an unnamed file: it can hold secrets, and a
     full pipe would block. A new process, not a fork: macOS can crash network calls after a fork.
     """
-    env = dict(os.environ)
-    for name in ("DARK_ARBOR_STATE_DIR", "TRELIS_API_KEY_FILE"):
-        if env.get(name):
-            env[name] = os.path.abspath(env[name])
     try:
         with tempfile.TemporaryFile() as fh:
             fh.write(json.dumps({"payload": payload, "session_inputs": _session_inputs(payload)}).encode())
             fh.seek(0)
-            subprocess.Popen([sys.executable, "-c", _BACKGROUND_START, *argv, "--background"], stdin=fh, env=env,
-                             cwd=os.path.abspath(os.sep),
+            subprocess.Popen([sys.executable, "-E", "-c", _BACKGROUND_START, *argv, "--background"], stdin=fh,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError:
         return False
