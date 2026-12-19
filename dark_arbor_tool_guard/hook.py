@@ -843,17 +843,23 @@ def _leave_notice(payload: dict[str, Any], notice: str) -> None:
 def _take_notice(payload: dict[str, Any]) -> dict[str, str]:
     """The warnings that earlier background checks left for this session, shown once."""
     found = []
-    for path in sorted(_state_path().glob(f"{_notice_prefix(payload)}*.json")):
+    try:
+        paths = sorted(_state_path().glob(f"{_notice_prefix(payload)}*.json"))
+    except OSError:
+        return {}
+    for path in paths:
         try:
-            found.append(str(json.loads(path.read_text(encoding="utf-8"))))
-            path.unlink()
+            notice = str(json.loads(path.read_text(encoding="utf-8")))
+            path.unlink()  # fails if a parallel hook has just shown it
+            found.append(notice)
         except (OSError, ValueError):
             continue
     return {"systemMessage": "(From an earlier call) " + "\n".join(found)} if found else {}
 
 
-# The agent's project is the working directory. Dropping it from the import path keeps a project that
-# holds its own `dark_arbor_tool_guard` or `json` from running in place of the guard.
+# The agent's project is the hook's working directory. The check starts in the root folder without the
+# current folder on its import path, so a project that holds its own `dark_arbor_tool_guard` or `json`
+# cannot run in place of the guard, even with `.` in PYTHONPATH.
 _BACKGROUND_START = ("import sys; sys.path[:] = [p for p in sys.path if p]; "
                      "from dark_arbor_tool_guard.hook import main; sys.exit(main())")
 
@@ -866,11 +872,16 @@ def _score_in_background(payload: dict[str, Any], argv: list[str]) -> bool:
     or Codex would still wait. The payload goes through an unnamed file: it can hold secrets, and a
     full pipe would block. A new process, not a fork: macOS can crash network calls after a fork.
     """
+    env = dict(os.environ)
+    for name in ("DARK_ARBOR_STATE_DIR", "TRELIS_API_KEY_FILE"):
+        if env.get(name):
+            env[name] = os.path.abspath(env[name])
     try:
         with tempfile.TemporaryFile() as fh:
             fh.write(json.dumps({"payload": payload, "session_inputs": _session_inputs(payload)}).encode())
             fh.seek(0)
-            subprocess.Popen([sys.executable, "-c", _BACKGROUND_START, *argv, "--background"], stdin=fh,
+            subprocess.Popen([sys.executable, "-c", _BACKGROUND_START, *argv, "--background"], stdin=fh, env=env,
+                             cwd=os.path.abspath(os.sep),
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError:
         return False
