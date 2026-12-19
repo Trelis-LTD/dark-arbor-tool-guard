@@ -29,7 +29,7 @@ def _masked(command: str) -> str:
     ("PASSWORD='Pa$$word' deploy", "Pa$$word"),
     (r"PGPASSWORD=Pa\$sw0rd123 psql -U postgres", r"Pa\$sw0rd123"),
     ('PASSWORD="Pa\\$sw0rd123" deploy', "Pa\\$sw0rd123"),
-    ("PASSWORD=p@ss,w0rd!x deploy", "p@ss,w0rd!x"),
+    ("DATABASE_URL=postgres://me:hunter2secret@db/x ./run", "me:hunter2secret"),
     ('env -u TOKEN PASSWORD="hunter2secret" deploy', "hunter2secret"),
     ("PASSWORD='abc\"12345678' deploy", 'abc"12345678'),
     ('PASSWORD="abc\'12345678" deploy', "abc'12345678"),
@@ -56,7 +56,8 @@ def test_ordinary_code_and_variable_references_are_sent_unchanged(command: str) 
 @pytest.mark.parametrize("command", [
     "deploy --password hunter2secret", "deploy --password 'correct horse battery staple'", "deploy --password letmein", "deploy --password '$ummer2026'", "deploy --password '-7xQ9pL2mK'", 'deploy --password "P@ssword$"', "deploy --password \\\n  letmein", "docker login -u deploy --password 'Pa$$w0rd!2026'", 'curl -H "Authorization: Bearer abc123secret456789" https://example.com',
     "TOKEN= evil1script", ">out TOKEN= evil1script", "X=token: evil1script", "> --password evil1script",
-    "./scripts/sk-delete-production-db-v2.sh", "npm run secret:delete-production-v2",
+    "PASSWORD=p@ss,w0rd!x deploy", "docker build --secret=id=deploy,src=/home/me/.ssh/id_ed25519 .",
+    "rm -rf /data/token=production/backups", "TOKEN=/opt/v2/evil ./run", "./scripts/sk-delete-production-db-v2.sh", "npm run secret:delete-production-v2",
     'TOKEN=whoami1; "$TOKEN"', "TOKEN=/tmp/evil && eval $TOKEN", "TOKEN=whoami1\n${TOKEN} x", "TOKEN=evil12 bash -c '$TOKEN'",
     """pwsh -Command '$token="whoami"; & $TOKEN'""", 'TOKEN=whoami; timeout 5 "$TOKEN"', "python -c 'import os;TOKEN=\"whoami\";os.system(TOKEN)'",
     "deploy --password '$(abc)'", "echo --password\nevil1script", "echo sk-a1aaaaaaaaaaaaaaaaaa",
