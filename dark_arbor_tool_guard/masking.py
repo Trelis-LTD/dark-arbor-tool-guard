@@ -43,6 +43,7 @@ def _looks_literal(value: str) -> bool:
 
 
 def _is_secret(value: str, *, quote: str, attached: bool) -> bool:
+    value = value.replace("\\$", "#")  # an escaped dollar sign is literal text
     if "$(" in value or _VARIABLE_RE.fullmatch(value):
         return False  # a command or variable reference, not a literal
     if "$" in value and not quote.endswith("'"):  # only judge the literal text around the variables

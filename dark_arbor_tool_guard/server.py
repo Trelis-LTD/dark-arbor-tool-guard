@@ -141,7 +141,9 @@ def server_args(model: Path, *, llama_server: str, port: int, ctx_size: int = DE
 
 
 def _unit_path(home: Path) -> Path:
-    return home / ".config" / "systemd" / "user" / UNIT
+    xdg = os.environ.get("XDG_CONFIG_HOME", "")
+    base = Path(xdg) if os.path.isabs(xdg) and home == Path.home() else home / ".config"
+    return base / "systemd" / "user" / UNIT
 
 
 def server_unit(model: Path, *, llama_server: str, port: int, ctx_size: int = DEFAULT_CTX_SIZE) -> str:

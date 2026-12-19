@@ -287,6 +287,12 @@ def test_linux_unit_uses_an_absolute_llama_server_path(tmp_path: Path, monkeypat
     assert f'ExecStart="{tmp_path}/bin/llama-server"' in Path(res["unit"]).read_text()
 
 
+def test_linux_unit_follows_a_custom_config_folder(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    assert server._unit_path(Path.home()) == tmp_path / "cfg" / "systemd" / "user" / server.UNIT
+    assert server._unit_path(tmp_path) == tmp_path / ".config" / "systemd" / "user" / server.UNIT
+
+
 def test_linux_without_a_user_service_manager_gives_the_command_to_run(tmp_path: Path) -> None:
     no_bus = lambda cmd, **_kw: SimpleNamespace(returncode=1, stdout="", stderr="Failed to connect to bus")  # noqa: E731
     res = server.install_server(_model(tmp_path), home=tmp_path, llama_server="/x/llama-server", runner=no_bus, platform="linux")

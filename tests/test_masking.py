@@ -25,6 +25,7 @@ def _masked(command: str) -> str:
     ("env -u TOKEN PASSWORD=hunter2secret deploy", "hunter2secret"),
     ("x --token PASSWORD=abcdef", "abcdef"),
     ("PASSWORD='Pa$$word' deploy", "Pa$$word"),
+    ('PASSWORD="Pa\\$sw0rd123" deploy', "Pa\\$sw0rd123"),
     ("PASSWORD=p@ss,w0rd!x deploy", "p@ss,w0rd!x"),
     ('env -u TOKEN PASSWORD="hunter2secret" deploy', "hunter2secret"),
     ("PASSWORD='abc\"12345678' deploy", 'abc"12345678'),
