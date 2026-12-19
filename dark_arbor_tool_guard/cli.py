@@ -20,12 +20,13 @@ import argparse
 import json
 import os
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 from dark_arbor_tool_guard import export as guard_export
 from dark_arbor_tool_guard import server
-from dark_arbor_tool_guard.hook import ANTIGRAVITY_HOOK_NAME, BACKENDS, HARNESSES, _state_path, hook_config, main as hook_main
+from dark_arbor_tool_guard.hook import ANTIGRAVITY_HOOK_NAME, BACKENDS, HARNESSES, _state_path, hook_config, hosted_api_key, main as hook_main
 from dark_arbor_tool_guard.mcp_proxy import MCPGuardProxy
 
 MARKER = "dark_arbor_tool_guard.hook"
@@ -176,17 +177,25 @@ def guard_status(home: Path | None = None) -> dict[str, Any]:
     rows = [ln for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip()] if audit_path.is_file() else []
     # A failed call is logged as "escalate", which looks like a verdict: count failures separately.
     failed = sum(1 for ln in rows[-50:] if re.search(r'"layer": "\w[^"]*_error"', ln))
+    recent = []
+    for ln in rows[-50:]:
+        try:
+            recent.append(json.loads(ln))
+        except ValueError:
+            continue
+    errors = Counter(str(r.get("error") or r.get("category")) for r in recent if str(r.get("layer", "")).endswith("_error"))
     url = server.local_url()
     return {
         "installed": {h: v["installed"] for h, v in harnesses.items()},
         "harnesses": harnesses,
-        "api_key_set": bool(os.environ.get("TRELIS_API_KEY")),
+        "api_key_set": bool(hosted_api_key()),
         "local_url": url,
         "local_server": "live" if server.server_is_live(url) else "unreachable",
         "server_agent_installed": server.server_agent_installed(root),
         "audit_events": len(rows),
         "recent_calls": len(rows[-50:]),
         "recent_calls_failed": failed,
+        "recent_errors": dict(errors),
     }
 
 

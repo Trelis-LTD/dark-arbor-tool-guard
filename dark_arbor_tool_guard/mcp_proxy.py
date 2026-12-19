@@ -20,7 +20,7 @@ import threading
 import uuid
 from typing import Any, BinaryIO
 
-from dark_arbor_tool_guard.hook import evaluate_tool_call
+from dark_arbor_tool_guard.hook import evaluate_tool_call, hosted_api_key
 from dark_arbor_tool_guard.server import local_url as server_local_url
 
 _MAX_CONTEXT_EVENTS = 16
@@ -142,7 +142,7 @@ class MCPGuardProxy:
         self.model = model
         self.local_url = local_url or server_local_url()
         self.api_url = api_url or os.environ.get("DARK_ARBOR_API_URL", "https://api.trelis.com/v1/chat/completions")
-        self.api_key = api_key if api_key is not None else os.environ.get("TRELIS_API_KEY", "")
+        self.api_key = api_key if api_key is not None else hosted_api_key()
         self.shadow_flush_timeout_s = shadow_flush_timeout_s
         self.session_id = f"mcp-{server_name}-{uuid.uuid4().hex[:12]}"
 
