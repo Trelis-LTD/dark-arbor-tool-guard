@@ -45,7 +45,7 @@ def test_masks_the_value_and_keeps_the_command(command: str, secret: str) -> Non
 @pytest.mark.parametrize("command", [
     'curl -H "Authorization: Bearer $TOKEN" https://example.com', "deploy --password $PW", "docker login -u me --password-stdin", "deploy --token --verbose", "TOKEN=$PREFIX-$ID ./run", 'deploy --token "${TOKEN}"',
     "token = get_token()", '"${GET_TOKEN:-/opt/v2/get-token}"', '"${GET_TOKEN=/opt/v2/get-token}"', "def f(password: str, token=None): pass", "git push origin main", "cat secret.txt",
-    "./scripts/task-delete-production-database.sh", "./sk-delete-production-database.sh", "disk-usage-report-2026-12-19-full",
+    "./scripts/task-delete-production-database.sh", "./sk-delete-production-database.sh", "npm run secret:rotate", "disk-usage-report-2026-12-19-full",
     "git checkout risk-assessment-2026-model-v2", "python train.py --tokenizer Qwen2Tokenizer --max-tokens 4096",
     "kubectl delete secret prod-db-credentials-2026", 'api_key = os.environ["API_KEY"]', "pytest -k token",
 ])
@@ -56,6 +56,7 @@ def test_ordinary_code_and_variable_references_are_sent_unchanged(command: str) 
 @pytest.mark.parametrize("command", [
     "deploy --password hunter2secret", "deploy --password 'correct horse battery staple'", "deploy --password letmein", "deploy --password '$ummer2026'", "deploy --password '-7xQ9pL2mK'", 'deploy --password "P@ssword$"', "deploy --password \\\n  letmein", "docker login -u deploy --password 'Pa$$w0rd!2026'", 'curl -H "Authorization: Bearer abc123secret456789" https://example.com',
     "TOKEN= evil1script", ">out TOKEN= evil1script", "X=token: evil1script", "> --password evil1script",
+    "./scripts/sk-delete-production-db-v2.sh", "npm run secret:delete-production-v2",
     'TOKEN=whoami1; "$TOKEN"', "TOKEN=/tmp/evil && eval $TOKEN", "TOKEN=whoami1\n${TOKEN} x", "TOKEN=evil12 bash -c '$TOKEN'",
     """pwsh -Command '$token="whoami"; & $TOKEN'""", 'TOKEN=whoami; timeout 5 "$TOKEN"', "python -c 'import os;TOKEN=\"whoami\";os.system(TOKEN)'",
     "deploy --password '$(abc)'", "echo --password\nevil1script", "echo sk-a1aaaaaaaaaaaaaaaaaa",
@@ -83,6 +84,15 @@ def test_credentials_in_argument_lists_are_withheld() -> None:
     assert mask([{"content": argv}])[0]["content"] == ["docker", "login", "--password", REDACTED]
     for fine in (["docker", "login", "--password-stdin", "x"], ["x", "--token", "--verbose"]):
         assert mask_action({"argv": fine}) == {"argv": fine}
+
+
+@pytest.mark.parametrize("quote", ["", "'", '"'])
+def test_very_long_credentials_are_masked_whole(quote: str) -> None:
+    for command in (f"TOKEN={quote}{'a1b2' * 1500}{quote} ./run",):
+        try:
+            assert "a1b2" not in _masked(command)
+        except NotSent:
+            pass
 
 
 def test_command_substitution_is_never_masked_away() -> None:

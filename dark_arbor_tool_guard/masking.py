@@ -20,6 +20,8 @@ SECRET_VAL_RE = re.compile(
 _FIELD = (r"(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|private[_-]?key|secret(?:[_-]?key)?|token|password|passwd"
           r"|passphrase|authorization|cookie)")
 _OPTION_RE = re.compile(r"-[A-Za-z]|--[A-Za-z][\w-]*(?:=.*)?", re.S)
+_LABEL_RE = re.compile(r"""(?:[\w\]-]=|://)\\?["']?\Z""")
+_BARE_TAIL_RE = re.compile(r"""(?:\\[^\w\s"'\\]|[^\s"'\\&;|<>`$(){}\[\]])*""")
 _MASKED_NAME_RE = re.compile(r"""(?<![\w-])(\w[\w-]*)\\?["']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?\\?["']?\[REDACTED\]""", re.I)
 _FLAG_RE = re.compile(rf"--[\w.-]*{_FIELD}", re.I)
 _ASSIGNMENT_RE = re.compile(rf"[\w-]*{_FIELD}=", re.I)
@@ -28,7 +30,7 @@ _PEM_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----E
 _URL_LOGIN_RE = re.compile(r"""(?<=://)[^/\s?#'"<>@$:]*:[^/\s?#'"<>@$]+(?=@)""")
 _NAMED_RE = re.compile(
     rf"""(?P<name>{_FIELD}\\?["']?|(?<!\S)--[\w.-]*{_FIELD})(?P<sep>\s*[:=]\s*|(?:\s|\\\r?\n)+)(?P<scheme>(?:bearer|basic)\s+)?"""
-    r"""(?:(?P<quote>\\?["'])(?P<quoted>(?:(?!(?P=quote))(?:\\.|[^\\\r\n])){1,4096})|(?P<bare>(?:\\[^\w\s"'\\]|[^\s"'\\&;|<>`$(){}\[\]]){1,4096}))""",
+    r"""(?:(?P<quote>\\?["'])(?P<quoted>(?:(?!(?P=quote))(?:\\.|[^\\\r\n])){1,512})|(?P<bare>(?:\\[^\w\s"'\\]|[^\s"'\\&;|<>`$(){}\[\]]){1,512}))""",
     re.I,
 )
 _SHELL_SPLIT_RE = re.compile(r"(\s+|[;&|`<>(){}])")
@@ -78,7 +80,8 @@ def _mask_named(text: str) -> str:
             continue
         group = "quoted" if m["quoted"] else "bare"
         out += [text[pos:m.start(group)], REDACTED]
-        pos = start = m.end(group)
+        end = m.end(group)  # matches stop at 512 characters, so carry on to the end of a longer value
+        pos = start = _BARE_TAIL_RE.match(text, end).end() if group == "bare" else max(end, text.find(m["quote"], end))
     return "".join(out) + text[pos:]
 
 
@@ -108,13 +111,13 @@ def mask(value: Any) -> Any:
 
 
 def hides_command(original: str, masked: str) -> bool:
-    """True unless every masked word keeps a visible start (`NAME=VALUE`), so no whole word is hidden."""
+    """True unless every masked part follows `NAME=` or `://` in its word, so no command or file name is hidden."""
     before, after = _SHELL_SPLIT_RE.split(original), _SHELL_SPLIT_RE.split(masked)
     if before[1::2] != after[1::2]:
         return True  # a word or separator disappeared
     for old, new in zip(before[::2], after[::2]):
-        visible = new.partition(REDACTED)[0]
-        if old != new and not (re.search(r"\w", visible) and old.startswith(visible)):
+        shown = new.split(REDACTED)[:-1]
+        if old != new and not (shown and all(_LABEL_RE.search(part) for part in shown) and old.startswith(shown[0])):
             return True
     return False
 
