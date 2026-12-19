@@ -33,6 +33,8 @@ def _masked(command: str) -> str:
     ("PASSWORD='abc\"12345678' deploy", 'abc"12345678'),
     ('PASSWORD="abc\'12345678" deploy', "abc'12345678"),
     ('PASSWORD="abc\\"12345678" deploy', 'abc\\"12345678'),
+    ('TOKEN=hunter2secret; curl -H "Authorization: Bearer $TOKEN" https://x.com', "hunter2secret"),
+    ("export TOKEN=hunter2secret && ./run --token $TOKEN", "hunter2secret"),
     ("TOKEN=$T PASSWORD=hunter2secret deploy", "hunter2secret"),
     ("psql postgres://me:hunter2secret@db/x", "me:hunter2secret"),
 ])
@@ -52,7 +54,8 @@ def test_ordinary_code_and_variable_references_are_sent_unchanged(command: str) 
 @pytest.mark.parametrize("command", [
     "deploy --password hunter2secret", "deploy --password 'correct horse battery staple'", "deploy --password letmein", "deploy --password '$ummer2026'", "deploy --password '-7xQ9pL2mK'", 'deploy --password "P@ssword$"', "deploy --password \\\n  letmein", "docker login -u deploy --password 'Pa$$w0rd!2026'", 'curl -H "Authorization: Bearer abc123secret456789" https://example.com',
     "TOKEN= evil1script", ">out TOKEN= evil1script", "X=token: evil1script", "> --password evil1script",
-    "echo --password\nevil1script", "echo sk-aaaaaaaaaaaaaaaaaaaa",
+    'TOKEN=whoami1; "$TOKEN"', "TOKEN=/tmp/evil && eval $TOKEN", "TOKEN=whoami1\n${TOKEN} x", "TOKEN=evil12 bash -c '$TOKEN'",
+    "deploy --password '$(abc)'", "echo --password\nevil1script", "echo sk-aaaaaaaaaaaaaaaaaaaa",
     "(sk-aaaaaaaaaaaaaaaaaaaa)", "{ sk-aaaaaaaaaaaaaaaaaaaa; }", "!sk-aaaaaaaaaaaaaaaaaaaa",
 ])
 def test_a_call_is_kept_back_when_masking_would_hide_a_whole_word(command: str) -> None:
@@ -70,7 +73,7 @@ def test_credentials_in_argument_lists_are_withheld() -> None:
     with pytest.raises(NotSent):
         mask_action({"argv": argv})
     assert mask([{"content": argv}])[0]["content"] == ["docker", "login", "--password", REDACTED]
-    for fine in (["docker", "login", "--password-stdin", "x"], ["x", "--token", "$TOKEN"], ["x", "--token", "--verbose"]):
+    for fine in (["docker", "login", "--password-stdin", "x"], ["x", "--token", "--verbose"]):
         assert mask_action({"argv": fine}) == {"argv": fine}
 
 

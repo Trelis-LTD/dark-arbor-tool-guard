@@ -19,6 +19,9 @@ SECRET_VAL_RE = re.compile(
 _FIELD = (r"(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|private[_-]?key|secret(?:[_-]?key)?|token|password|passwd"
           r"|passphrase|authorization|cookie)")
 _OPTION_RE = re.compile(r"-[A-Za-z]|--[A-Za-z][\w-]*(?:=.*)?", re.S)
+# `TOKEN=whoami; "$TOKEN"`: the masked value is itself the command.
+_RUNS_VARIABLE_RE = re.compile(
+    r"""(?:^|[;&|(`\n]|\b(?:eval|exec|sudo|env|command|nohup|time|xargs|source|then|do|else|(?:ba|z|da|k)?sh(?:\s+-\w+)*)\s|\.\s)\s*\\?["']?\$\{?\w""", re.I)
 _FLAG_RE = re.compile(rf"--[\w.-]*{_FIELD}", re.I)
 _ASSIGNMENT_RE = re.compile(rf"[\w-]*{_FIELD}=", re.I)
 _SENSITIVE_KEY_RE = re.compile(_FIELD + r"\Z", re.I)
@@ -47,7 +50,7 @@ def _looks_literal(value: str) -> bool:
 
 def _is_secret(value: str, *, quote: str, attached: bool, flag: bool) -> bool:
     value = value.replace("\\$", "#")  # an escaped dollar sign is literal text
-    if "$(" in value:
+    if "$(" in value and not quote.endswith("'"):
         return False  # a command, which the model must see
     if flag and not quote and (_OPTION_RE.fullmatch(value) or _ASSIGNMENT_RE.match(value)):
         return False  # another option or a NAME=VALUE, not this option's value
@@ -60,7 +63,7 @@ def _is_secret(value: str, *, quote: str, attached: bool, flag: bool) -> bool:
 def _is_flag_value(previous: Any, value: Any) -> bool:
     """True for VALUE in an argument list such as ["--password", "VALUE"]."""
     return (isinstance(previous, str) and isinstance(value, str) and bool(_FLAG_RE.fullmatch(previous))
-            and _is_secret(value, quote="", attached=False, flag=True))
+            and not _OPTION_RE.fullmatch(value) and _is_secret(value, quote="'", attached=False, flag=True))
 
 
 def _mask_named(text: str) -> str:
@@ -124,7 +127,7 @@ def mask_action(value: Any, key: str = "") -> Any:
                 return REDACTED  # a one-word {"password": "..."} argument: its key stays visible
             raise NotSent(f"the {key} argument may be a credential or a command")
         masked = mask_text(value)
-        if masked != value and hides_command(value, masked):
+        if masked != value and (hides_command(value, masked) or _RUNS_VARIABLE_RE.search(value)):
             raise NotSent("a credential could not be masked without hiding part of the command")
         return masked
     if isinstance(value, dict):
