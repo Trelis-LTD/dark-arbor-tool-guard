@@ -281,6 +281,8 @@ class MCPGuardProxy:
         if str(res.get("layer") or "").endswith("_error"):
             print("[dark-arbor mcp-proxy] guard backend unreachable (failing open)", file=sys.stderr, flush=True)
             decision = "allow"
+        elif str(res.get("layer") or "").endswith("_not_sent"):
+            decision = "block"  # an unmaskable credential must not become a way past the guard
         else:
             decision = str(res.get("decision") or "allow")
 

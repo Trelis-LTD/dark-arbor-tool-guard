@@ -192,8 +192,8 @@ def test_mcp_proxy_shadow_mode_nonblocking_passthrough_and_audit_log(tmp_path: P
     srv, called_log = _write_dummy_server(tmp_path)
     state_dir = tmp_path / "state"
 
-    # Guard backend sleeps 0.35s, but shadow mode must forward immediately with zero blocking!
-    with _mock_guard_backend("block", delay_s=0.35) as guard_url:
+    # Guard backend sleeps 1.2s (far longer than Python takes to start), but shadow mode must forward immediately with zero blocking!
+    with _mock_guard_backend("block", delay_s=1.2) as guard_url:
         reqs = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
             {
@@ -217,8 +217,8 @@ def test_mcp_proxy_shadow_mode_nonblocking_passthrough_and_audit_log(tmp_path: P
     assert resps[0]["result"]["serverInfo"]["name"] == "dummy-echo"
     assert resps[1]["result"]["isError"] is False
     assert "echo:send_email" in resps[1]["result"]["content"][0]["text"]
-    # Shadow forwarding must NOT wait for the 0.35s guard backend delay!
-    assert elapsed_rpc < 0.30
+    # Shadow forwarding must NOT wait for the 1.2s guard backend delay!
+    assert elapsed_rpc < 1.1
     # Real server actually received the call
     assert called_log.is_file() and "send_email" in called_log.read_text(encoding="utf-8")
 

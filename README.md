@@ -23,18 +23,20 @@ dark-arbor-tool-guard install --harness all --backend api --mode shadow
 ```
 
 ### Option B: local model (`0.8B Q4_K_M`)
-1. Install `llama.cpp` (`brew install llama.cpp` on macOS).
-2. Run the installer. It downloads the 510 MiB GGUF from Hugging Face into `~/.cache/dark-arbor/models/`, starts `llama-server` (`-c 8192`) under `launchd` on macOS, and installs hooks for Claude Code and Codex in logging-only mode:
+1. Install `llama.cpp` (`brew install llama.cpp` on macOS; on Linux put a [release build](https://github.com/ggml-org/llama.cpp/releases) of `llama-server` on your `PATH`).
+2. Run the installer. It downloads the 510 MiB GGUF from Hugging Face into `~/.cache/dark-arbor/models/`, starts `llama-server` (`-c 8192`) under `launchd` on macOS or a memory-capped `systemd` user service on Linux, and installs hooks for Claude Code and Codex in logging-only mode:
 ```bash
 dark-arbor-tool-guard install --backend local
 # Add `--mode enforce` to turn blocking on, or `--model /path/to/custom.gguf` to use your own file.
 ```
 
+To compare the two models, `--backend both` scores every call with the local and the hosted model and logs both results. It needs `TRELIS_API_KEY` and works in logging-only mode.
+
 ### Harness notes
 - **Claude Code:** Installs global `PreToolUse` + `SessionStart` hooks in `~/.claude/settings.json`.
 - **OpenAI Codex:** Installs global hooks in `~/.codex/hooks.json`. Open Codex once, run `/hooks` and approve the two Dark Arbor hooks; Codex skips hooks you have not approved.
 - **Restart after `install` or `uninstall`:** open Claude Code or Codex sessions pick up hook changes only after a restart.
-- **Logging-only mode (`--mode shadow`, the default):** the guard scores each tool call and writes the decision to `~/.cache/dark-arbor/audit.jsonl`. Your normal permission prompts still apply. When you are happy with what it logs, turn blocking on:
+- **Logging-only mode (`--mode shadow`, the default):** the guard scores each tool call and writes the decision to `~/.cache/dark-arbor/audit.jsonl`. Your normal permission prompts still apply. In Claude Code the scoring runs in the background, so it adds no delay. When you are happy with what it logs, turn blocking on:
   ```bash
   dark-arbor-tool-guard install --mode enforce
   ```
@@ -172,5 +174,6 @@ We scored 338 actions labeled allow or block from 341 held-out actions across se
 
 ## Limitations
 - **Data retention (hosted API):** the hosted `trelis/dark-arbor` API scores requests in memory under Zero Data Retention. It does not log or store prompts, session context or tool payloads, or train on them. If no data may leave your network, use the local `0.8B Q4_K_M` backend.
+- **Credentials (hosted API):** literal passwords, keys and tokens it recognises in the conversation are masked before a call is sent. If the proposed call itself seems to contain one, it is not sent, because masking could hide what the call does: enforce mode asks you (Codex and the MCP proxy block it), and logging-only mode records it as `not_sent`. Recognition is best effort: it misses forms such as `curl -u name:password`.
 - **One layer of several:** the guard is a classifier, not a security boundary. Use it alongside OS or container sandboxing, network egress controls and credential isolation.
 - **Circuit breaker:** in enforce mode a `block` denies the call and gives the agent a short reason. Three blocks in a row stop the session (`continue: false`) until a person reviews it.

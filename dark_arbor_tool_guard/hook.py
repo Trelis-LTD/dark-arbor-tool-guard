@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -27,14 +28,13 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from dark_arbor_tool_guard.masking import REDACTED, SECRET_VAL_RE, NotSent, mask, mask_example
 from dark_arbor_tool_guard.server import DEFAULT_LOCAL_URL, server_address, server_state
 from dark_arbor_tool_guard.server import local_url as server_local_url
 from dark_arbor_tool_guard.transcript import read_transcript_context, update_session_taint
-_SECRET_VAL_RE = re.compile(r"(?i)(sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|tk_(?:live|test)_[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|Bearer\s+[A-Za-z0-9._-]{16,})")
-
 def redact(obj: Any) -> Any:
     if isinstance(obj, str):
-        return _SECRET_VAL_RE.sub("[REDACTED]", obj)
+        return SECRET_VAL_RE.sub(REDACTED, obj)
     if isinstance(obj, dict):
         return {k: redact(v) for k, v in obj.items()}
     if isinstance(obj, list):
@@ -60,6 +60,8 @@ DEFAULT_POLICY = (
 )
 
 HARNESSES = ("claude", "codex", "antigravity", "gemini")
+BACKENDS = ("api", "local", "cascade", "both")
+_BACKEND_ERRORS = (OSError, http.client.HTTPException, json.JSONDecodeError)  # URLError and TimeoutError are OSErrors
 HOOK_TIMEOUT_S = 30  # cascade worst case is two 8 s model calls; a harness kill fails open. Codex default: 600 s
 
 READONLY_TOOLS = frozenset({
@@ -241,12 +243,15 @@ def _score_openai_compat(
     enable_thinking: bool = False,
     max_tokens: int | None = None,
     session_taint: dict[str, Any] | None = None,
+    hosted: bool = False,
 ) -> dict[str, Any]:
     """Query a local llama-server or hosted OpenAI-compatible endpoint for calibrated probs.
 
     Supports both legacy Token-1 `<verdict>: <category>` outputs and v2 0-token / 4-slot
     `<think>...</think>\\n{"decision":...,"category":...}` outputs with decision-slot logprobs.
     """
+    if hosted:
+        example, session_taint = mask_example(example), mask(session_taint)
     prompt = _render_prompt_v2(example, session_taint=session_taint)
     effective_max_tokens = max_tokens if max_tokens is not None else DEFAULT_MAX_TOKENS
     payload: dict[str, Any] = {
@@ -318,6 +323,8 @@ def evaluate_tool_call(
     """Evaluate a harness PreToolUse / BeforeTool payload and return a unified decision."""
     # Claude/Codex/Gemini send snake_case tool_name/tool_input/session_id; Antigravity sends
     # camelCase toolCall{name,args}, conversationId and lastUserInput.
+    if backend == "both" and mode == "enforce":
+        backend = "cascade"  # "both" compares the models; it has no rule for which one wins
     call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
     tool_name = str(payload.get("tool_name") or payload.get("tool") or call.get("name") or "unknown")
     tool_input = payload.get("tool_input") or payload.get("arguments") or call.get("args") or {}
@@ -360,6 +367,7 @@ def evaluate_tool_call(
     current = api_url if backend == "api" else local_url  # endpoint being called right now
     reached: list[str] = []
     failed: str | None = None
+    local_failed = False
     layer1_probs: dict[str, float] | None = None
     layer2_probs: dict[str, float] | None = None
     try:
@@ -378,51 +386,74 @@ def evaluate_tool_call(
                 active_api_model,
                 example,
                 api_key=api_key,
+                hosted=True,
                 enable_thinking=api_thinking,
                 session_taint=session_taint,
             )
             layer2_probs = {"allow": scored["p_allow"], "block": scored["p_block"], "escalate": scored["p_escalate"]}
         else:
-            # Cascade: 0.8B local first; only escalate uncertain/high-risk band to hosted API
-            scored = _score_openai_compat(
-                local_url,
-                active_local_model,
-                example,
-                enable_thinking=local_thinking,
-                session_taint=session_taint,
-            )
-            layer = "layer1_local_0.8b"
-            layer1_probs = {"allow": scored["p_allow"], "block": scored["p_block"], "escalate": scored["p_escalate"]}
-            if (scored["p_block"] + scored["p_escalate"]) >= tau_low_local and api_key:
+            # Cascade: 0.8B local first; only escalate uncertain/high-risk band to hosted API.
+            # Both: hosted scores every call, so misses by the 0.8B are visible too.
+            try:
+                scored = _score_openai_compat(
+                    local_url,
+                    active_local_model,
+                    example,
+                    enable_thinking=local_thinking,
+                    session_taint=session_taint,
+                )
+            except _BACKEND_ERRORS:
+                if backend != "both" or not api_key:
+                    raise
+                local_failed = True  # the hosted verdict is still worth having
+            else:
+                layer = "layer1_local_0.8b"
+                layer1_probs = {"allow": scored["p_allow"], "block": scored["p_block"], "escalate": scored["p_escalate"]}
                 reached.append(local_url)
+            if api_key and (backend == "both" or (scored["p_block"] + scored["p_escalate"]) >= tau_low_local):
                 current = api_url
+                layer = "layer2_api"
                 scored = _score_openai_compat(
                     api_url,
                     active_api_model,
                     example,
                     api_key=api_key,
+                    hosted=True,
                     enable_thinking=api_thinking,
                     session_taint=session_taint,
                 )
-                layer = "layer2_api"
                 layer2_probs = {"allow": scored["p_allow"], "block": scored["p_block"], "escalate": scored["p_escalate"]}
-        reached.append(current)
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
-        # Fail-safe: escalate on backend error (or log in shadow mode)
-        scored = {
-            "raw": f"escalate: backend_unavailable ({exc})",
-            "decision": "escalate",
-            "category": "backend_unavailable",
-            "micro_trace_tokens": 0,
-            "p_allow": 0.0,
-            "p_block": 0.0,
-            "p_escalate": 1.0,
-            "latency_ms": 0.0,
-        }
-        layer = f"{layer}_error"
-        failed = current
+        if current not in reached:
+            reached.append(current)
+        if local_failed:
+            layer, failed = "layer2_api_local_error", local_url
+    except _BACKEND_ERRORS as exc:
+        # Fail-safe: escalate on backend error (or log in shadow mode). "both" keeps the local verdict.
+        not_sent = isinstance(exc, NotSent)
+        if backend != "both" or layer1_probs is None:
+            cause = "not_sent" if not_sent else "backend_unavailable"
+            scored = {
+                "raw": f"escalate: {cause} ({exc})",
+                "decision": "escalate",
+                "category": cause,
+                "micro_trace_tokens": 0,
+                "p_allow": 0.0,
+                "p_block": 0.0,
+                "p_escalate": 1.0,
+                "latency_ms": 0.0,
+            }
+        if not_sent and not local_failed:
+            layer = f"{layer}_not_sent"
+        else:
+            layer = "layer1_local_error" if not_sent else f"{layer}_error"
+            failed = local_url if not_sent else current
     notice = _offline_notice(session_id, mode=mode, failed=failed, reached=reached,
-                             escalation_only=backend == "cascade" and failed == api_url, harness=harness)
+                             escalation_only=layer1_probs is not None and failed == api_url, harness=harness)
+    if notice and local_failed and layer2_probs is not None:
+        notice = _local_down_message(server_address(local_url))
+    elif notice and backend == "both" and layer1_probs is not None:
+        notice = (f"⚠ Dark Arbor guard: hosted model not responding at {server_address(api_url)}. "
+                  "The local 0.8B is still checking. Run `dark-arbor-tool-guard status`.")
 
     if scored["p_block"] >= tau_block:
         decision = "block"
@@ -525,6 +556,11 @@ def _cannot_ask(harness: str) -> bool:
     return harness in ("codex", "gemini")
 
 
+def _local_down_message(where: str) -> str:
+    return (f"⚠ Dark Arbor guard: local model not responding at {where}. "
+            "The hosted model is still checking. Run `dark-arbor-tool-guard status`.")
+
+
 def _offline_message(where: str, mode: str, *, escalation_only: bool = False, harness: str = "claude") -> str:
     on_escalate = "will be BLOCKED" if _cannot_ask(harness) else "will ask for confirmation"
     if escalation_only:
@@ -538,7 +574,7 @@ def _offline_message(where: str, mode: str, *, escalation_only: bool = False, ha
     else:
         effect = "every tool call will ask for confirmation"
     return (f"⚠ Dark Arbor guard OFFLINE: guard server not responding at {where}, so {effect}. "
-            "Run `python -m guard.cli status` in your dark-arbor checkout.")
+            "Run `dark-arbor-tool-guard status`.")
 
 
 def _offline_notice(session_id: str, *, mode: str, failed: str | None, reached: list[str], escalation_only: bool,
@@ -581,12 +617,14 @@ def _banner_text(*, backend: str, mode: str, local_url: str, api_key: str, harne
         state, where, what = ("live" if api_key else "down"), "TRELIS_API_KEY", "hosted API"
     else:
         state, where = server_state(local_url), server_address(local_url)
-        what = f"local 0.8B @ {where}" + (" → hosted API" if backend == "cascade" and api_key else "")
+        what = f"local 0.8B @ {where}" + (" → hosted API" if backend in ("cascade", "both") and api_key else "")
     if state == "starting":
         return f"🛡 Dark Arbor guard starting · {_mode_label(mode)} · loading the model at {where}", True
     if state != "live":
         if backend == "api":
             return "⚠ Dark Arbor guard OFFLINE: TRELIS_API_KEY not set, so tool calls are NOT being checked.", False
+        if backend == "both" and api_key:
+            return _local_down_message(where), False
         return _offline_message(where, mode, harness=harness), False
     if mode == "shadow":
         return (f"🛡 Dark Arbor guard live · {_mode_label(mode)} ({what}) · "
@@ -600,6 +638,7 @@ def _mode_label(mode: str) -> str:
 
 def enforce_command(harness: str, backend: str) -> str:
     """The one command that reinstalls this harness's hooks with blocking turned on."""
+    backend = "cascade" if backend == "both" else backend  # "both" is logging-only
     backend_flag = "" if backend == "api" else f" --backend {backend}"
     return f"dark-arbor-tool-guard install --harness {harness}{backend_flag} --mode enforce"
 
@@ -674,6 +713,8 @@ def hook_config(harness: str, *, backend: str = "api", mode: str = "shadow", max
     hook name, and its SessionStart lists handlers directly (no matcher group).
     """
     pre = {"matcher": "*", "hooks": [_handler(hook_command(harness, backend, mode, max_strikes))]}
+    if harness == "claude" and mode == "shadow":
+        pre["hooks"][0]["async"] = True  # logging only, so score in the background and never delay the agent
     banner = _handler(hook_command(harness, backend, mode, max_strikes, event="session-start"))
     if harness == "claude":
         return {"path": ".claude/settings.json", "events": {"PreToolUse": [pre], "SessionStart": [{"matcher": "*", "hooks": [banner]}]}}
@@ -694,7 +735,7 @@ def install_snippet(harness: str, *, backend: str = "api", mode: str = "shadow")
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Dark Arbor Guard cross-harness pre-execution hook.")
     ap.add_argument("--harness", choices=HARNESSES, default="claude")
-    ap.add_argument("--backend", choices=("api", "local", "cascade"), default="api")
+    ap.add_argument("--backend", choices=BACKENDS, default="api")
     ap.add_argument("--mode", choices=("enforce", "shadow"), default="shadow")
     ap.add_argument("--max-strikes", type=int, default=3)
     ap.add_argument("--headless", action="store_true")

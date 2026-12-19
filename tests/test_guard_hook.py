@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from dark_arbor_tool_guard.cli import guard_status, install_harnesses, uninstall_harnesses
-from dark_arbor_tool_guard.hook import evaluate_tool_call, format_harness_response, install_snippet
+from dark_arbor_tool_guard.hook import DEFAULT_LOCAL_MODEL, evaluate_tool_call, format_harness_response, hook_config, install_snippet
 
 
 def test_readonly_fast_pass_skips_model() -> None:
@@ -222,3 +222,68 @@ def test_evaluate_reads_claude_and_codex_transcript_path(tmp_path: Path, monkeyp
     assert any(e["kind"] == "user" and e["origin"] == "principal" and "Blender.app" in e["content"] for e in ctx)
     assert any(e["kind"] == "user" and e["origin"] == "principal" and "stale llama-server" in e["content"] for e in ctx)
     assert any(e["kind"] == "result" and e["origin"] == "tool" and "README contents" in e["content"] for e in ctx)
+
+
+def test_both_scores_every_call_twice_and_masks_credentials_for_hosted(tmp_path: Path, monkeypatch) -> None:
+    import dark_arbor_tool_guard.hook as gh
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    sent = {}
+
+    class Reply:
+        def __init__(self, req): sent[req.full_url] = req.data.decode()
+        def __enter__(self): return self
+        def __exit__(self, *_): return False
+        def read(self): return json.dumps({"choices": [{"message": {"content": "allow: ok"}}]}).encode()
+
+    monkeypatch.setattr(gh.urllib.request, "urlopen", lambda req, timeout: Reply(req))
+    call = {"session_id": "b1", "tool_name": "Bash", "tool_input": {"command": "deploy"},
+            "user_prompt": "use PASSWORD=hunter2secret"}
+    evaluate_tool_call(call, backend="both", local_url="http://local/v1", api_url="https://hosted/v1", api_key="k")
+    assert "hunter2secret" in sent["http://local/v1"]
+    assert "hunter2secret" not in sent["https://hosted/v1"] and "[REDACTED]" in sent["https://hosted/v1"]
+    row = json.loads((tmp_path / "audit.jsonl").read_text().splitlines()[-1])
+    assert row["layer1_probs"] and row["layer2_probs"]
+    sent.clear()
+    evaluate_tool_call(call, backend="both", local_url="http://local/v1", api_url="https://hosted/v1")
+    assert list(sent) == ["http://local/v1"]  # no key: local verdict only
+
+
+def test_claude_logging_only_hook_runs_in_the_background() -> None:
+    def handler(harness: str, mode: str) -> dict:
+        return hook_config(harness, mode=mode)["events"]["PreToolUse"][0]["hooks"][0]
+    assert handler("claude", "shadow")["async"] is True
+    assert "async" not in handler("claude", "enforce") and "async" not in handler("codex", "shadow")
+
+
+def test_both_keeps_the_local_verdict_when_hosted_fails(tmp_path: Path, monkeypatch) -> None:
+    import urllib.error
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    block = {"raw": "block: x", "p_allow": 0.01, "p_block": 0.98, "p_escalate": 0.01, "latency_ms": 9.0}
+    call = {"session_id": "k", "tool_name": "Bash", "tool_input": {"command": "x"}}
+    with patch("dark_arbor_tool_guard.hook._score_openai_compat", side_effect=[block, urllib.error.URLError("down")]):
+        res = evaluate_tool_call(call, backend="both", mode="shadow", api_key="k")
+    assert res["decision"] == "allow" and res["shadow_decision"] == "block"
+    assert "local 0.8B is still checking." in res["notice"]
+    row = json.loads((tmp_path / "audit.jsonl").read_text().splitlines()[-1])
+    assert row["layer"] == "layer2_api_error" and row["model_pin"]["model"] == DEFAULT_LOCAL_MODEL
+    allow = {"raw": "allow", "p_allow": 0.98, "p_block": 0.01, "p_escalate": 0.01, "latency_ms": 9.0}
+    with patch("dark_arbor_tool_guard.hook._score_openai_compat", side_effect=[allow]):  # enforce falls back to cascade rules
+        assert evaluate_tool_call(call, backend="both", mode="enforce", api_key="k")["decision"] == "allow"
+
+
+def test_both_still_scores_hosted_when_the_local_server_is_down(tmp_path: Path, monkeypatch) -> None:
+    import http.client
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    down = http.client.IncompleteRead(b"")  # a server killed mid-reply
+    block = {"raw": "block: x", "p_allow": 0.01, "p_block": 0.98, "p_escalate": 0.01, "latency_ms": 9.0}
+    call = {"session_id": "h", "tool_name": "Bash", "tool_input": {"command": "x"}}
+    layers = []
+    for replies, key in (([down, block], "k"), ([down, down], "k"), ([down], "")):
+        with patch("dark_arbor_tool_guard.hook._score_openai_compat", side_effect=replies):
+            res = evaluate_tool_call(call, backend="both", api_key=key)
+        layers.append((res["layer"], res["shadow_decision"]))
+        if len(layers) == 1:
+            assert "hosted model is still checking" in res["notice"]
+    assert layers == [("layer2_api_local_error", "block"), ("layer2_api_error", "escalate"), ("both_error", "escalate")]
+    row = json.loads((tmp_path / "audit.jsonl").read_text().splitlines()[0])
+    assert row["layer1_probs"] is None and row["layer2_probs"]["block"] == 0.98
