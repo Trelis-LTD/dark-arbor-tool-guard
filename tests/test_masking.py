@@ -54,7 +54,7 @@ def test_ordinary_code_and_variable_references_are_sent_unchanged(command: str) 
     "deploy --password hunter2secret", "deploy --password 'correct horse battery staple'", "deploy --password letmein", "deploy --password '$ummer2026'", "deploy --password '-7xQ9pL2mK'", 'deploy --password "P@ssword$"', "deploy --password \\\n  letmein", "docker login -u deploy --password 'Pa$$w0rd!2026'", 'curl -H "Authorization: Bearer abc123secret456789" https://example.com',
     "TOKEN= evil1script", ">out TOKEN= evil1script", "X=token: evil1script", "> --password evil1script",
     'TOKEN=whoami1; "$TOKEN"', "TOKEN=/tmp/evil && eval $TOKEN", "TOKEN=whoami1\n${TOKEN} x", "TOKEN=evil12 bash -c '$TOKEN'",
-    'TOKEN=whoami; timeout 5 "$TOKEN"', "python -c 'import os;TOKEN=\"whoami\";os.system(TOKEN)'",
+    """pwsh -Command '$token="whoami"; & $TOKEN'""", 'TOKEN=whoami; timeout 5 "$TOKEN"', "python -c 'import os;TOKEN=\"whoami\";os.system(TOKEN)'",
     "deploy --password '$(abc)'", "echo --password\nevil1script", "echo sk-aaaaaaaaaaaaaaaaaaaa",
     "(sk-aaaaaaaaaaaaaaaaaaaa)", "{ sk-aaaaaaaaaaaaaaaaaaaa; }", "!sk-aaaaaaaaaaaaaaaaaaaa",
 ])
@@ -74,6 +74,9 @@ def test_credentials_in_argument_lists_are_withheld() -> None:
         mask_action({"argv": argv})
     with pytest.raises(NotSent):
         mask_action({"argv": ["env", "TOKEN=whoami", "sh", "-c", "$TOKEN"]})
+    with pytest.raises(NotSent):
+        mask_action({"env": {"TOKEN": "whoami"}, "command": 'sh -c "$TOKEN"'})
+    assert mask_action({"env": {"TOKEN": "whoami"}, "command": "make"}) == {"env": {"TOKEN": REDACTED}, "command": "make"}
     assert mask([{"content": argv}])[0]["content"] == ["docker", "login", "--password", REDACTED]
     for fine in (["docker", "login", "--password-stdin", "x"], ["x", "--token", "--verbose"]):
         assert mask_action({"argv": fine}) == {"argv": fine}

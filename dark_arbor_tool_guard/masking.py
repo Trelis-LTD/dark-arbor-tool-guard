@@ -139,17 +139,18 @@ def _mask_action(value: Any, key: str = "") -> Any:
 def _strings(value: Any) -> list[str]:
     if isinstance(value, str):
         return [value]
-    items = value.values() if isinstance(value, dict) else value if isinstance(value, (list, tuple)) else ()
-    return [text for item in items for text in _strings(item)]
+    if isinstance(value, dict):  # keep the key: {"TOKEN": "x"} sets TOKEN as much as "TOKEN=x" does
+        return [text for k, v in value.items() for text in ([f"{k}={v}"] if isinstance(v, str) else _strings(v))]
+    return [text for item in value for text in _strings(item)] if isinstance(value, (list, tuple)) else []
 
 
 def mask_action(action: Any) -> Any:
     """Mask a proposed action, or raise `NotSent` if that would hide part of what it runs."""
     masked = _mask_action(action)
     texts = _strings(masked)
-    names = [name for text in texts for name in _MASKED_NAME_RE.findall(text)]
+    names = [name.lower() for text in texts for name in _MASKED_NAME_RE.findall(text)]
     for name in set(names):
-        uses = sum(len(re.findall(rf"(?<!\w){re.escape(name)}(?!\w)", text)) for text in texts)
+        uses = sum(len(re.findall(rf"(?<!\w){re.escape(name)}(?!\w)", text, re.I)) for text in texts)
         if uses > names.count(name):  # `TOKEN=whoami; "$TOKEN"`: the hidden value may be what runs
             raise NotSent(f"{name} is used again in this call, so its value cannot be hidden")
     return masked
