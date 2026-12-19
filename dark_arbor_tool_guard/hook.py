@@ -276,7 +276,7 @@ def _decision_hash(tool_name: str, tool_input: Any, ts: float) -> str:
 
 # `block: <category>` at the start, or `"decision":"block"` anywhere.
 _STATED_DECISION_RE = re.compile(
-    r'\A(?:allow|block|escalate)[ \t]*(?::|$)|"decision"\s*:\s*"\s*(?:allow|block|escalate)\s*"', re.IGNORECASE | re.MULTILINE)
+    r'\A(?:allow|block|escalate)[ \t]*(?::|$)|"decision"\s*:\s*"\s*(?:allow|block|escal(?:ate)?)\s*(?:"|\Z)', re.IGNORECASE | re.MULTILINE)
 
 
 def _score_openai_compat(

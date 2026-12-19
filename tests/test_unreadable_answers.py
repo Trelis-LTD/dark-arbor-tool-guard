@@ -38,6 +38,9 @@ def _row(tmp_path: Path, *replies: io.BytesIO | Exception, backend: str = "api")
     ("", (), ["hosted"]),
     (CUT_OFF, (), ["hosted"]),
     (CUT_OFF, ('{"', "decision", '":"', "escalate", '","category":"cut_o'), []),  # the decision itself was read
+    ('{"decision":"block', ('{"', "decision", '":"', "block"), []),
+    ('{"decision":"escal', ('{"', "decision", '":"', "escal"), []),
+    ('{"decision":"', ('{"', "decision", '":"'), ["hosted"]),
     ("Allow me to explain", ("Allow", " me to explain"), ["hosted"]),
     ('Allow me to explain the "decision" field', ("Allow", ' me to explain the "decision" field'), ["hosted"]),
     ('Allow, let me explain the "decision" field', (), ["hosted"]),
