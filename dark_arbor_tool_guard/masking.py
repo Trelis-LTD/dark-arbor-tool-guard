@@ -35,7 +35,7 @@ _NAMED_RE = re.compile(
 
 
 # "password": "any text", also when the JSON is itself inside a string.
-_QUOTED_FIELD_RE = re.compile(rf"""(?P<head>{_FIELD}\\*["']\s*:\s*)(?P<quote>\\*["'])(?P<value>.+?)(?P=quote)""", re.I | re.S)
+_QUOTED_FIELD_RE = re.compile(rf"""(?P<head>{_FIELD}\\*["']\s*:\s*)(?P<quote>\\*["'])(?P<value>(?:(?!(?P=quote))(?:\\.|[^\\])){{0,4096}})(?P=quote)""", re.I | re.S)
 _VARIABLE_RE = re.compile(r"(?:(?:bearer|basic)\s+)?\$\{?\w+\}?", re.I)
 
 
@@ -99,7 +99,7 @@ def mask(value: Any) -> Any:
             except (ValueError, RecursionError):
                 pass  # not JSON, or nested too deeply: treat it as plain text
         return mask_text(_QUOTED_FIELD_RE.sub(
-            lambda m: m[0] if _VARIABLE_RE.fullmatch(m["value"]) else f"{m['head']}{m['quote']}{REDACTED}{m['quote']}", value))
+            lambda m: m[0] if not m["value"] or _VARIABLE_RE.fullmatch(m["value"]) else f"{m['head']}{m['quote']}{REDACTED}{m['quote']}", value))
     if isinstance(value, dict):
         return {k: REDACTED if isinstance(v, str) and v and _SENSITIVE_KEY_RE.search(str(k)) and not _VARIABLE_RE.fullmatch(v)
                 else mask(v) for k, v in value.items()}

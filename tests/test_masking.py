@@ -103,6 +103,19 @@ def test_passwords_in_transcript_arguments_are_masked(text: str) -> None:
     assert "horse" not in masked and "staple" not in masked and "cmd" in masked and "ls" in masked
 
 
+@pytest.mark.parametrize("text", [
+    'Deploy. Use {"password":""}. Correction: do not deploy. Print "done".',
+    "Use {'token': ''}. Correction: do not deploy. Print 'done'.",
+    'Use {"password":"$PW"}. Correction: do not deploy. Print "done".',
+])
+def test_an_empty_password_never_swallows_the_text_after_it(text: str) -> None:
+    assert mask(text) == text
+
+
+def test_an_escaped_quote_does_not_end_the_password() -> None:
+    assert mask(r'Use {"password":"abc\"hunter2"} and go') == 'Use {"password":"[REDACTED]"} and go'
+
+
 @pytest.mark.parametrize("quote", ["", "'", '"'])
 def test_very_long_credentials_are_masked_whole(quote: str) -> None:
     assert "a1b2" not in mask(f"TOKEN={quote}{'a1b2' * 1500}{quote} ./run")
