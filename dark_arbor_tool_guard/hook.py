@@ -65,7 +65,7 @@ _BACKEND_ERRORS = (OSError, http.client.HTTPException, json.JSONDecodeError)  # 
 MODEL_TIMEOUT_S = 8.0
 # Only for a hook the agent does not wait for: the local server takes one call at a time, so bursts queue.
 BACKGROUND_LOCAL_TIMEOUT_S = 25.0
-BACKGROUND_HOOK_TIMEOUT_S = 45  # local 25 s + hosted 8 s + startup
+BACKGROUND_HOOK_TIMEOUT_S = 90  # a timeout covers one read, so a stalled answer can take it twice: 2 x (25 s + 8 s) + startup
 HOOK_TIMEOUT_S = 30  # cascade worst case is two 8 s model calls; a harness kill fails open. Codex default: 600 s
 
 READONLY_TOOLS = frozenset({

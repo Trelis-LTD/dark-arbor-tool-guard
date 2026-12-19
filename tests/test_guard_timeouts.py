@@ -42,7 +42,7 @@ def _handler(harness: str, mode: str) -> dict:
 def test_only_the_hook_nobody_waits_for_gets_the_long_limit() -> None:
     background = _handler("claude", "shadow")
     assert background["async"] is True and "--local-timeout 25" in background["command"]
-    assert background["timeout"] >= 25 + hook.MODEL_TIMEOUT_S + 5  # both models plus startup
+    assert background["timeout"] >= 2 * (25 + hook.MODEL_TIMEOUT_S) + 5  # both models stalling, plus startup
     for harness, mode in (("claude", "enforce"), ("codex", "shadow"), ("codex", "enforce"), ("antigravity", "shadow")):
         waiting = _handler(harness, mode)
         assert "--local-timeout" not in waiting["command"] and waiting["timeout"] == hook.HOOK_TIMEOUT_S
