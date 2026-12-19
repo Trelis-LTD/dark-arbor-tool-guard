@@ -450,8 +450,7 @@ def evaluate_tool_call(
     notice = _offline_notice(session_id, mode=mode, failed=failed, reached=reached,
                              escalation_only=layer1_probs is not None and failed == api_url, harness=harness)
     if notice and local_failed and layer2_probs is not None:
-        notice = (f"⚠ Dark Arbor guard: local model not responding at {server_address(local_url)}. "
-                  "The hosted model is still checking. Run `dark-arbor-tool-guard status`.")
+        notice = _local_down_message(server_address(local_url))
 
     if scored["p_block"] >= tau_block:
         decision = "block"
@@ -554,6 +553,11 @@ def _cannot_ask(harness: str) -> bool:
     return harness in ("codex", "gemini")
 
 
+def _local_down_message(where: str) -> str:
+    return (f"⚠ Dark Arbor guard: local model not responding at {where}. "
+            "The hosted model is still checking. Run `dark-arbor-tool-guard status`.")
+
+
 def _offline_message(where: str, mode: str, *, escalation_only: bool = False, harness: str = "claude") -> str:
     on_escalate = "will be BLOCKED" if _cannot_ask(harness) else "will ask for confirmation"
     if escalation_only:
@@ -616,6 +620,8 @@ def _banner_text(*, backend: str, mode: str, local_url: str, api_key: str, harne
     if state != "live":
         if backend == "api":
             return "⚠ Dark Arbor guard OFFLINE: TRELIS_API_KEY not set, so tool calls are NOT being checked.", False
+        if backend == "both" and api_key:
+            return _local_down_message(where), False
         return _offline_message(where, mode, harness=harness), False
     if mode == "shadow":
         return (f"🛡 Dark Arbor guard live · {_mode_label(mode)} ({what}) · "

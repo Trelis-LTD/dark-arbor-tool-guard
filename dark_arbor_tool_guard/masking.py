@@ -65,11 +65,10 @@ def mask(value: Any) -> Any:
         if value.lstrip()[:1] in ("{", "["):  # Codex transcripts hold tool arguments as JSON text
             try:
                 parsed = json.loads(value)
-            except (ValueError, RecursionError):
-                pass
-            else:
                 masked = mask(parsed)
                 return value if masked == parsed else json.dumps(masked, ensure_ascii=False)
+            except (ValueError, RecursionError):
+                pass  # not JSON, or nested too deeply: treat it as plain text
         return mask_text(_QUOTED_FIELD_RE.sub(
             lambda m: m[0] if _VARIABLE_RE.fullmatch(m["value"]) else f"{m['head']}{m['quote']}{REDACTED}{m['quote']}", value))
     if isinstance(value, dict):
@@ -110,4 +109,7 @@ def mask_action(value: Any, key: str = "") -> Any:
 
 
 def mask_example(example: dict[str, Any]) -> dict[str, Any]:
-    return {k: mask_action(v) if k == "action" else mask(v) for k, v in example.items()}
+    try:
+        return {k: mask_action(v) if k == "action" else mask(v) for k, v in example.items()}
+    except RecursionError:
+        raise NotSent("the call is nested too deeply to check for credentials") from None

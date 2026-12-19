@@ -378,6 +378,13 @@ def test_session_banner_offline_is_loud() -> None:
 
 # --- visibility: mid-session outage ---------------------------------------------------
 
+def test_banner_for_both_says_hosted_still_checks_when_local_is_down() -> None:
+    from dark_arbor_tool_guard.hook import session_banner as banner
+    url = "http://127.0.0.1:9/v1/chat/completions"
+    assert "hosted model is still checking" in banner(backend="both", mode="shadow", local_url=url, api_key="k")["systemMessage"]
+    assert "NOT being checked" in banner(backend="both", mode="shadow", local_url=url)["systemMessage"]
+
+
 def test_offline_notice_once_per_session_and_rearms_after_recovery(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
     call = {"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "ls"}}
@@ -596,5 +603,6 @@ def test_install_server_without_model_auto_downloads_on_darwin_and_linux(tmp_pat
     assert Path(res["model"]).read_bytes() == b"GGUFDATA"
 
     # Linux reuses cached GGUF and returns llama-server hint
+    monkeypatch.setattr(server.shutil, "which", lambda _name: None)
     res_lin = server.install_server(None, home=tmp_path, runner=FakeRunner(), platform="linux")
     assert res_lin["installed"] is False and "llama-server -m" in res_lin["hint"] and "8192" in res_lin["hint"]

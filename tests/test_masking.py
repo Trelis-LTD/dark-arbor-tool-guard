@@ -10,7 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from dark_arbor_tool_guard.hook import evaluate_tool_call
-from dark_arbor_tool_guard.masking import REDACTED, NotSent, mask, mask_action
+from dark_arbor_tool_guard.masking import REDACTED, NotSent, mask, mask_action, mask_example
 from dark_arbor_tool_guard.mcp_proxy import MCPGuardProxy
 
 
@@ -103,3 +103,13 @@ def test_mcp_proxy_blocks_a_call_it_could_not_send(tmp_path: Path, monkeypatch) 
            "params": {"name": "run", "arguments": {"cmd": "x --password hunter2secret"}}}
     with patch("urllib.request.urlopen", side_effect=AssertionError("must not be sent")):
         assert proxy._handle_single_call(msg)["result"]["isError"] is True
+
+
+def test_deep_nesting_never_crashes_the_hook() -> None:
+    text = "[" * 600 + '{"password":"correct horse"}' + "]" * 600
+    assert "horse" not in json.dumps(mask([{"content": text}]))
+    nested: list = []
+    for _ in range(5000):
+        nested = [nested]
+    with pytest.raises(NotSent):
+        mask_example({"action": {"arguments": nested}})
