@@ -42,13 +42,21 @@ def _looks_literal(value: str) -> bool:
     return len(value) >= 8 and bool(re.search(r"\d", value)) and bool(re.search(r"[A-Za-z]", value))
 
 
+def _is_secret(value: str, *, quote: str, attached: bool) -> bool:
+    if "$(" in value or _VARIABLE_RE.fullmatch(value):
+        return False  # a command or variable reference, not a literal
+    if "$" in value and not quote.endswith("'"):  # only judge the literal text around the variables
+        return _looks_literal(re.sub(r"\$(?:\{[^}]*\}|\w+)", "", value))
+    return attached and len(value) >= 6 or _looks_literal(value) or "$" in value
+
+
 def _mask_named(text: str) -> str:
     out, pos, start = [], 0, 0
     while m := _NAMED_RE.search(text, start):
         value = m["quoted"] or m["bare"]
         prose = not m["sep"].strip() and not m["name"].startswith("--")  # "token abc"
         attached = m["sep"] == "=" and not m["scheme"]  # NAME=VALUE: the name stays visible in the same word
-        if prose or "$" in value or not (attached and len(value) >= 6 or _looks_literal(value)):
+        if prose or not _is_secret(value, quote=m["quote"] or "", attached=attached):
             start = m.end("name")  # leave this one, but check what follows: `-u TOKEN PASSWORD=...`
             continue
         group = "quoted" if m["quoted"] else "bare"
