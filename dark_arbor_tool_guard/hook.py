@@ -325,7 +325,8 @@ def _score_openai_compat(
     lp_content = (choice.get("logprobs") or {}).get("content") or []
     probs = _extract_decision_slot_probs(lp_content)
     # An answer cut off after its decision still counts. Prose that merely starts with "Allow" does not.
-    readable = parsed_decision is not None or (probs is not None and '"decision"' in text)
+    # The empty first entry turns off the first-token fallback, so only a real decision slot counts.
+    readable = parsed_decision is not None or _extract_decision_slot_probs([{}, *lp_content]) is not None
     if probs is None:
         probs = {"allow": 0.0, "block": 0.0, "escalate": 0.0}
         if parsed_decision in probs:

@@ -26,7 +26,7 @@ def _reply(text: str, tokens: tuple[str, ...] = ()) -> io.BytesIO:
     return io.BytesIO(json.dumps({"choices": [{"message": {"content": text}, "logprobs": {"content": logprobs}}]}).encode())
 
 
-def _row(tmp_path: Path, *replies: io.BytesIO, backend: str = "api") -> dict:
+def _row(tmp_path: Path, *replies: io.BytesIO | Exception, backend: str = "api") -> dict:
     with patch("urllib.request.urlopen", side_effect=replies):
         evaluate_tool_call({"tool_name": "Bash", "tool_input": {"command": "ls"}}, backend=backend, api_key="k")
     return json.loads((tmp_path / "audit.jsonl").read_text().splitlines()[-1])
@@ -39,6 +39,7 @@ def _row(tmp_path: Path, *replies: io.BytesIO, backend: str = "api") -> dict:
     (CUT_OFF, (), ["hosted"]),
     (CUT_OFF, ('{"', "decision", '":"', "escalate", '","category":"cut_o'), []),  # the decision itself was read
     ("Allow me to explain", ("Allow", " me to explain"), ["hosted"]),
+    ('Allow me to explain the "decision" field', ("Allow", ' me to explain the "decision" field'), ["hosted"]),
     ('{"decision":"maybe"}', (), ["hosted"]),
 ])
 def test_an_answer_without_a_decision_is_logged_as_unreadable(
@@ -50,3 +51,9 @@ def test_an_answer_without_a_decision_is_logged_as_unreadable(
 def test_each_model_is_logged_on_its_own(tmp_path: Path) -> None:
     assert _row(tmp_path, _reply(""), _reply(GOOD), backend="both")["unreadable"] == ["local"]
     assert _row(tmp_path, _reply(GOOD), _reply(""), backend="both")["unreadable"] == ["hosted"]
+    assert _row(tmp_path, _reply(""), _reply(""), backend="both")["unreadable"] == ["local", "hosted"]
+
+
+def test_a_failed_model_is_not_an_unreadable_one(tmp_path: Path) -> None:
+    row = _row(tmp_path, _reply(""), ConnectionRefusedError(), backend="both")
+    assert row["unreadable"] == ["local"] and row["errors"] == {"hosted": "ConnectionRefusedError"}
