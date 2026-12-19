@@ -294,7 +294,7 @@ def test_status_reports_mode_and_last_seen_per_harness(tmp_path: Path, monkeypat
     monkeypatch.setenv("DARK_ARBOR_LOCAL_URL", DEAD_URL)
     install_harnesses(["claude", "codex"], backend="local", mode="shadow", home=tmp_path)
     st = guard_status(home=tmp_path)
-    assert st["harnesses"]["codex"] == {"installed": True, "mode": "shadow", "backend": "local", "last_call": None}
+    assert st["harnesses"]["codex"] == {"installed": True, "mode": "shadow", "backend": "local", "last_call": None, "reinstall_needed": False}
     _eval(CODEX_CALL, "codex", mode="shadow")
     assert guard_status(home=tmp_path)["harnesses"]["codex"]["last_call"] is not None
     assert guard_status(home=tmp_path)["harnesses"]["claude"]["last_call"] is None
