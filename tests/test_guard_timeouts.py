@@ -78,12 +78,30 @@ def test_the_warning_names_the_model_that_did_check() -> None:
     assert "NOT checked" in _run([slow, slow], "d", **both)[0]["notice"]
 
 
-@pytest.mark.parametrize(("harness", "effect"), [("claude", "will ask for confirmation"), ("codex", "will be BLOCKED")])
-def test_enforce_still_stops_a_call_that_timed_out(harness: str, effect: str) -> None:
-    for session in ("a", "a"):  # the second has no warning, and is stopped all the same
-        res, _ = _run(TimeoutError(), session, backend="local", mode="enforce", harness=harness)
-        assert res["decision"] == "escalate"
-        assert session and (res["notice"] is None or effect in res["notice"])
+def test_cascade_says_the_local_model_checked_when_hosted_is_slow() -> None:
+    unsure = {**ALLOW, "p_allow": 0.4, "p_escalate": 0.6}
+    res, _ = _run([unsure, TimeoutError()], "a", backend="cascade", api_key="k")
+    assert "only the local 0.8B checked" in res["notice"]
+    res, _ = _run([unsure, TimeoutError()], "b", backend="cascade", api_key="k", mode="enforce")
+    assert "will ask for confirmation" in res["notice"] and res["decision"] == "escalate"
+
+
+@pytest.mark.parametrize("limit", ["-1", "0", "nan", "inf", "soon"])
+def test_a_nonsense_limit_is_refused(limit: str) -> None:
+    with pytest.raises(SystemExit):
+        hook.main([f"--local-timeout={limit}"])
+
+
+@pytest.mark.parametrize(("harness", "interactive", "decision", "effect"), [
+    ("claude", True, "escalate", "will ask for confirmation"),
+    ("claude", False, "block", "will be BLOCKED"),
+    ("codex", True, "escalate", "will be BLOCKED"),
+])
+def test_enforce_still_stops_a_call_that_timed_out(harness: str, interactive: bool, decision: str, effect: str) -> None:
+    kwargs = {"backend": "local", "mode": "enforce", "harness": harness, "interactive": interactive}
+    first, second = (_run(TimeoutError(), "a", **kwargs)[0] for _ in range(2))
+    assert first["decision"] == second["decision"] == decision
+    assert effect in first["notice"] and second["notice"] is None
 
 
 def test_a_slow_server_is_scored_only_when_the_limit_allows_it(tmp_path: Path, monkeypatch, capsys) -> None:

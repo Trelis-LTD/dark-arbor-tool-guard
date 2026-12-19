@@ -458,9 +458,9 @@ def evaluate_tool_call(
     notice = _offline_notice(session_id, mode=mode, failed=failed, reached=reached,
                              escalation_only=layer1_probs is not None and failed == api_url, harness=harness, slow=slow)
     if notice and slow:
-        checked_by = "hosted model" if layer2_probs is not None else "local 0.8B" if backend == "both" and layer1_probs is not None else ""
+        checked_by = "hosted model" if layer2_probs is not None else "local 0.8B" if layer1_probs is not None else ""
         notice = _slow_message(server_address(str(failed)), local_timeout_s if failed == local_url else MODEL_TIMEOUT_S,
-                               mode, checked_by=checked_by, harness=harness)
+                               mode, checked_by=checked_by, can_ask=interactive and not _cannot_ask(harness))
     elif notice and local_failed and layer2_probs is not None:
         notice = _local_down_message(server_address(local_url))
     elif notice and backend == "both" and layer1_probs is not None:
@@ -568,19 +568,24 @@ def _cannot_ask(harness: str) -> bool:
     return harness in ("codex", "gemini")
 
 
+def _seconds(text: str) -> float:
+    value = float(text)
+    if not 0 < value <= 600:  # also refuses nan and inf
+        raise argparse.ArgumentTypeError("must be more than 0 and at most 600 seconds")
+    return value
+
+
 def _timed_out(exc: BaseException) -> bool:
     return isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError)
 
 
-def _slow_message(where: str, limit_s: float, mode: str, *, checked_by: str, harness: str) -> str:
-    if checked_by:
-        effect = f"only the {checked_by} checked this call"
-    elif mode == "shadow":
-        effect = "this call was NOT checked"
+def _slow_message(where: str, limit_s: float, mode: str, *, checked_by: str, can_ask: bool) -> str:
+    if mode == "enforce":
+        effect = "this call will ask for confirmation" if can_ask else "this call will be BLOCKED"
     else:
-        effect = "this call will be BLOCKED" if _cannot_ask(harness) else "this call will ask for confirmation"
+        effect = f"only the {checked_by} checked this call" if checked_by else "this call was NOT checked"
     return (f"⚠ Dark Arbor guard: no answer from {where} within {limit_s:g} s, so {effect}. It may be busy; later calls "
-            "are still tried. Shown once per session. To see how often this happens: `dark-arbor-tool-guard status`.")
+            "are still tried. Shown once per session for each model.")
 
 
 def _local_down_message(where: str) -> str:
@@ -771,7 +776,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--backend", choices=BACKENDS, default="api")
     ap.add_argument("--mode", choices=("enforce", "shadow"), default="shadow")
     ap.add_argument("--max-strikes", type=int, default=3)
-    ap.add_argument("--local-timeout", type=float, default=MODEL_TIMEOUT_S, metavar="SECONDS",
+    ap.add_argument("--local-timeout", type=_seconds, default=MODEL_TIMEOUT_S, metavar="SECONDS",
                     help="How long to wait for the local model. Keep it short where the agent waits for the hook.")
     ap.add_argument("--headless", action="store_true")
     ap.add_argument("--print-config", action="store_true", help="Print ready-to-install hook config and exit.")
