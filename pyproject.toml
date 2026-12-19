@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dark-arbor-tool-guard"
-version = "0.2.6"
+version = "0.2.7"
 description = "Pre-execution security guard hook and CLI for Claude Code and Codex"
 readme = "README.md"
 license = "Apache-2.0"

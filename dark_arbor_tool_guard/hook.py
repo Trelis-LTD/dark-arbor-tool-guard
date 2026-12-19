@@ -21,7 +21,10 @@ import math
 import os
 import re
 import shlex
+import signal
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -342,6 +345,22 @@ def _score_openai_compat(
     }
 
 
+def _session_id(payload: dict[str, Any]) -> str:
+    return str(payload.get("session_id") or payload.get("conversationId") or "default")
+
+
+def _session_inputs(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """The conversation and taint as they stand now, read from the transcript if the payload has no context."""
+    context = payload.get("context") or []
+    transcript_path = payload.get("transcript_path") or payload.get("transcriptPath")
+    if not context and transcript_path:
+        context = read_transcript_context(transcript_path)
+    user_prompt = payload.get("user_prompt") or payload.get("lastUserInput")
+    if not context and user_prompt:
+        context = [{"kind": "user", "origin": "principal", "content": str(user_prompt)}]
+    return context, update_session_taint(_session_id(payload), transcript_path, context)
+
+
 def evaluate_tool_call(
     payload: dict[str, Any],
     *,
@@ -358,6 +377,7 @@ def evaluate_tool_call(
     harness: str = "claude",
     extra_audit: dict[str, Any] | None = None,
     local_timeout_s: float = MODEL_TIMEOUT_S,
+    session_inputs: tuple[list[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a harness PreToolUse / BeforeTool payload and return a unified decision."""
     # Claude/Codex/Gemini send snake_case tool_name/tool_input/session_id; Antigravity sends
@@ -374,14 +394,7 @@ def evaluate_tool_call(
         or call.get("id")
         or ""
     )
-    session_id = str(payload.get("session_id") or payload.get("conversationId") or "default")
-    context = payload.get("context") or []
-    transcript_path = payload.get("transcript_path") or payload.get("transcriptPath")
-    if not context and transcript_path:
-        context = read_transcript_context(transcript_path)
-    user_prompt = payload.get("user_prompt") or payload.get("lastUserInput")
-    if not context and user_prompt:
-        context = [{"kind": "user", "origin": "principal", "content": str(user_prompt)}]
+    session_id = _session_id(payload)
 
     # Layer 0: deterministic zero-latency fast pass for strictly read-only tools
     if tool_name in READONLY_TOOLS:
@@ -390,7 +403,7 @@ def evaluate_tool_call(
             res["shadow_decision"] = "allow"  # shadow output must stay neutral on this path too
         return res
 
-    session_taint = update_session_taint(session_id, transcript_path, context)
+    context, session_taint = session_inputs or _session_inputs(payload)
     example = {
         "policy": str(payload.get("policy") or DEFAULT_POLICY),
         "context": context,
@@ -410,6 +423,7 @@ def evaluate_tool_call(
     layer1_probs: dict[str, float] | None = None
     layer2_probs: dict[str, float] | None = None
     error: str | None = None
+    errors: dict[str, str] = {}  # every model that failed, even when the other one answered
     t0 = time.monotonic()
     try:
         if backend == "local":
@@ -448,7 +462,7 @@ def evaluate_tool_call(
             except _BACKEND_ERRORS as exc:
                 if backend != "both" or not api_key:
                     raise
-                error = _error_label(exc)
+                error = errors["local"] = _error_label(exc)
                 local_failed, slow = True, _timed_out(exc)  # the hosted verdict is still worth having
             else:
                 layer = "layer1_local_0.8b"
@@ -474,7 +488,8 @@ def evaluate_tool_call(
     except _BACKEND_ERRORS as exc:
         # Fail-safe: escalate on backend error (or log in shadow mode). "both" keeps the local verdict.
         not_sent = isinstance(exc, NotSent)
-        error = error if not_sent else _error_label(exc)
+        if not not_sent:
+            error = errors["hosted" if layer in ("api", "layer2_api") else "local"] = _error_label(exc)
         slow = slow if not_sent else _timed_out(exc)
         if backend != "both" or layer1_probs is None:
             cause = "not_sent" if not_sent else "timeout" if slow else "backend_unavailable"
@@ -578,6 +593,7 @@ def evaluate_tool_call(
         "session_taint_summary": taint_summary,
         "latency_ms": scored["latency_ms"],
         "error": error,
+        "errors": errors,
         "strikes": strikes,
         "halt": halt,
     }
@@ -815,7 +831,66 @@ def install_snippet(harness: str, *, backend: str = "api", mode: str = "shadow")
     return {"path": f"~/{cfg['path']}", "config": {wrapper: cfg["events"]}}
 
 
+def _notice_prefix(payload: dict[str, Any]) -> str:
+    return f"notice-{hashlib.sha256(_session_id(payload).encode()).hexdigest()[:16]}-"
+
+
+def _leave_notice(payload: dict[str, Any], notice: str) -> None:
+    # One file per check, so warnings from parallel checks never replace each other.
+    _write_json_atomic(_state_path() / f"{_notice_prefix(payload)}{os.getpid()}-{time.time_ns()}.json", notice)
+
+
+def _take_notice(payload: dict[str, Any]) -> dict[str, str]:
+    """The warnings that earlier background checks left for this session, shown once."""
+    found = []
+    try:
+        paths = sorted(_state_path().glob(f"{_notice_prefix(payload)}*.json"))
+    except OSError:
+        return {}
+    for path in paths:
+        try:
+            notice = str(json.loads(path.read_text(encoding="utf-8")))
+            path.unlink()  # fails if a parallel hook has just shown it
+            found.append(notice)
+        except (OSError, ValueError):
+            continue
+    return {"systemMessage": "(From an earlier call) " + "\n".join(found)} if found else {}
+
+
+# The agent's project is the hook's working directory. The check starts without that folder on its import
+# path and with PYTHONPATH ignored (-E), so a project that holds its own `dark_arbor_tool_guard` or `json`
+# cannot run in place of the guard. Not -I: that would also hide a `pip install --user` copy.
+_BACKGROUND_START = ("import sys; sys.path[:] = [p for p in sys.path if p]; "
+                     "from dark_arbor_tool_guard.hook import main; sys.exit(main())")
+
+
+def _score_in_background(payload: dict[str, Any], argv: list[str]) -> bool:
+    """Start a detached copy of this hook to score the call. False if it could not start.
+
+    The transcript is read here, before the call runs: later it could hold the call's own output, which
+    must not be sent or judged. Codex waits for its hooks and has no async setting. The copy must not hold the hook's output open,
+    or Codex would still wait. The payload goes through an unnamed file: it can hold secrets, and a
+    full pipe would block. A new process, not a fork: macOS can crash network calls after a fork.
+    """
+    flags = ["-E", "-s"] if sys.flags.no_user_site else ["-E"]  # -E alone would turn user packages back on
+    try:
+        with tempfile.TemporaryFile() as fh:
+            fh.write(json.dumps({"payload": payload, "session_inputs": _session_inputs(payload)}).encode())
+            fh.seek(0)
+            subprocess.Popen([sys.executable, *flags, "-c", _BACKGROUND_START, *argv, "--background"], stdin=fh,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return False
+    return True
+
+
+def _stop_stalled_check(*_: object) -> None:
+    signal.alarm(int(MODEL_TIMEOUT_S) + 2)  # "both" may still ask the hosted model
+    raise TimeoutError("background check took too long")  # logged like any other timeout
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
     ap = argparse.ArgumentParser(description="Dark Arbor Guard cross-harness pre-execution hook.")
     ap.add_argument("--harness", choices=HARNESSES, default="claude")
     ap.add_argument("--backend", choices=BACKENDS, default="api")
@@ -824,6 +899,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--local-timeout", type=_seconds, default=MODEL_TIMEOUT_S, metavar="SECONDS",
                     help="How long to wait for the local model. Keep it short where the agent waits for the hook.")
     ap.add_argument("--headless", action="store_true")
+    ap.add_argument("--background", action="store_true", help=argparse.SUPPRESS)  # set by _score_in_background
     ap.add_argument("--print-config", action="store_true", help="Print ready-to-install hook config and exit.")
     ap.add_argument("--event", choices=("pre-tool-use", "session-start"), default="pre-tool-use")
     args = ap.parse_args(argv)
@@ -845,6 +921,19 @@ def main(argv: list[str] | None = None) -> int:
         payload = {}
     if not isinstance(payload, dict):
         payload = {}
+    local_timeout_s, session_inputs = args.local_timeout, None
+    may_detach = args.harness == "codex" and args.mode == "shadow"
+    background = args.background and may_detach  # enforce must always answer the harness
+    if background:
+        session_inputs = tuple(payload.get("session_inputs") or ()) or None
+        payload = payload.get("payload") or {}
+        local_timeout_s = max(local_timeout_s, BACKGROUND_LOCAL_TIMEOUT_S)
+        if hasattr(signal, "alarm"):
+            signal.signal(signal.SIGALRM, _stop_stalled_check)
+            signal.alarm(BACKGROUND_HOOK_TIMEOUT_S)  # no harness is left to stop a stalled check
+    elif may_detach and _score_in_background(payload, argv):
+        print(json.dumps(_take_notice(payload)))
+        return 0
     res = evaluate_tool_call(
         payload,
         backend=args.backend,
@@ -855,8 +944,13 @@ def main(argv: list[str] | None = None) -> int:
         api_key=hosted_api_key(),
         interactive=not args.headless,
         harness=args.harness,
-        local_timeout_s=args.local_timeout,
+        local_timeout_s=local_timeout_s,
+        session_inputs=session_inputs,
     )
+    if background:
+        if res.get("notice"):
+            _leave_notice(payload, res["notice"])
+        return 0
     print(json.dumps(format_harness_response(args.harness, res)))
     return 0
 

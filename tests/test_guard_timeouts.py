@@ -24,6 +24,7 @@ LOCAL, API = hook.DEFAULT_LOCAL_URL, "https://api.trelis.com/v1/chat/completions
 @pytest.fixture(autouse=True)
 def _state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("TRELIS_API_KEY_FILE", str(tmp_path / "no-key"))  # never the machine's own key
 
 
 def _run(side_effect, session: str = "s", **kwargs):
