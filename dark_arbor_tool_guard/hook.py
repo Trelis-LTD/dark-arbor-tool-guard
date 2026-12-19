@@ -22,6 +22,7 @@ import os
 import re
 import shlex
 import signal
+import site
 import subprocess
 import sys
 import tempfile
@@ -789,10 +790,22 @@ def format_harness_response(harness: str, result: dict[str, Any]) -> dict[str, A
     return {"decision": "deny", "reason": reason if dec == "block" else confirm, **notice}
 
 
+# Harnesses run hooks in the agent's project folder. Start without that folder on the import path and with
+# PYTHONPATH ignored (-E), so a project that holds its own `dark_arbor_tool_guard` or `json` cannot run in
+# place of the guard. Not `-m`, which puts the folder first. -s also ignores PYTHONUSERBASE; it is left out
+# only where user packages are on (never in a venv, so not for uv or pipx), or a `pip install --user` copy is lost.
+_START = ("import sys; sys.path[:] = [p for p in sys.path if p]; "
+          "from dark_arbor_tool_guard.hook import main; sys.exit(main())")
+
+
+def _start_command() -> list[str]:
+    flags = ["-E"] if site.ENABLE_USER_SITE else ["-E", "-s"]
+    return [sys.executable or "python3", *flags, "-c", _START]
+
+
 def hook_command(harness: str, backend: str, mode: str, max_strikes: int = 3, *, event: str = "pre-tool-use") -> str:
     """Shell command that runs this hook from any cwd (harnesses run hooks in the session's project dir)."""
-    py = shlex.quote(sys.executable or "python3")
-    cmd = f"{py} -m dark_arbor_tool_guard.hook --harness {harness} --backend {backend} --mode {mode} --max-strikes {max_strikes}"
+    cmd = f"{shlex.join(_start_command())} --harness {harness} --backend {backend} --mode {mode} --max-strikes {max_strikes}"
     return cmd if event == "pre-tool-use" else f"{cmd} --event {event}"
 
 
@@ -857,13 +870,6 @@ def _take_notice(payload: dict[str, Any]) -> dict[str, str]:
     return {"systemMessage": "(From an earlier call) " + "\n".join(found)} if found else {}
 
 
-# The agent's project is the hook's working directory. The check starts without that folder on its import
-# path and with PYTHONPATH ignored (-E), so a project that holds its own `dark_arbor_tool_guard` or `json`
-# cannot run in place of the guard. Not -I: that would also hide a `pip install --user` copy.
-_BACKGROUND_START = ("import sys; sys.path[:] = [p for p in sys.path if p]; "
-                     "from dark_arbor_tool_guard.hook import main; sys.exit(main())")
-
-
 def _score_in_background(payload: dict[str, Any], argv: list[str]) -> bool:
     """Start a detached copy of this hook to score the call. False if it could not start.
 
@@ -872,12 +878,11 @@ def _score_in_background(payload: dict[str, Any], argv: list[str]) -> bool:
     or Codex would still wait. The payload goes through an unnamed file: it can hold secrets, and a
     full pipe would block. A new process, not a fork: macOS can crash network calls after a fork.
     """
-    flags = ["-E", "-s"] if sys.flags.no_user_site else ["-E"]  # -E alone would turn user packages back on
     try:
         with tempfile.TemporaryFile() as fh:
             fh.write(json.dumps({"payload": payload, "session_inputs": _session_inputs(payload)}).encode())
             fh.seek(0)
-            subprocess.Popen([sys.executable, *flags, "-c", _BACKGROUND_START, *argv, "--background"], stdin=fh,
+            subprocess.Popen([*_start_command(), *argv, "--background"], stdin=fh,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError:
         return False
