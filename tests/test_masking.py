@@ -50,7 +50,7 @@ def test_ordinary_code_and_variable_references_are_sent_unchanged(command: str) 
 
 
 @pytest.mark.parametrize("command", [
-    "deploy --password hunter2secret", "deploy --password 'correct horse battery staple'", "deploy --password letmein", "docker login -u deploy --password 'Pa$$w0rd!2026'", 'curl -H "Authorization: Bearer abc123secret456789" https://example.com',
+    "deploy --password hunter2secret", "deploy --password 'correct horse battery staple'", "deploy --password letmein", 'deploy --password "P@ssword$"', "deploy --password \\\n  letmein", "docker login -u deploy --password 'Pa$$w0rd!2026'", 'curl -H "Authorization: Bearer abc123secret456789" https://example.com',
     "TOKEN= evil1script", ">out TOKEN= evil1script", "X=token: evil1script", "> --password evil1script",
     "echo --password\nevil1script", "echo sk-aaaaaaaaaaaaaaaaaaaa",
     "(sk-aaaaaaaaaaaaaaaaaaaa)", "{ sk-aaaaaaaaaaaaaaaaaaaa; }", "!sk-aaaaaaaaaaaaaaaaaaaa",
@@ -63,6 +63,15 @@ def test_a_call_is_kept_back_when_masking_would_hide_a_whole_word(command: str) 
 @pytest.mark.parametrize("command", ["COOKIE=abcdef; rm -rf /x", "COOKIE=abcdef rm -rf /x", "echo TOKEN=abcdef>report.txt"])
 def test_masking_stops_at_the_end_of_the_value(command: str) -> None:
     assert _masked(command) == command.replace("abcdef", REDACTED)
+
+
+def test_credentials_in_argument_lists_are_withheld() -> None:
+    argv = ["docker", "login", "--password", "letmein"]
+    with pytest.raises(NotSent):
+        mask_action({"argv": argv})
+    assert mask([{"content": argv}])[0]["content"] == ["docker", "login", "--password", REDACTED]
+    for fine in (["docker", "login", "--password-stdin", "x"], ["x", "--token", "$TOKEN"], ["x", "--token", "--verbose"]):
+        assert mask_action({"argv": fine}) == {"argv": fine}
 
 
 def test_command_substitution_is_never_masked_away() -> None:

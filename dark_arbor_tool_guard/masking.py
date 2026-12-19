@@ -18,12 +18,13 @@ SECRET_VAL_RE = re.compile(
 )
 _FIELD = (r"(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|private[_-]?key|secret(?:[_-]?key)?|token|password|passwd"
           r"|passphrase|authorization|cookie)")
+_FLAG_RE = re.compile(rf"--[\w.-]*{_FIELD}", re.I)
 _ASSIGNMENT_RE = re.compile(rf"[\w-]*{_FIELD}=", re.I)
 _SENSITIVE_KEY_RE = re.compile(_FIELD + r"\Z", re.I)
 _PEM_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\Z)", re.S)
 _URL_LOGIN_RE = re.compile(r"""(?<=://)[^/\s?#'"<>@$:]*:[^/\s?#'"<>@$]+(?=@)""")
 _NAMED_RE = re.compile(
-    rf"""(?P<name>{_FIELD}\\?["']?|(?<!\S)--[\w.-]*{_FIELD})(?P<sep>\s*[:=]\s*|\s+)(?P<scheme>(?:bearer|basic)\s+)?"""
+    rf"""(?P<name>{_FIELD}\\?["']?|(?<!\S)--[\w.-]*{_FIELD})(?P<sep>\s*[:=]\s*|(?:\s|\\\r?\n)+)(?P<scheme>(?:bearer|basic)\s+)?"""
     r"""(?:(?P<quote>\\?["'])(?P<quoted>(?:(?!(?P=quote))(?:\\.|[^\\\r\n]))+)|(?P<bare>(?:\\[^\w\s"'\\]|[^\s"'\\&;|<>`$(){}\[\]])+))""",
     re.I,
 )
@@ -47,11 +48,18 @@ def _is_secret(value: str, *, quote: str, attached: bool, flag: bool) -> bool:
     value = value.replace("\\$", "#")  # an escaped dollar sign is literal text
     if "$(" in value or _VARIABLE_RE.fullmatch(value):
         return False  # a command or variable reference, not a literal
-    if "$" in value and not quote.endswith("'"):  # only judge the literal text around the variables
-        return _looks_literal(re.sub(r"\$(?:\{[^}]*\}|\w+)", "", value))
-    if flag:  # `--password VALUE`: anything but another option or a NAME=VALUE is the credential
-        return not (value.startswith("-") or _ASSIGNMENT_RE.match(value))
-    return attached and len(value) >= 6 or _looks_literal(value) or "$" in value
+    if flag and (value.startswith("-") or _ASSIGNMENT_RE.match(value)):
+        return False  # another option or a NAME=VALUE, not this option's value
+    literal = value if quote.endswith("'") else re.sub(r"\$(?:\{[^}]*\}|\w+)", "", value)  # text around variables
+    if flag:
+        return bool(re.search(r"\w", literal))  # `--password VALUE`: any literal text is the credential
+    return attached and len(literal) >= 6 or _looks_literal(literal)
+
+
+def _is_flag_value(previous: Any, value: Any) -> bool:
+    """True for VALUE in an argument list such as ["--password", "VALUE"]."""
+    return (isinstance(previous, str) and isinstance(value, str) and bool(_FLAG_RE.fullmatch(previous))
+            and _is_secret(value, quote="'", attached=False, flag=True))
 
 
 def _mask_named(text: str) -> str:
@@ -91,7 +99,7 @@ def mask(value: Any) -> Any:
     if isinstance(value, dict):
         return {k: REDACTED if isinstance(v, str) and v and _SENSITIVE_KEY_RE.search(str(k)) else mask(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [mask(v) for v in value]
+        return [REDACTED if _is_flag_value(p, v) else mask(v) for p, v in zip([None, *value], value)]
     return value
 
 
@@ -121,6 +129,8 @@ def mask_action(value: Any, key: str = "") -> Any:
     if isinstance(value, dict):
         return {k: mask_action(v, str(k)) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
+        if any(_is_flag_value(p, v) for p, v in zip(value, value[1:])):
+            raise NotSent("an argument may be a credential or a command")
         return [mask_action(v) for v in value]
     return value
 
