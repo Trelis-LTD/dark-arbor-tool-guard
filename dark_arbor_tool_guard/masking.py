@@ -69,9 +69,14 @@ def _is_flag_value(previous: Any, value: Any) -> bool:
             and not _OPTION_RE.fullmatch(value) and _is_secret(value, quote="'", attached=False, flag=True))
 
 
+def _is_sentence(value: str) -> bool:
+    """Help text such as "Your password must contain a digit (0-9).", not a credential."""
+    return bool(re.search(r"\s\S.*[\w)\]][.!?]\Z", value, re.S))
+
+
 def _is_field_secret(value: str) -> bool:
-    """For {"password": value}: not empty, a variable, or a sentence such as a "forgotPassword" help text."""
-    return bool(value) and not _VARIABLE_RE.fullmatch(value) and not re.search(r"\s.*[a-z][.!?]\Z", value, re.S)
+    """For {"password": value}."""
+    return bool(value) and not _VARIABLE_RE.fullmatch(value) and not _is_sentence(value)
 
 
 def _mask_named(text: str) -> str:
@@ -82,7 +87,7 @@ def _mask_named(text: str) -> str:
         prose = not m["sep"].strip() and not flag  # "token abc"
         prose = prose or bool(re.search(r"\$\{\w*\Z", text[max(0, m.start() - 100):m.start()]))  # ${TOKEN:-command}
         attached = m["sep"] == "=" and not m["scheme"]  # NAME=VALUE: the name stays visible in the same word
-        prose = prose or bool(m["quoted"]) and not flag and not _is_field_secret(value)
+        prose = prose or bool(m["quoted"]) and not flag and _is_sentence(value)
         if prose or not _is_secret(value, quote=m["quote"] or "", attached=attached, flag=flag):
             start = m.end("name")  # leave this one, but check what follows: `-u TOKEN PASSWORD=...`
             continue
