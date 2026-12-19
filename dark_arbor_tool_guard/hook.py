@@ -585,7 +585,7 @@ def _slow_message(where: str, limit_s: float, mode: str, *, checked_by: str, can
     else:
         effect = f"only the {checked_by} checked this call" if checked_by else "this call was NOT checked"
     return (f"⚠ Dark Arbor guard: no answer from {where} within {limit_s:g} s, so {effect}. It may be busy; later calls "
-            "are still tried. Shown once per session for each model.")
+            "are still tried.")
 
 
 def _local_down_message(where: str) -> str:
