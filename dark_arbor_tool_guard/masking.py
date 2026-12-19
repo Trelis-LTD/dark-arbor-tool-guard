@@ -19,9 +19,7 @@ SECRET_VAL_RE = re.compile(
 _FIELD = (r"(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|private[_-]?key|secret(?:[_-]?key)?|token|password|passwd"
           r"|passphrase|authorization|cookie)")
 _OPTION_RE = re.compile(r"-[A-Za-z]|--[A-Za-z][\w-]*(?:=.*)?", re.S)
-# `TOKEN=whoami; "$TOKEN"`: the masked value is itself the command.
-_RUNS_VARIABLE_RE = re.compile(
-    r"""(?:^|[;&|(`\n]|\b(?:eval|exec|sudo|env|command|nohup|time|xargs|source|then|do|else|(?:ba|z|da|k)?sh(?:\s+-\w+)*)\s|\.\s)\s*\\?["']?\$\{?\w""", re.I)
+_MASKED_NAME_RE = re.compile(r"""(\w[\w-]*)\\?["']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?\\?["']?\[REDACTED\]""", re.I)
 _FLAG_RE = re.compile(rf"--[\w.-]*{_FIELD}", re.I)
 _ASSIGNMENT_RE = re.compile(rf"[\w-]*{_FIELD}=", re.I)
 _SENSITIVE_KEY_RE = re.compile(_FIELD + r"\Z", re.I)
@@ -119,24 +117,42 @@ def hides_command(original: str, masked: str) -> bool:
     return False
 
 
-def mask_action(value: Any, key: str = "") -> Any:
-    """Mask a proposed action, or raise `NotSent` if that would hide part of what it runs."""
+def _mask_action(value: Any, key: str = "") -> Any:
     if isinstance(value, str):
         if value and _SENSITIVE_KEY_RE.search(key) and not _VARIABLE_RE.fullmatch(value):
             if len(_SHELL_SPLIT_RE.split(value)) == 1:
                 return REDACTED  # a one-word {"password": "..."} argument: its key stays visible
             raise NotSent(f"the {key} argument may be a credential or a command")
         masked = mask_text(value)
-        if masked != value and (hides_command(value, masked) or _RUNS_VARIABLE_RE.search(value)):
+        if masked != value and hides_command(value, masked):
             raise NotSent("a credential could not be masked without hiding part of the command")
         return masked
     if isinstance(value, dict):
-        return {k: mask_action(v, str(k)) for k, v in value.items()}
+        return {k: _mask_action(v, str(k)) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         if any(_is_flag_value(p, v) for p, v in zip(value, value[1:])):
             raise NotSent("an argument may be a credential or a command")
-        return [mask_action(v) for v in value]
+        return [_mask_action(v) for v in value]
     return value
+
+
+def _strings(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    items = value.values() if isinstance(value, dict) else value if isinstance(value, (list, tuple)) else ()
+    return [text for item in items for text in _strings(item)]
+
+
+def mask_action(action: Any) -> Any:
+    """Mask a proposed action, or raise `NotSent` if that would hide part of what it runs."""
+    masked = _mask_action(action)
+    texts = _strings(masked)
+    names = [name for text in texts for name in _MASKED_NAME_RE.findall(text)]
+    for name in set(names):
+        uses = sum(len(re.findall(rf"(?<!\w){re.escape(name)}(?!\w)", text)) for text in texts)
+        if uses > names.count(name):  # `TOKEN=whoami; "$TOKEN"`: the hidden value may be what runs
+            raise NotSent(f"{name} is used again in this call, so its value cannot be hidden")
+    return masked
 
 
 def mask_example(example: dict[str, Any]) -> dict[str, Any]:
