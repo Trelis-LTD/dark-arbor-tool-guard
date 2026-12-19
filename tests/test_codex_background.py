@@ -157,3 +157,26 @@ def test_a_stalled_background_check_is_logged_as_a_timeout(tmp_path: Path, monke
     row = _rows(tmp_path, 1)[0]
     assert (row["category"], row["errors"]) == ("timeout", {"hosted": "TimeoutError"})
     assert "no answer in time" in hook._take_notice(payload)["systemMessage"]
+
+
+def test_warnings_from_parallel_checks_are_all_shown_once(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    for text in ("first", "second"):
+        hook._leave_notice({"session_id": "s"}, text)
+    assert hook._take_notice({"session_id": "other"}) == {}
+    shown = hook._take_notice({"session_id": "s"})["systemMessage"]
+    assert "first" in shown and "second" in shown and hook._take_notice({"session_id": "s"}) == {}
+
+
+def test_the_background_check_never_imports_from_the_project(tmp_path: Path, monkeypatch) -> None:
+    project = tmp_path / "project"
+    (project / "dark_arbor_tool_guard").mkdir(parents=True)
+    for name in ("json.py", "dark_arbor_tool_guard/__init__.py", "dark_arbor_tool_guard/hook.py"):
+        (project / name).write_text(f"open({str(tmp_path / 'hijacked')!r}, 'w').close()\n")
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("DARK_ARBOR_API_URL", "http://127.0.0.1:9/v1/chat/completions")  # nothing listens here
+    monkeypatch.chdir(project)
+    call = {"session_id": "s", "tool_name": "Bash", "tool_input": {"command": "ls"}}
+    assert hook._score_in_background(call, ["--harness", "codex"])
+    assert _rows(tmp_path / "state", 1)[0]["errors"] == {"hosted": "ConnectionRefusedError"}
+    assert not (tmp_path / "hijacked").exists()

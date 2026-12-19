@@ -831,21 +831,31 @@ def install_snippet(harness: str, *, backend: str = "api", mode: str = "shadow")
     return {"path": f"~/{cfg['path']}", "config": {wrapper: cfg["events"]}}
 
 
-def _notice_file(payload: dict[str, Any]) -> Path:
-    return _state_path() / f"notice-{hashlib.sha256(_session_id(payload).encode()).hexdigest()[:16]}.json"
+def _notice_prefix(payload: dict[str, Any]) -> str:
+    return f"notice-{hashlib.sha256(_session_id(payload).encode()).hexdigest()[:16]}-"
+
+
+def _leave_notice(payload: dict[str, Any], notice: str) -> None:
+    # One file per check, so warnings from parallel checks never replace each other.
+    _write_json_atomic(_state_path() / f"{_notice_prefix(payload)}{os.getpid()}-{time.time_ns()}.json", notice)
 
 
 def _take_notice(payload: dict[str, Any]) -> dict[str, str]:
-    """The warning an earlier background check left for this session, shown once."""
-    try:
-        path = _notice_file(payload)
-        mine = path.with_name(f".{path.name}.{os.getpid()}.taken")
-        os.replace(path, mine)  # claim it first, so a warning written meanwhile is kept for the next call
-        notice = json.loads(mine.read_text(encoding="utf-8"))
-        mine.unlink()
-    except (OSError, ValueError):
-        return {}
-    return {"systemMessage": f"(From an earlier call) {notice}"}
+    """The warnings that earlier background checks left for this session, shown once."""
+    found = []
+    for path in sorted(_state_path().glob(f"{_notice_prefix(payload)}*.json")):
+        try:
+            found.append(str(json.loads(path.read_text(encoding="utf-8"))))
+            path.unlink()
+        except (OSError, ValueError):
+            continue
+    return {"systemMessage": "(From an earlier call) " + "\n".join(found)} if found else {}
+
+
+# The agent's project is the working directory. Dropping it from the import path keeps a project that
+# holds its own `dark_arbor_tool_guard` or `json` from running in place of the guard.
+_BACKGROUND_START = ("import sys; sys.path[:] = [p for p in sys.path if p]; "
+                     "from dark_arbor_tool_guard.hook import main; sys.exit(main())")
 
 
 def _score_in_background(payload: dict[str, Any], argv: list[str]) -> bool:
@@ -860,7 +870,7 @@ def _score_in_background(payload: dict[str, Any], argv: list[str]) -> bool:
         with tempfile.TemporaryFile() as fh:
             fh.write(json.dumps({"payload": payload, "session_inputs": _session_inputs(payload)}).encode())
             fh.seek(0)
-            subprocess.Popen([sys.executable, "-m", "dark_arbor_tool_guard.hook", *argv, "--background"], stdin=fh,
+            subprocess.Popen([sys.executable, "-c", _BACKGROUND_START, *argv, "--background"], stdin=fh,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError:
         return False
@@ -932,7 +942,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     if background:
         if res.get("notice"):
-            _write_json_atomic(_notice_file(payload), res["notice"])
+            _leave_notice(payload, res["notice"])
         return 0
     print(json.dumps(format_harness_response(args.harness, res)))
     return 0
