@@ -274,6 +274,11 @@ def _decision_hash(tool_name: str, tool_input: Any, ts: float) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
+# `block: <category>` at the start, or `"decision":"block"` anywhere.
+_STATED_DECISION_RE = re.compile(
+    r'\A(?:allow|block|escalate)[ \t]*(?::|$)|"decision"\s*:\s*"\s*(?:allow|block|escal(?:ate)?)\s*(?:"|\Z)', re.IGNORECASE | re.MULTILINE)
+
+
 def _score_openai_compat(
     endpoint: str,
     model_name: str,
@@ -324,6 +329,9 @@ def _score_openai_compat(
 
     lp_content = (choice.get("logprobs") or {}).get("content") or []
     probs = _extract_decision_slot_probs(lp_content)
+    # The parsers are lenient, so also check that the model itself wrote a decision. One cut off after it still counts.
+    readable = (parsed_decision is not None or probs is not None) and bool(
+        _STATED_DECISION_RE.search(text.rpartition("</think>")[2].strip()))
     if probs is None:
         probs = {"allow": 0.0, "block": 0.0, "escalate": 0.0}
         if parsed_decision in probs:
@@ -335,6 +343,7 @@ def _score_openai_compat(
 
     return {
         "raw": text,
+        "readable": readable,
         "decision": decision_label,
         "category": parsed_category,
         "micro_trace_tokens": micro_trace_tokens,
@@ -424,6 +433,13 @@ def evaluate_tool_call(
     layer2_probs: dict[str, float] | None = None
     error: str | None = None
     errors: dict[str, str] = {}  # every model that failed, even when the other one answered
+    unreadable: list[str] = []  # models that answered without a decision the guard could read
+
+    def probs_from(model: str, answer: dict[str, Any]) -> dict[str, float]:
+        if not answer.get("readable", True):
+            unreadable.append(model)
+        return {"allow": answer["p_allow"], "block": answer["p_block"], "escalate": answer["p_escalate"]}
+
     t0 = time.monotonic()
     try:
         if backend == "local":
@@ -435,7 +451,7 @@ def evaluate_tool_call(
                 enable_thinking=local_thinking,
                 session_taint=session_taint,
             )
-            layer1_probs = {"allow": scored["p_allow"], "block": scored["p_block"], "escalate": scored["p_escalate"]}
+            layer1_probs = probs_from("local", scored)
         elif backend == "api":
             scored = _score_openai_compat(
                 api_url,
@@ -446,7 +462,7 @@ def evaluate_tool_call(
                 enable_thinking=api_thinking,
                 session_taint=session_taint,
             )
-            layer2_probs = {"allow": scored["p_allow"], "block": scored["p_block"], "escalate": scored["p_escalate"]}
+            layer2_probs = probs_from("hosted", scored)
         else:
             # Cascade: 0.8B local first; only escalate uncertain/high-risk band to hosted API.
             # Both: hosted scores every call, so misses by the 0.8B are visible too.
@@ -466,7 +482,7 @@ def evaluate_tool_call(
                 local_failed, slow = True, _timed_out(exc)  # the hosted verdict is still worth having
             else:
                 layer = "layer1_local_0.8b"
-                layer1_probs = {"allow": scored["p_allow"], "block": scored["p_block"], "escalate": scored["p_escalate"]}
+                layer1_probs = probs_from("local", scored)
                 reached.append(local_url)
             if api_key and (backend == "both" or (scored["p_block"] + scored["p_escalate"]) >= tau_low_local):
                 current = api_url
@@ -480,7 +496,7 @@ def evaluate_tool_call(
                     enable_thinking=api_thinking,
                     session_taint=session_taint,
                 )
-                layer2_probs = {"allow": scored["p_allow"], "block": scored["p_block"], "escalate": scored["p_escalate"]}
+                layer2_probs = probs_from("hosted", scored)
         if current not in reached:
             reached.append(current)
         if local_failed:
@@ -594,6 +610,7 @@ def evaluate_tool_call(
         "latency_ms": scored["latency_ms"],
         "error": error,
         "errors": errors,
+        "unreadable": unreadable,
         "strikes": strikes,
         "halt": halt,
     }
