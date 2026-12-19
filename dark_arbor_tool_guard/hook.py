@@ -872,11 +872,12 @@ def _score_in_background(payload: dict[str, Any], argv: list[str]) -> bool:
     or Codex would still wait. The payload goes through an unnamed file: it can hold secrets, and a
     full pipe would block. A new process, not a fork: macOS can crash network calls after a fork.
     """
+    flags = ["-E", "-s"] if sys.flags.no_user_site else ["-E"]  # -E alone would turn user packages back on
     try:
         with tempfile.TemporaryFile() as fh:
             fh.write(json.dumps({"payload": payload, "session_inputs": _session_inputs(payload)}).encode())
             fh.seek(0)
-            subprocess.Popen([sys.executable, "-E", "-c", _BACKGROUND_START, *argv, "--background"], stdin=fh,
+            subprocess.Popen([sys.executable, *flags, "-c", _BACKGROUND_START, *argv, "--background"], stdin=fh,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError:
         return False
