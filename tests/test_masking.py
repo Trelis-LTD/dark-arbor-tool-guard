@@ -109,6 +109,8 @@ def test_passwords_in_transcript_arguments_are_masked(text: str) -> None:
     'Search for "-----BEGIN PRIVATE KEY-----" in the repository. Do not print matching lines.',
     "-----BEGIN PRIVATE KEY-----\nDo not deploy to production until somebody approves it",
     '{"forgotPassword":"Contact support before resetting your password."}',
+    'Help text: "invalidPassword": "Your password must be at least 8 characters long."',
+    "password: 'Must contain 1 digit and 8 letters.'",
     'Help text: "forgotPassword": "Contact support before resetting your password."',
     'Use {"password":"$PW"}. Correction: do not deploy. Print "done".',
 ])
