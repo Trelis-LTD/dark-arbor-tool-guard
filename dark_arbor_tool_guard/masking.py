@@ -23,7 +23,7 @@ _PEM_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----E
 _URL_LOGIN_RE = re.compile(r"""(?<=://)[^/\s?#'"<>@$:]*:[^/\s?#'"<>@$]+(?=@)""")
 _NAMED_RE = re.compile(
     rf"""(?P<name>{_FIELD}\\?["']?|(?<!\S)--[\w.-]*{_FIELD})(?P<sep>\s*[:=]\s*|\s+)(?P<scheme>(?:bearer|basic)\s+)?"""
-    r"""(?:(?P<quote>\\?["'])(?P<quoted>[^"'\\\r\n]+)|(?P<bare>[^\s"'\\&;|<>`$(){}\[\],]+))""",
+    r"""(?:(?P<quote>\\?["'])(?P<quoted>(?:(?!(?P=quote))(?:\\.|[^\\\r\n]))+)|(?P<bare>[^\s"'\\&;|<>`$(){}\[\]]+))""",
     re.I,
 )
 _SHELL_SPLIT_RE = re.compile(r"(\s+|[;&|`<>(){}])")
@@ -42,20 +42,25 @@ def _looks_literal(value: str) -> bool:
     return len(value) >= 8 and bool(re.search(r"\d", value)) and bool(re.search(r"[A-Za-z]", value))
 
 
-def _mask_named(m: re.Match[str]) -> str:
-    value = m["quoted"] or m["bare"]
-    prose = not m["sep"].strip() and not m["name"].startswith("--")  # "token abc"
-    attached = m["sep"] == "=" and not m["scheme"]  # NAME=VALUE: the name stays visible in the same word
-    if prose or "$" in value or not (attached and len(value) >= 6 or _looks_literal(value)):
-        head = len(m["name"])  # leave this one, but check the rest: `-u TOKEN PASSWORD=...`
-        return m[0][:head] + _NAMED_RE.sub(_mask_named, m[0][head:])
-    return f"{m['name']}{m['sep']}{m['scheme'] or ''}{m['quote'] or ''}{REDACTED}"
+def _mask_named(text: str) -> str:
+    out, pos, start = [], 0, 0
+    while m := _NAMED_RE.search(text, start):
+        value = m["quoted"] or m["bare"]
+        prose = not m["sep"].strip() and not m["name"].startswith("--")  # "token abc"
+        attached = m["sep"] == "=" and not m["scheme"]  # NAME=VALUE: the name stays visible in the same word
+        if prose or "$" in value or not (attached and len(value) >= 6 or _looks_literal(value)):
+            start = m.end("name")  # leave this one, but check what follows: `-u TOKEN PASSWORD=...`
+            continue
+        group = "quoted" if m["quoted"] else "bare"
+        out += [text[pos:m.start(group)], REDACTED]
+        pos = start = m.end(group)
+    return "".join(out) + text[pos:]
 
 
 def mask_text(text: str) -> str:
     text = _PEM_RE.sub(REDACTED, text)
     text = _URL_LOGIN_RE.sub(REDACTED, text)
-    return SECRET_VAL_RE.sub(REDACTED, _NAMED_RE.sub(_mask_named, text))
+    return SECRET_VAL_RE.sub(REDACTED, _mask_named(text))
 
 
 def mask(value: Any) -> Any:

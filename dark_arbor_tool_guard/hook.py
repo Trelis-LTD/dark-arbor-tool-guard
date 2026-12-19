@@ -445,7 +445,7 @@ def evaluate_tool_call(
         if not_sent and not local_failed:
             layer = f"{layer}_not_sent"
         else:
-            layer = f"{layer}_error"
+            layer = "layer1_local_error" if not_sent else f"{layer}_error"
             failed = local_url if not_sent else current
     notice = _offline_notice(session_id, mode=mode, failed=failed, reached=reached,
                              escalation_only=layer1_probs is not None and failed == api_url, harness=harness)

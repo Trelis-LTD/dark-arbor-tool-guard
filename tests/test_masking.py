@@ -24,6 +24,11 @@ def _masked(command: str) -> str:
     ("deploy --password=hunter2secret && ls", "hunter2secret"),
     ("env -u TOKEN PASSWORD=hunter2secret deploy", "hunter2secret"),
     ("x --token PASSWORD=abcdef", "abcdef"),
+    ("PASSWORD=p@ss,w0rd!x deploy", "p@ss,w0rd!x"),
+    ('env -u TOKEN PASSWORD="hunter2secret" deploy', "hunter2secret"),
+    ("PASSWORD='abc\"12345678' deploy", 'abc"12345678'),
+    ('PASSWORD="abc\'12345678" deploy', "abc'12345678"),
+    ('PASSWORD="abc\\"12345678" deploy', 'abc\\"12345678'),
     ("TOKEN=$T PASSWORD=hunter2secret deploy", "hunter2secret"),
     ("psql postgres://me:hunter2secret@db/x", "me:hunter2secret"),
 ])
