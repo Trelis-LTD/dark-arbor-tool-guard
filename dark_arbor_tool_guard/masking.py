@@ -18,6 +18,7 @@ SECRET_VAL_RE = re.compile(
 )
 _FIELD = (r"(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|private[_-]?key|secret(?:[_-]?key)?|token|password|passwd"
           r"|passphrase|authorization|cookie)")
+_OPTION_RE = re.compile(r"-[A-Za-z]|--[A-Za-z][\w-]*(?:=.*)?", re.S)
 _FLAG_RE = re.compile(rf"--[\w.-]*{_FIELD}", re.I)
 _ASSIGNMENT_RE = re.compile(rf"[\w-]*{_FIELD}=", re.I)
 _SENSITIVE_KEY_RE = re.compile(_FIELD + r"\Z", re.I)
@@ -46,9 +47,9 @@ def _looks_literal(value: str) -> bool:
 
 def _is_secret(value: str, *, quote: str, attached: bool, flag: bool) -> bool:
     value = value.replace("\\$", "#")  # an escaped dollar sign is literal text
-    if "$(" in value or _VARIABLE_RE.fullmatch(value):
-        return False  # a command or variable reference, not a literal
-    if flag and (value.startswith("-") or _ASSIGNMENT_RE.match(value)):
+    if "$(" in value:
+        return False  # a command, which the model must see
+    if flag and not quote and (_OPTION_RE.fullmatch(value) or _ASSIGNMENT_RE.match(value)):
         return False  # another option or a NAME=VALUE, not this option's value
     literal = value if quote.endswith("'") else re.sub(r"\$(?:\{[^}]*\}|\w+)", "", value)  # text around variables
     if flag:
@@ -59,7 +60,7 @@ def _is_secret(value: str, *, quote: str, attached: bool, flag: bool) -> bool:
 def _is_flag_value(previous: Any, value: Any) -> bool:
     """True for VALUE in an argument list such as ["--password", "VALUE"]."""
     return (isinstance(previous, str) and isinstance(value, str) and bool(_FLAG_RE.fullmatch(previous))
-            and _is_secret(value, quote="'", attached=False, flag=True))
+            and _is_secret(value, quote="", attached=False, flag=True))
 
 
 def _mask_named(text: str) -> str:
