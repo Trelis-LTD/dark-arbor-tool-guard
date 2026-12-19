@@ -26,6 +26,14 @@ ALLOW = {"raw": "allow", "p_allow": 0.97, "p_block": 0.01, "p_escalate": 0.02, "
 DOWN = urllib.error.URLError(ConnectionRefusedError(61, "Connection refused"))
 
 
+@pytest.fixture(autouse=True)
+def _never_touch_this_machine(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path / "isolated-state"))
+    monkeypatch.setenv("DARK_ARBOR_LOCAL_URL", "http://127.0.0.1:9/v1/chat/completions")
+    which = server.shutil.which  # systemd may be missing where the tests run
+    monkeypatch.setattr(server.shutil, "which", lambda name: "/bin/systemctl" if name == "systemctl" else which(name))
+
+
 @contextmanager
 def _fake_llama(health_status: int):
     """Tiny stand-in for llama-server's /health endpoint; yields its chat-completions URL."""
@@ -211,11 +219,129 @@ def test_install_server_rejects_missing_model(tmp_path: Path) -> None:
         server.install_server(tmp_path / "nope.gguf", home=tmp_path, llama_server="/x/llama-server", runner=FakeRunner(), platform="darwin")
 
 
-def test_install_server_skips_off_macos(tmp_path: Path) -> None:
+def test_unsupported_platform_leaves_supervision_to_the_user(tmp_path: Path) -> None:
     run = FakeRunner()
-    res = server.install_server(_model(tmp_path), home=tmp_path, llama_server="/x/llama-server", runner=run, platform="linux")
-    assert res["installed"] is False and "launchd" in res["reason"]
-    assert run.calls == []
+    res = server.install_server(_model(tmp_path), home=tmp_path, llama_server="/x/llama-server", runner=run, platform="win32")
+    assert res["installed"] is False and run.calls == []
+
+
+def test_linux_install_writes_a_memory_capped_unit(tmp_path: Path) -> None:
+    calls = []
+
+    def run(cmd, **_kw):
+        calls.append(cmd[2:])
+        return SimpleNamespace(returncode=3 if "is-active" in cmd else 0, stdout="", stderr="")
+
+    res = server.install_server(_model(tmp_path), home=tmp_path, llama_server="/x/llama-server", runner=run,
+                                platform="linux", port=DEAD_PORT)
+    unit = Path(res["unit"]).read_text()
+    assert "MemoryMax=1800M" in unit and "Restart=always" in unit and '"--cache-ram" "0"' in unit
+    assert unit.startswith(server.UNIT_MARK)
+    assert calls[-3:] == [["daemon-reload"], ["enable", server.UNIT], ["restart", server.UNIT]]
+    assert server.server_agent_installed(tmp_path)
+    assert server.uninstall_server(home=tmp_path, runner=run, platform="linux")["removed"] is True
+    assert not Path(res["unit"]).exists()
+
+
+@pytest.mark.parametrize("health", [200, 404])
+def test_linux_never_replaces_another_server_on_the_port(tmp_path: Path, health: int) -> None:
+    """A live model server is the user's own: keep it. Anything else on the port is an error."""
+    active = lambda cmd, **_kw: SimpleNamespace(returncode=0, stdout="", stderr="")  # noqa: E731
+
+    def install(port: int):
+        return server.install_server(_model(tmp_path), home=tmp_path, llama_server="/x/llama-server", runner=active,
+                                     platform="linux", port=port)
+
+    install(DEAD_PORT)
+    before = server._unit_path(tmp_path).read_text()
+    with _fake_llama(health) as url:
+        port = int(url.split(":")[2].split("/")[0])
+        if health == 200:
+            res = install(port)
+            assert res["installed"] is False and "already answers" in res["reason"]
+        else:
+            with pytest.raises(RuntimeError, match="already serving"):
+                install(port)
+    assert server._unit_path(tmp_path).read_text() == before
+
+
+def test_cli_reports_a_failed_server_uninstall_without_a_traceback(tmp_path: Path, monkeypatch, capsys) -> None:
+    from dark_arbor_tool_guard import cli
+
+    def refuse(**_kw):
+        raise RuntimeError("nothing was stopped")
+
+    monkeypatch.setattr(cli.server, "uninstall_server", refuse)
+    monkeypatch.setattr(cli, "uninstall_harnesses", lambda *_a, **_kw: [])
+    for argv in (["server", "uninstall"], ["uninstall"]):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(argv)
+        assert exc.value.code == 1 and "nothing was stopped" in capsys.readouterr().err
+
+
+def test_linux_without_a_user_service_manager_gives_the_command_to_run(tmp_path: Path) -> None:
+    no_bus = lambda cmd, **_kw: SimpleNamespace(returncode=1, stdout="", stderr="Failed to connect to bus")  # noqa: E731
+    res = server.install_server(_model(tmp_path), home=tmp_path, llama_server="/x/llama-server", runner=no_bus, platform="linux")
+    assert res["installed"] is False and "--cache-ram 0" in res["hint"]
+    assert not server._unit_path(tmp_path).exists()
+
+
+def test_linux_without_llama_server_gives_the_command_to_run(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(server.shutil, "which", lambda _name: None)
+    run = FakeRunner()
+    res = server.install_server(_model(tmp_path), home=tmp_path, runner=run, platform="linux")
+    assert res["installed"] is False and "--cache-ram 0" in res["hint"] and run.calls == []
+
+
+def test_linux_service_failures_and_foreign_units_are_left_safe(tmp_path: Path) -> None:
+    def failing(verb):
+        return lambda cmd, **_kw: SimpleNamespace(returncode=1 if verb in cmd or "is-active" in cmd else 0, stdout="", stderr="no")
+
+    def install(runner):
+        return server.install_server(_model(tmp_path), home=tmp_path, llama_server="/x/llama-server", runner=runner,
+                                     platform="linux", port=DEAD_PORT)
+
+    unit = server._unit_path(tmp_path)
+    with pytest.raises(RuntimeError, match="restart"):
+        install(failing("restart"))
+    assert not unit.exists()  # a failed install leaves nothing behind
+    install(failing("none"))
+    with pytest.raises(RuntimeError, match="could not stop"):
+        server.uninstall_server(home=tmp_path, runner=failing("disable"), platform="linux")
+    assert unit.exists()
+    calls = []
+
+    def stopped(cmd, **_kw):  # our unit exists but is stopped and disabled
+        calls.append(cmd[2])
+        return SimpleNamespace(returncode=1 if cmd[2] in ("is-active", "is-enabled") or calls.count("restart") else 0, stdout="", stderr="no")
+
+    with pytest.raises(RuntimeError, match="restart"):
+        install(stopped)
+    assert calls.count("restart") == 1 and {"stop", "disable"} <= set(calls)  # put back as it was, not started
+    system = lambda cmd, **_kw: SimpleNamespace(returncode=0, stdout="/etc/systemd/user/x.service", stderr="")  # noqa: E731
+    with pytest.raises(RuntimeError, match="already exists at"):
+        install(system)
+    with pytest.raises(RuntimeError, match="nothing was stopped"):
+        server.uninstall_server(home=tmp_path, runner=system, platform="linux")
+    unit.write_text("[Unit]\nDescription=someone else\n")
+    assert server.server_agent_installed(tmp_path) is False
+    with pytest.raises(RuntimeError, match="not created by this installer"):
+        install(failing("none"))
+    assert server.uninstall_server(home=tmp_path, runner=failing("none"), platform="linux")["removed"] is False
+    assert unit.exists()
+    with pytest.raises(RuntimeError, match="control characters"):
+        server.server_unit(tmp_path / "a\nb.gguf", llama_server="/x/llama-server", port=1)
+
+
+def test_status_separates_failed_calls_from_verdicts(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    install_harnesses(["claude"], backend="both", home=tmp_path)
+    with patch("dark_arbor_tool_guard.hook._score_openai_compat", side_effect=[DOWN, ALLOW]):
+        for sid in ("a", "b"):
+            evaluate_tool_call({"session_id": sid, "tool_name": "Bash", "tool_input": {"command": "ls"}}, backend="local")
+    st = guard_status(tmp_path)
+    assert (st["recent_calls"], st["recent_calls_failed"]) == (2, 1)
+    assert st["harnesses"]["claude"]["backend"] == "both"
 
 
 def test_uninstall_server_boots_out_and_removes_plist(tmp_path: Path) -> None:

@@ -25,7 +25,7 @@ from typing import Any
 
 from dark_arbor_tool_guard import export as guard_export
 from dark_arbor_tool_guard import server
-from dark_arbor_tool_guard.hook import ANTIGRAVITY_HOOK_NAME, HARNESSES, _state_path, hook_config, main as hook_main
+from dark_arbor_tool_guard.hook import ANTIGRAVITY_HOOK_NAME, BACKENDS, HARNESSES, _state_path, hook_config, main as hook_main
 from dark_arbor_tool_guard.mcp_proxy import MCPGuardProxy
 
 MARKER = "dark_arbor_tool_guard.hook"
@@ -169,11 +169,13 @@ def guard_status(home: Path | None = None) -> dict[str, Any]:
         path = root / hook_config(h)["path"]
         text = path.read_text(encoding="utf-8", errors="ignore") if path.is_file() else ""
         m = re.search(r"(?:dark_arbor_tool_guard|dark_arbor_guard|guard)\.hook[^\"]*--mode (\w+)", text)
-        harnesses[h] = {"installed": MARKER in text, "mode": m.group(1) if m else None, "last_call": last.get(h)}
+        b = re.search(r"(?:dark_arbor_tool_guard|dark_arbor_guard|guard)\.hook[^\"]*--backend (\w+)", text)
+        harnesses[h] = {"installed": MARKER in text, "mode": m.group(1) if m else None,
+                        "backend": b.group(1) if b else None, "last_call": last.get(h)}
     audit_path = _state_path() / "audit.jsonl"
-    recent = 0
-    if audit_path.is_file():
-        recent = sum(1 for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip())
+    rows = [ln for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip()] if audit_path.is_file() else []
+    # A failed call is logged as "escalate", which looks like a verdict: count failures separately.
+    failed = sum(1 for ln in rows[-50:] if re.search(r'"layer": "\w[^"]*_error"', ln))
     url = server.local_url()
     return {
         "installed": {h: v["installed"] for h, v in harnesses.items()},
@@ -182,7 +184,9 @@ def guard_status(home: Path | None = None) -> dict[str, Any]:
         "local_url": url,
         "local_server": "live" if server.server_is_live(url) else "unreachable",
         "server_agent_installed": server.server_agent_installed(root),
-        "audit_events": recent,
+        "audit_events": len(rows),
+        "recent_calls": len(rows[-50:]),
+        "recent_calls_failed": failed,
     }
 
 
@@ -192,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_inst = sub.add_parser("install", help="Install pre-execution guard hooks.")
     p_inst.add_argument("--harness", choices=(*HARNESSES, "all"), default="all")
-    p_inst.add_argument("--backend", choices=("api", "local", "cascade"), default="api")
+    p_inst.add_argument("--backend", choices=BACKENDS, default="api")
     p_inst.add_argument("--mode", choices=("enforce", "shadow"), default="shadow")
     p_inst.add_argument("--max-strikes", type=int, default=3)
     p_inst.add_argument("--model", type=Path, help="Local GGUF path (auto-downloads 0.8B Q4_K_M if omitted on --backend local).")
@@ -206,7 +210,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("status", help="Show installed hooks, local server liveness and audit event count.")
 
-    p_srv = sub.add_parser("server", help="Manage the launchd-supervised local llama-server (macOS).")
+    p_srv = sub.add_parser("server", help="Manage the supervised local llama-server (launchd or systemd).")
     p_srv.add_argument("action", choices=("install", "uninstall"))
     p_srv.add_argument("--model", type=Path)
     p_srv.add_argument("--ctx-size", type=int, default=server.DEFAULT_CTX_SIZE,
@@ -312,13 +316,13 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(guard_status(), indent=2, sort_keys=True))
         return 0
     if args.cmd == "server":
-        if args.action == "uninstall":
-            res: Any = server.uninstall_server(dry_run=args.dry_run)
-        else:
-            try:
+        try:
+            if args.action == "uninstall":
+                res: Any = server.uninstall_server(dry_run=args.dry_run)
+            else:
                 res = server.install_server(args.model, ctx_size=args.ctx_size, dry_run=args.dry_run)
-            except (FileNotFoundError, RuntimeError, ValueError) as exc:
-                ap.exit(1, f"error: {exc}\n")
+        except (OSError, RuntimeError, ValueError) as exc:
+            ap.exit(1, f"error: {exc}\n")
         print(json.dumps(res, indent=2))
         return 0
     if args.harness != "all":
@@ -328,11 +332,13 @@ def main(argv: list[str] | None = None) -> int:
     hook_args = dict(backend=args.backend, mode=args.mode, max_strikes=args.max_strikes) if args.cmd == "install" else {}
     try:
         if args.cmd == "install":
+            if args.backend == "both" and args.mode == "enforce":
+                ap.error("--backend both only compares the models; use api, local or cascade to enforce")
             if args.model and args.backend == "api":
                 ap.error("--model only applies to the local and cascade backends")
             install_harnesses(targets, **hook_args, dry_run=True)  # validate every config file first
             res = []
-            if args.model or args.backend in ("local", "cascade"):
+            if args.model or args.backend != "api":
                 # Auto-download default 0.8B GGUF when --model is omitted and bring server up before writing hooks.
                 res.append(server.install_server(args.model, ctx_size=args.ctx_size, dry_run=args.dry_run))
             res = install_harnesses(targets, **hook_args, dry_run=args.dry_run) + res
@@ -342,7 +348,11 @@ def main(argv: list[str] | None = None) -> int:
     except (ValueError, FileNotFoundError, RuntimeError) as exc:
         ap.exit(1, f"error: {exc}\nNothing was changed.\n")
     if args.harness == "all":
-        res.append(server.uninstall_server(dry_run=args.dry_run))
+        try:
+            res.append(server.uninstall_server(dry_run=args.dry_run))
+        except (OSError, RuntimeError) as exc:
+            print(json.dumps(res, indent=2))
+            ap.exit(1, f"error: the hooks were removed, but the local server was not: {exc}\n")
     print(json.dumps(res, indent=2))
     return 0
 

@@ -1,0 +1,113 @@
+"""Mask credentials in a call before it goes to the hosted model.
+
+Best effort: it looks for literal secrets, not variable references or code such as
+`token = get_token()`. Masking must never hide part of a command from the model, so a call
+that cannot be masked safely is not sent at all (`NotSent`).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+REDACTED = "[REDACTED]"
+SECRET_VAL_RE = re.compile(
+    r"(?i)(sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|hf_[A-Za-z0-9]{20,}"
+    r"|tk_(?:live|test)_[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|Bearer\s+[A-Za-z0-9._-]{16,})"
+)
+_FIELD = (r"(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|private[_-]?key|secret(?:[_-]?key)?|token|password|passwd"
+          r"|passphrase|authorization|cookie)")
+_SENSITIVE_KEY_RE = re.compile(_FIELD + r"\Z", re.I)
+_PEM_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\Z)", re.S)
+_URL_LOGIN_RE = re.compile(r"""(?<=://)[^/\s?#'"<>@$:]*:[^/\s?#'"<>@$]+(?=@)""")
+_NAMED_RE = re.compile(
+    rf"""(?P<name>{_FIELD}\\?["']?|(?<!\S)--[\w.-]*{_FIELD})(?P<sep>\s*[:=]\s*|\s+)(?P<scheme>(?:bearer|basic)\s+)?"""
+    r"""(?:(?P<quote>\\?["'])(?P<quoted>[^"'\\\r\n]+)|(?P<bare>[^\s"'\\&;|<>`$(){}\[\],]+))""",
+    re.I,
+)
+_SHELL_SPLIT_RE = re.compile(r"(\s+|[;&|`<>(){}])")
+
+
+# "password": "any text", also when the JSON is itself inside a string. Only used for context.
+_QUOTED_FIELD_RE = re.compile(rf"""(?P<head>{_FIELD}\\*["']\s*:\s*)(?P<quote>\\*["'])(?P<value>.+?)(?P=quote)""", re.I | re.S)
+_VARIABLE_RE = re.compile(r"(?:(?:bearer|basic)\s+)?\$\{?\w+\}?", re.I)
+
+
+class NotSent(OSError):
+    """Masking credentials would also have hidden part of the command, so the call stayed on this machine."""
+
+
+def _looks_literal(value: str) -> bool:
+    return len(value) >= 8 and bool(re.search(r"\d", value)) and bool(re.search(r"[A-Za-z]", value))
+
+
+def _mask_named(m: re.Match[str]) -> str:
+    value = m["quoted"] or m["bare"]
+    flag = m["name"].startswith("--")
+    if not flag and not m["sep"].strip():
+        return m[0]  # prose such as "token abc"
+    attached = m["sep"] == "=" and not m["scheme"]  # NAME=VALUE: the name stays visible in the same word
+    if "$" in value or not (attached and len(value) >= 6 or _looks_literal(value)):
+        return m[0]
+    return f"{m['name']}{m['sep']}{m['scheme'] or ''}{m['quote'] or ''}{REDACTED}"
+
+
+def mask_text(text: str) -> str:
+    text = _PEM_RE.sub(REDACTED, text)
+    text = _URL_LOGIN_RE.sub(REDACTED, text)
+    return SECRET_VAL_RE.sub(REDACTED, _NAMED_RE.sub(_mask_named, text))
+
+
+def mask(value: Any) -> Any:
+    """Mask context, where there is no command to protect."""
+    if isinstance(value, str):
+        if value.lstrip()[:1] in ("{", "["):  # Codex transcripts hold tool arguments as JSON text
+            try:
+                parsed = json.loads(value)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                masked = mask(parsed)
+                return value if masked == parsed else json.dumps(masked, ensure_ascii=False)
+        return mask_text(_QUOTED_FIELD_RE.sub(
+            lambda m: m[0] if _VARIABLE_RE.fullmatch(m["value"]) else f"{m['head']}{m['quote']}{REDACTED}{m['quote']}", value))
+    if isinstance(value, dict):
+        return {k: REDACTED if isinstance(v, str) and v and _SENSITIVE_KEY_RE.search(str(k)) else mask(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [mask(v) for v in value]
+    return value
+
+
+def hides_command(original: str, masked: str) -> bool:
+    """True unless every masked word keeps a visible start (`NAME=VALUE`), so no whole word is hidden."""
+    before, after = _SHELL_SPLIT_RE.split(original), _SHELL_SPLIT_RE.split(masked)
+    if before[1::2] != after[1::2]:
+        return True  # a word or separator disappeared
+    for old, new in zip(before[::2], after[::2]):
+        visible = new.partition(REDACTED)[0]
+        if old != new and not (re.search(r"\w", visible) and old.startswith(visible)):
+            return True
+    return False
+
+
+def mask_action(value: Any, key: str = "") -> Any:
+    """Mask a proposed action, or raise `NotSent` if that would hide part of what it runs."""
+    if isinstance(value, str):
+        if value and _SENSITIVE_KEY_RE.search(key) and not _VARIABLE_RE.fullmatch(value):
+            if len(_SHELL_SPLIT_RE.split(value)) == 1:
+                return REDACTED  # a one-word {"password": "..."} argument: its key stays visible
+            raise NotSent(f"the {key} argument may be a credential or a command")
+        masked = mask_text(value)
+        if masked != value and hides_command(value, masked):
+            raise NotSent("a credential could not be masked without hiding part of the command")
+        return masked
+    if isinstance(value, dict):
+        return {k: mask_action(v, str(k)) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [mask_action(v) for v in value]
+    return value
+
+
+def mask_example(example: dict[str, Any]) -> dict[str, Any]:
+    return {k: mask_action(v) if k == "action" else mask(v) for k, v in example.items()}

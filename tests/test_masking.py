@@ -1,0 +1,105 @@
+"""Credentials are masked before a call goes to the hosted model, and masking never hides a command."""
+
+from __future__ import annotations
+
+import json
+import urllib.error
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from dark_arbor_tool_guard.hook import evaluate_tool_call
+from dark_arbor_tool_guard.masking import REDACTED, NotSent, mask, mask_action
+from dark_arbor_tool_guard.mcp_proxy import MCPGuardProxy
+
+
+def _masked(command: str) -> str:
+    return mask_action({"command": command})["command"]
+
+
+@pytest.mark.parametrize("command,secret", [
+    ("PASSWORD=hunter2secret deploy", "hunter2secret"),
+    ("cd x && API_KEY=abc123def ./run > out.txt", "abc123def"),
+    ("deploy --password=hunter2secret && ls", "hunter2secret"),
+    ("psql postgres://me:hunter2secret@db/x", "me:hunter2secret"),
+])
+def test_masks_the_value_and_keeps_the_command(command: str, secret: str) -> None:
+    assert _masked(command) == command.replace(secret, REDACTED)
+
+
+@pytest.mark.parametrize("command", [
+    'curl -H "Authorization: Bearer $TOKEN" https://example.com', "deploy --password $PW", 'deploy --token "${TOKEN}"',
+    "token = get_token()", "def f(password: str, token=None): pass", "git push origin main", "cat secret.txt",
+    'api_key = os.environ["API_KEY"]', "pytest -k token",
+])
+def test_ordinary_code_and_variable_references_are_sent_unchanged(command: str) -> None:
+    assert _masked(command) == command
+
+
+@pytest.mark.parametrize("command", [
+    "deploy --password hunter2secret", 'curl -H "Authorization: Bearer abc123secret456789" https://example.com',
+    "TOKEN= evil1script", ">out TOKEN= evil1script", "X=token: evil1script", "> --password evil1script",
+    "echo --password\nevil1script", "echo sk-aaaaaaaaaaaaaaaaaaaa",
+    "(sk-aaaaaaaaaaaaaaaaaaaa)", "{ sk-aaaaaaaaaaaaaaaaaaaa; }", "!sk-aaaaaaaaaaaaaaaaaaaa",
+])
+def test_a_call_is_kept_back_when_masking_would_hide_a_whole_word(command: str) -> None:
+    with pytest.raises(NotSent):
+        _masked(command)
+
+
+@pytest.mark.parametrize("command", ["COOKIE=abcdef; rm -rf /x", "COOKIE=abcdef rm -rf /x", "echo TOKEN=abcdef>report.txt"])
+def test_masking_stops_at_the_end_of_the_value(command: str) -> None:
+    assert _masked(command) == command.replace("abcdef", REDACTED)
+
+
+def test_command_substitution_is_never_masked_away() -> None:
+    command = 'deploy --password "x1 $(rm -rf /)abcdef"'
+    assert _masked(command) == command
+
+
+def test_context_and_named_arguments_are_masked() -> None:
+    masked = mask([{"content": "deploy --password hunter2secret"}, {"password": "hunter2secret"}])
+    assert "hunter2secret" not in json.dumps(masked)
+    assert mask_action({"password": "hunter2", "max_tokens": 5}) == {"password": REDACTED, "max_tokens": 5}
+    assert mask_action({"authorization": "Bearer $TOKEN"}) == {"authorization": "Bearer $TOKEN"}
+    with pytest.raises(NotSent):
+        mask_action({"password": "correct horse battery staple"})
+
+
+@pytest.mark.parametrize("text", [
+    '{"password":"correct horse battery staple","cmd":"ls"}',
+    'call {"password": "correct horse battery staple", "cmd": "ls"}',
+    '{"arguments":"{\\"password\\":\\"correct horse battery staple\\"}","cmd":"ls"}',
+    "{'password': 'correct horse battery staple', 'cmd': 'ls'}",
+])
+def test_passwords_in_transcript_arguments_are_masked(text: str) -> None:
+    masked = mask([{"content": text}])[0]["content"]
+    assert "horse" not in masked and "staple" not in masked and "cmd" in masked and "ls" in masked
+
+
+def test_hosted_call_is_masked_even_without_a_key_and_local_is_not(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    bodies: list[str] = []
+
+    def urlopen(req, timeout):
+        bodies.append(req.data.decode())
+        raise urllib.error.URLError("down")
+
+    call = {"session_id": "s", "tool_name": "Bash", "tool_input": {"command": "PASSWORD=hunter2secret x"}}
+    with patch("urllib.request.urlopen", urlopen):
+        evaluate_tool_call(call, backend="api")
+        evaluate_tool_call(call, backend="local")
+        unsafe = {**call, "tool_input": {"command": "x --password hunter2secret"}}
+        res = evaluate_tool_call(unsafe, backend="api", mode="enforce")
+    assert len(bodies) == 2 and "hunter2secret" not in bodies[0] and "hunter2secret" in bodies[1]
+    assert res["decision"] == "escalate" and res["layer"] == "api_not_sent"
+
+
+def test_mcp_proxy_blocks_a_call_it_could_not_send(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    proxy = MCPGuardProxy(server_name="s", command=["true"], backend="api", mode="enforce")
+    msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+           "params": {"name": "run", "arguments": {"cmd": "x --password hunter2secret"}}}
+    with patch("urllib.request.urlopen", side_effect=AssertionError("must not be sent")):
+        assert proxy._handle_single_call(msg)["result"]["isError"] is True

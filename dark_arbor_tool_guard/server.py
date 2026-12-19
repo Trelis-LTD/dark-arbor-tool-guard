@@ -1,15 +1,17 @@
-"""Keep the local guard model server alive (macOS launchd) and check whether it is live.
+"""Keep the local guard model server alive (macOS launchd, Linux systemd) and check whether it is live.
 
 The local/cascade backends need `llama-server` on 127.0.0.1:18421. Run by hand, it dies with
 its terminal or on reboot and the guard silently stops checking. `install_server` registers it
-as a per-user LaunchAgent with RunAtLoad + KeepAlive, so it starts at login and restarts on crash.
+as a per-user service that starts at login and restarts on crash.
 """
 
 from __future__ import annotations
 
 import os
 import plistlib
+import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -20,6 +22,9 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 LABEL = "com.trelis.dark-arbor.guard-server"
+UNIT = "dark-arbor-tool-guard.service"
+UNIT_MARK = "# Managed by dark-arbor-tool-guard"
+MEMORY_MAX = "1800M"
 DEFAULT_PORT = 18421
 DEFAULT_CTX_SIZE = 8192
 DEFAULT_LOCAL_URL = f"http://127.0.0.1:{DEFAULT_PORT}/v1/chat/completions"
@@ -59,7 +64,7 @@ def ensure_local_model(
         return dest, True
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(f".{dest.name}.{os.getpid()}.part")
-    headers = {"User-Agent": "dark-arbor-tool-guard/0.2.3"}
+    headers = {"User-Agent": "dark-arbor-tool-guard/0.2.4"}
     hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     if hf_token:
         headers["Authorization"] = f"Bearer {hf_token}"
@@ -124,6 +129,34 @@ def _plist_path(home: Path) -> Path:
     return home / "Library" / "LaunchAgents" / f"{LABEL}.plist"
 
 
+def server_args(model: Path, *, llama_server: str, port: int, ctx_size: int = DEFAULT_CTX_SIZE) -> list[str]:
+    return [
+        llama_server, "-m", str(model.resolve()),
+        "--host", "127.0.0.1", "--port", str(port),
+        "-c", str(ctx_size), "-np", "1", "--jinja",
+        # llama-server keeps up to 8 GB of old prompts by default: it reached 4.4 GB in two
+        # minutes and was killed for memory on an 8 GB box (2026-12-19).
+        "--cache-ram", "0", "--ctx-checkpoints", "0",
+    ]
+
+
+def _unit_path(home: Path) -> Path:
+    return home / ".config" / "systemd" / "user" / UNIT
+
+
+def server_unit(model: Path, *, llama_server: str, port: int, ctx_size: int = DEFAULT_CTX_SIZE) -> str:
+    if any(not c.isprintable() for a in (str(model.resolve()), llama_server) for c in a):
+        raise RuntimeError("the model and llama-server paths must not contain control characters")
+    quoted = ['"' + a.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$") + '"'
+              for a in server_args(model, llama_server=llama_server, port=port, ctx_size=ctx_size)]
+    return (
+        f"{UNIT_MARK}\n[Unit]\nDescription=Dark Arbor Tool Guard model server\n\n"
+        f"[Service]\nExecStart={' '.join(quoted)}\nRestart=always\nRestartSec=10\n"
+        f"MemoryMax={MEMORY_MAX}\nMemorySwapMax=0\nCPUWeight=50\nNice=5\n\n"
+        "[Install]\nWantedBy=default.target\n"
+    )
+
+
 def server_plist(
     model: Path,
     *,
@@ -137,11 +170,7 @@ def server_plist(
     return {
         "Label": LABEL,
         # launchd has a minimal PATH, so every path must be absolute.
-        "ProgramArguments": [
-            llama_server, "-m", str(model.resolve()),
-            "--host", "127.0.0.1", "--port", str(port),
-            "-c", str(ctx_size), "--cache-reuse", "256", "--jinja",
-        ],
+        "ProgramArguments": server_args(model, llama_server=llama_server, port=port, ctx_size=ctx_size),
         "RunAtLoad": True,
         "KeepAlive": True,
         "ThrottleInterval": 10,  # back off between crash restarts
@@ -200,12 +229,19 @@ def install_server(
     would_download = dry_run and dl_flag
     if not would_download and not resolved_model.is_file():  # a bad explicit path is an error on every platform
         raise FileNotFoundError(f"guard model not found: {resolved_model}")
+    exe_linux = llama_server or shutil.which("llama-server")
+    if platform == "linux" and exe_linux and _has_user_systemd(runner):
+        unit = _install_unit(resolved_model, exe=exe_linux, port=port, ctx_size=ctx_size, home=home or Path.home(),
+                             runner=runner, dry_run=dry_run)
+        extra = {"would_download": True, "download_url": DEFAULT_GGUF_URL} if would_download else {"downloaded": True} if dl_flag else {}
+        return {**unit, "model": str(resolved_model), "ctx_size": ctx_size, **extra}
     if platform != "darwin":
+        manual = server_args(resolved_model, llama_server="llama-server", port=port, ctx_size=ctx_size)
         out: dict[str, Any] = {
             "installed": False,
             "model": str(resolved_model),
-            "reason": "launchd supervision is macOS-only; run llama-server under your own supervisor",
-            "hint": f"llama-server -m {resolved_model} --host 127.0.0.1 --port {port} -c {ctx_size} --cache-reuse 256 --jinja",
+            "reason": "the server was not started: that needs macOS, or Linux with systemd and llama-server on PATH",
+            "hint": " ".join(shlex.quote(a) for a in manual),
         }
         if would_download:
             out["would_download"] = True
@@ -249,7 +285,71 @@ def install_server(
             break
         sleep(0.5 * (attempt + 1))
     raise RuntimeError(f"launchctl bootstrap failed ({r.returncode}): {(r.stderr or '').strip()}. "
-                       f"Plist written to {plist_path}; it will load at next login, or retry `guard.cli server install`.")
+                       f"Plist written to {plist_path}; it will load at next login, or retry `dark-arbor-tool-guard server install`.")
+
+
+def _systemctl(runner: Callable[..., Any], *args: str) -> Any:
+    return runner(["systemctl", "--user", *args], capture_output=True, text=True)
+
+
+def _has_user_systemd(runner: Callable[..., Any]) -> bool:
+    """False in containers and WSL set-ups that ship systemctl without a running user manager."""
+    return bool(shutil.which("systemctl")) and _systemctl(runner, "show-environment").returncode == 0
+
+
+def _foreign_unit(runner: Callable[..., Any], path: Path) -> str:
+    """Where systemd loaded our unit name from, if that is not our own file."""
+    loaded_from = (_systemctl(runner, "show", UNIT, "-p", "FragmentPath", "--value").stdout or "").strip()
+    return loaded_from if loaded_from and Path(loaded_from) != path else ""
+
+
+def _is_our_unit(path: Path) -> bool:
+    return path.is_file() and path.read_text(encoding="utf-8").startswith(UNIT_MARK)
+
+
+def _port_taken(port: int) -> bool:
+    with socket.socket() as sock:
+        sock.settimeout(1.0)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _install_unit(model: Path, *, exe: str, port: int, ctx_size: int, home: Path, runner: Callable[..., Any], dry_run: bool) -> dict[str, Any]:
+    path = _unit_path(home)
+    previous = path.read_text(encoding="utf-8") if path.is_file() else None
+    if previous is not None and not previous.startswith(UNIT_MARK):
+        raise RuntimeError(f"{path} was not created by this installer; move it, then retry")
+    text = server_unit(model, llama_server=exe, port=port, ctx_size=ctx_size)
+    res: dict[str, Any] = {"installed": True, "unit": str(path), "port": port, "dry_run": dry_run}
+    if foreign := _foreign_unit(runner, path):
+        raise RuntimeError(f"{UNIT} already exists at {foreign}; remove it, then retry")
+    was_active = _systemctl(runner, "is-active", "--quiet", UNIT).returncode == 0
+    was_enabled = _systemctl(runner, "is-enabled", "--quiet", UNIT).returncode == 0
+    ours_on_port = was_active and f'"--port" "{port}"' in (previous or "")
+    if not ours_on_port and server_is_live(f"http://127.0.0.1:{port}/"):
+        return {"installed": False, "reason": f"another model server already answers on 127.0.0.1:{port}, so the guard will use it. "
+                "To run the supervised one instead, stop it and install again."}
+    if not ours_on_port and _port_taken(port):
+        raise RuntimeError(f"something else is already serving 127.0.0.1:{port}; stop it first, then retry")
+    if dry_run:
+        return res
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    for args in (("daemon-reload",), ("enable", UNIT), ("restart", UNIT)):
+        r = _systemctl(runner, *args)
+        if r.returncode != 0:
+            if not was_enabled:
+                _systemctl(runner, "disable", UNIT)
+            if not was_active:
+                _systemctl(runner, "stop", UNIT)
+            if previous is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_text(previous, encoding="utf-8")
+            _systemctl(runner, "daemon-reload")
+            if was_active:
+                _systemctl(runner, "restart", UNIT)
+            raise RuntimeError(f"systemctl --user {' '.join(args)} failed: {(r.stderr or '').strip()}")
+    return res
 
 
 def uninstall_server(
@@ -261,6 +361,20 @@ def uninstall_server(
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     plist_path = _plist_path(home or Path.home())
+    if platform == "linux":
+        unit = _unit_path(home or Path.home())
+        existed = _is_our_unit(unit)
+        if existed and not dry_run:
+            if foreign := _foreign_unit(runner, unit):
+                raise RuntimeError(f"systemd uses {foreign} for {UNIT}, not {unit}; nothing was stopped")
+            r = _systemctl(runner, "disable", "--now", UNIT)
+            if r.returncode != 0:
+                raise RuntimeError(f"could not stop {UNIT}: {(r.stderr or '').strip()}")
+            unit.unlink()
+            r = _systemctl(runner, "daemon-reload")
+            if r.returncode != 0:
+                raise RuntimeError(f"stopped and removed {UNIT}, but systemd did not reload: {(r.stderr or '').strip()}")
+        return {"removed": existed, "unit": str(unit), "dry_run": dry_run}
     if platform != "darwin":
         return {"removed": False, "plist": str(plist_path)}
     existed = plist_path.is_file()
@@ -271,4 +385,5 @@ def uninstall_server(
 
 
 def server_agent_installed(home: Path | None = None) -> bool:
-    return _plist_path(home or Path.home()).is_file()
+    root = home or Path.home()
+    return _plist_path(root).is_file() or _is_our_unit(_unit_path(root))
