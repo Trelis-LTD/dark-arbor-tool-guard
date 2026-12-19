@@ -459,8 +459,8 @@ def evaluate_tool_call(
                              escalation_only=layer1_probs is not None and failed == api_url, harness=harness, slow=slow)
     if notice and slow:
         checked_by = "hosted model" if layer2_probs is not None else "local 0.8B" if layer1_probs is not None else ""
-        notice = _slow_message(server_address(str(failed)), local_timeout_s if failed == local_url else MODEL_TIMEOUT_S,
-                               mode, checked_by=checked_by, can_ask=interactive and not _cannot_ask(harness))
+        notice = _slow_message(server_address(str(failed)), mode, checked_by=checked_by,
+                               can_ask=interactive and not _cannot_ask(harness))
     elif notice and local_failed and layer2_probs is not None:
         notice = _local_down_message(server_address(local_url))
     elif notice and backend == "both" and layer1_probs is not None:
@@ -579,12 +579,12 @@ def _timed_out(exc: BaseException) -> bool:
     return isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError)
 
 
-def _slow_message(where: str, limit_s: float, mode: str, *, checked_by: str, can_ask: bool) -> str:
+def _slow_message(where: str, mode: str, *, checked_by: str, can_ask: bool) -> str:
     if mode == "enforce":
         effect = "this call will ask for confirmation" if can_ask else "this call will be BLOCKED"
     else:
         effect = f"only the {checked_by} checked this call" if checked_by else "this call was NOT checked"
-    return (f"⚠ Dark Arbor guard: no answer from {where} within {limit_s:g} s, so {effect}. It may be busy; later calls "
+    return (f"⚠ Dark Arbor guard: no answer in time from {where}, so {effect}. It may be busy; later calls "
             "are still tried.")
 
 

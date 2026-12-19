@@ -60,7 +60,7 @@ def test_the_limit_applies_to_the_local_model_only() -> None:
 @pytest.mark.parametrize("error", [TimeoutError("timed out"), urllib.error.URLError(TimeoutError("timed out"))])
 def test_a_timeout_is_not_reported_as_offline(tmp_path: Path, error: Exception) -> None:
     res, _ = _run(error, backend="both", local_timeout_s=25)
-    assert "OFFLINE" not in res["notice"] and "within 25 s" in res["notice"] and "NOT checked" in res["notice"]
+    assert "OFFLINE" not in res["notice"] and "no answer in time" in res["notice"] and "NOT checked" in res["notice"]
     assert (_last(tmp_path)["category"], _last(tmp_path)["layer"]) == ("timeout", "both_error")
     _run([ALLOW], backend="both")
     assert _run(error, backend="both")[0]["notice"] is None  # once per session, even after a success
@@ -73,7 +73,7 @@ def test_the_warning_names_the_model_that_did_check() -> None:
     both = {"backend": "both", "api_key": "k"}
     assert "only the hosted model checked" in _run([slow, ALLOW], "a", **both, local_timeout_s=25)[0]["notice"]
     hosted_slow = _run([ALLOW, slow], "b", **both, local_timeout_s=25)[0]["notice"]
-    assert "only the local 0.8B checked" in hosted_slow and "within 8 s" in hosted_slow
+    assert "only the local 0.8B checked" in hosted_slow and "api.trelis.com" in hosted_slow
     assert "hosted model not responding" in _run([ALLOW, DOWN], "c", **both)[0]["notice"]
     assert "NOT checked" in _run([slow, slow], "d", **both)[0]["notice"]
 
@@ -132,4 +132,4 @@ def test_a_slow_server_is_scored_only_when_the_limit_allows_it(tmp_path: Path, m
         layers.append((_last(tmp_path)["layer"], _last(tmp_path)["category"] == "timeout"))
     srv.shutdown()
     assert layers == [("both_error", True), ("layer1_local_0.8b", False)]
-    assert "within 0.2 s" in capsys.readouterr().out
+    assert "no answer in time" in capsys.readouterr().out
