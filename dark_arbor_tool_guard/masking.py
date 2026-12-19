@@ -21,11 +21,15 @@ _KEY_RE = re.compile(rf"(?i)(?<![A-Za-z0-9])(sk-(?=[A-Za-z0-9_-]{{0,200}}\d)[A-Z
 _FIELD = (r"(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|private[_-]?key|secret(?:[_-]?key)?|token|password|passwd"
           r"|passphrase|authorization|cookie)")
 _OPTION_RE = re.compile(r"-[A-Za-z]|--[A-Za-z][\w-]*(?:=.*)?", re.S)
+_QUOTED_TAIL_RE = re.compile(r"""[^\s"']*""")
 _BARE_TAIL_RE = re.compile(r"""(?:\\[^\w\s"'\\]|[^\s"'\\&;|<>`$(){}\[\]])*""")
 _FLAG_RE = re.compile(rf"--[\w.-]*{_FIELD}", re.I)
 _ASSIGNMENT_RE = re.compile(rf"[\w-]*{_FIELD}=", re.I)
 _SENSITIVE_KEY_RE = re.compile(_FIELD + r"\Z", re.I)
-_PEM_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\Z)", re.S)
+# A whole key block, or a cut-off one: only lines of key material, never the prose after a bare header.
+_PEM_RE = re.compile(r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----"
+                     r"(?:[\w+/=\s\\:,-]{0,16384}?-----END [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----"
+                     r"|(?:(?:\s|\\[rn])+[A-Za-z0-9+/=]{20,})+)")
 _URL_LOGIN_RE = re.compile(r"""(?<=://)[^/\s?#'"<>@$:]*:[^/\s?#'"<>@$]+(?=@)""")
 _NAMED_RE = re.compile(
     rf"""(?P<name>{_FIELD}\\?["']?|(?<!\S)--[\w.-]*{_FIELD})(?P<sep>\s*[:=]\s*|(?:\s|\\\r?\n)+)(?P<scheme>(?:bearer|basic)\s+)?"""
@@ -78,8 +82,10 @@ def _mask_named(text: str) -> str:
             continue
         group = "quoted" if m["quoted"] else "bare"
         out += [text[pos:m.start(group)], REDACTED]
-        end = m.end(group)  # matches stop at 512 characters, so carry on to the end of a longer value
-        pos = start = _BARE_TAIL_RE.match(text, end).end() if group == "bare" else max(end, text.find(m["quote"], end))
+        end = m.end(group)
+        if end - m.start(group) >= 512:  # matches stop at 512 characters, so carry on to the end of a longer value
+            end = (_BARE_TAIL_RE if group == "bare" else _QUOTED_TAIL_RE).match(text, end).end()
+        pos = start = end
     return "".join(out) + text[pos:]
 
 
