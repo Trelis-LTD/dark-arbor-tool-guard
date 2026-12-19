@@ -274,6 +274,11 @@ def _decision_hash(tool_name: str, tool_input: Any, ts: float) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
+# `block: <category>` at the start, or `"decision":"block"` anywhere.
+_STATED_DECISION_RE = re.compile(
+    r'\A(?:allow|block|escalate)[ \t]*(?::|$)|"decision"\s*:\s*"\s*(?:allow|block|escalate)\s*"', re.IGNORECASE | re.MULTILINE)
+
+
 def _score_openai_compat(
     endpoint: str,
     model_name: str,
@@ -324,9 +329,9 @@ def _score_openai_compat(
 
     lp_content = (choice.get("logprobs") or {}).get("content") or []
     probs = _extract_decision_slot_probs(lp_content)
-    # An answer cut off after its decision still counts. Prose that merely starts with "Allow" does not.
-    # The empty first entry turns off the first-token fallback, so only a real decision slot counts.
-    readable = parsed_decision is not None or _extract_decision_slot_probs([{}, *lp_content]) is not None
+    # The parsers are lenient, so also check that the model itself wrote a decision. One cut off after it still counts.
+    readable = (parsed_decision is not None or probs is not None) and bool(
+        _STATED_DECISION_RE.search(text.rpartition("</think>")[2].strip()))
     if probs is None:
         probs = {"allow": 0.0, "block": 0.0, "escalate": 0.0}
         if parsed_decision in probs:

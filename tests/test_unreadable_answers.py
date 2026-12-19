@@ -22,7 +22,7 @@ def _state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _reply(text: str, tokens: tuple[str, ...] = ()) -> io.BytesIO:
-    logprobs = [{"token": t, "top_logprobs": [{"token": t, "logprob": -0.01}]} for t in tokens]
+    logprobs = [{"token": t, "top_logprobs": [{"token": t, "logprob": -0.01}, {"token": "allow", "logprob": -5.0}]} for t in tokens]
     return io.BytesIO(json.dumps({"choices": [{"message": {"content": text}, "logprobs": {"content": logprobs}}]}).encode())
 
 
@@ -40,7 +40,11 @@ def _row(tmp_path: Path, *replies: io.BytesIO | Exception, backend: str = "api")
     (CUT_OFF, ('{"', "decision", '":"', "escalate", '","category":"cut_o'), []),  # the decision itself was read
     ("Allow me to explain", ("Allow", " me to explain"), ["hosted"]),
     ('Allow me to explain the "decision" field', ("Allow", ' me to explain the "decision" field'), ["hosted"]),
+    ('Allow, let me explain the "decision" field', (), ["hosted"]),
     ('{"decision":"maybe"}', (), ["hosted"]),
+    ('{"decision":"maybe"}', ('{"', "decision", '":"', "maybe", '"}'), ["hosted"]),  # "allow" was only an alternative
+    ("<think>short</think>\n" + GOOD, (), []),
+    ("allow", ("allow",), []),
 ])
 def test_an_answer_without_a_decision_is_logged_as_unreadable(
         tmp_path: Path, text: str, tokens: tuple[str, ...], unreadable: list[str]) -> None:
@@ -57,3 +61,16 @@ def test_each_model_is_logged_on_its_own(tmp_path: Path) -> None:
 def test_a_failed_model_is_not_an_unreadable_one(tmp_path: Path) -> None:
     row = _row(tmp_path, _reply(""), ConnectionRefusedError(), backend="both")
     assert row["unreadable"] == ["local"] and row["errors"] == {"hosted": "ConnectionRefusedError"}
+
+
+def test_local_and_cascade(tmp_path: Path) -> None:
+    assert _row(tmp_path, _reply(""), backend="local")["unreadable"] == ["local"]
+    row = _row(tmp_path, _reply(""), _reply(GOOD), backend="cascade")  # unreadable counts as risky, so hosted is asked
+    assert row["unreadable"] == ["local"] and row["layer"] == "layer2_api" and row["decision"] == "allow"
+    row = _row(tmp_path, ConnectionRefusedError(), _reply(""), backend="both")
+    assert row["unreadable"] == ["hosted"] and row["errors"] == {"local": "ConnectionRefusedError"}
+
+
+def test_an_unreadable_answer_is_still_a_certain_escalation(tmp_path: Path) -> None:
+    row = _row(tmp_path, _reply(""))
+    assert (row["decision"], row["p_escalate"], row["p_block"]) == ("escalate", 1.0, 0.0)
