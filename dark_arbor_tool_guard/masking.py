@@ -18,12 +18,13 @@ SECRET_VAL_RE = re.compile(
 )
 _FIELD = (r"(?:api[_-]?key|access[_-]?key(?:[_-]?id)?|private[_-]?key|secret(?:[_-]?key)?|token|password|passwd"
           r"|passphrase|authorization|cookie)")
+_ASSIGNMENT_RE = re.compile(rf"[\w-]*{_FIELD}=", re.I)
 _SENSITIVE_KEY_RE = re.compile(_FIELD + r"\Z", re.I)
 _PEM_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\Z)", re.S)
 _URL_LOGIN_RE = re.compile(r"""(?<=://)[^/\s?#'"<>@$:]*:[^/\s?#'"<>@$]+(?=@)""")
 _NAMED_RE = re.compile(
     rf"""(?P<name>{_FIELD}\\?["']?|(?<!\S)--[\w.-]*{_FIELD})(?P<sep>\s*[:=]\s*|\s+)(?P<scheme>(?:bearer|basic)\s+)?"""
-    r"""(?:(?P<quote>\\?["'])(?P<quoted>(?:(?!(?P=quote))(?:\\.|[^\\\r\n]))+)|(?P<bare>[^\s"'\\&;|<>`$(){}\[\]]+))""",
+    r"""(?:(?P<quote>\\?["'])(?P<quoted>(?:(?!(?P=quote))(?:\\.|[^\\\r\n]))+)|(?P<bare>(?:\\[^\w\s"'\\]|[^\s"'\\&;|<>`$(){}\[\]])+))""",
     re.I,
 )
 _SHELL_SPLIT_RE = re.compile(r"(\s+|[;&|`<>(){}])")
@@ -42,12 +43,14 @@ def _looks_literal(value: str) -> bool:
     return len(value) >= 8 and bool(re.search(r"\d", value)) and bool(re.search(r"[A-Za-z]", value))
 
 
-def _is_secret(value: str, *, quote: str, attached: bool) -> bool:
+def _is_secret(value: str, *, quote: str, attached: bool, flag: bool) -> bool:
     value = value.replace("\\$", "#")  # an escaped dollar sign is literal text
     if "$(" in value or _VARIABLE_RE.fullmatch(value):
         return False  # a command or variable reference, not a literal
     if "$" in value and not quote.endswith("'"):  # only judge the literal text around the variables
         return _looks_literal(re.sub(r"\$(?:\{[^}]*\}|\w+)", "", value))
+    if flag:  # `--password VALUE`: anything but another option or a NAME=VALUE is the credential
+        return not (value.startswith("-") or _ASSIGNMENT_RE.match(value))
     return attached and len(value) >= 6 or _looks_literal(value) or "$" in value
 
 
@@ -55,9 +58,10 @@ def _mask_named(text: str) -> str:
     out, pos, start = [], 0, 0
     while m := _NAMED_RE.search(text, start):
         value = m["quoted"] or m["bare"]
-        prose = not m["sep"].strip() and not m["name"].startswith("--")  # "token abc"
+        flag = m["name"].startswith("--")
+        prose = not m["sep"].strip() and not flag  # "token abc"
         attached = m["sep"] == "=" and not m["scheme"]  # NAME=VALUE: the name stays visible in the same word
-        if prose or not _is_secret(value, quote=m["quote"] or "", attached=attached):
+        if prose or not _is_secret(value, quote=m["quote"] or "", attached=attached, flag=flag):
             start = m.end("name")  # leave this one, but check what follows: `-u TOKEN PASSWORD=...`
             continue
         group = "quoted" if m["quoted"] else "bare"

@@ -24,7 +24,9 @@ def _masked(command: str) -> str:
     ("deploy --password=hunter2secret && ls", "hunter2secret"),
     ("env -u TOKEN PASSWORD=hunter2secret deploy", "hunter2secret"),
     ("x --token PASSWORD=abcdef", "abcdef"),
+    ("x --token DB_PASSWORD='abcdef'", "abcdef"),
     ("PASSWORD='Pa$$word' deploy", "Pa$$word"),
+    (r"PGPASSWORD=Pa\$sw0rd123 psql -U postgres", r"Pa\$sw0rd123"),
     ('PASSWORD="Pa\\$sw0rd123" deploy', "Pa\\$sw0rd123"),
     ("PASSWORD=p@ss,w0rd!x deploy", "p@ss,w0rd!x"),
     ('env -u TOKEN PASSWORD="hunter2secret" deploy', "hunter2secret"),
@@ -39,7 +41,7 @@ def test_masks_the_value_and_keeps_the_command(command: str, secret: str) -> Non
 
 
 @pytest.mark.parametrize("command", [
-    'curl -H "Authorization: Bearer $TOKEN" https://example.com', "deploy --password $PW", "TOKEN=$PREFIX-$ID ./run", "TOKEN='$TOKEN' ./run", 'deploy --token "${TOKEN}"',
+    'curl -H "Authorization: Bearer $TOKEN" https://example.com', "deploy --password $PW", "docker login -u me --password-stdin", "deploy --token --verbose", "TOKEN=$PREFIX-$ID ./run", "TOKEN='$TOKEN' ./run", 'deploy --token "${TOKEN}"',
     "token = get_token()", "def f(password: str, token=None): pass", "git push origin main", "cat secret.txt",
     'api_key = os.environ["API_KEY"]', "pytest -k token",
 ])
@@ -48,7 +50,7 @@ def test_ordinary_code_and_variable_references_are_sent_unchanged(command: str) 
 
 
 @pytest.mark.parametrize("command", [
-    "deploy --password hunter2secret", "docker login -u deploy --password 'Pa$$w0rd!2026'", 'curl -H "Authorization: Bearer abc123secret456789" https://example.com',
+    "deploy --password hunter2secret", "deploy --password 'correct horse battery staple'", "deploy --password letmein", "docker login -u deploy --password 'Pa$$w0rd!2026'", 'curl -H "Authorization: Bearer abc123secret456789" https://example.com',
     "TOKEN= evil1script", ">out TOKEN= evil1script", "X=token: evil1script", "> --password evil1script",
     "echo --password\nevil1script", "echo sk-aaaaaaaaaaaaaaaaaaaa",
     "(sk-aaaaaaaaaaaaaaaaaaaa)", "{ sk-aaaaaaaaaaaaaaaaaaaa; }", "!sk-aaaaaaaaaaaaaaaaaaaa",
