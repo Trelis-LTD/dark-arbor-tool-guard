@@ -44,7 +44,7 @@ def test_masks_the_value_and_keeps_the_command(command: str, secret: str) -> Non
 
 @pytest.mark.parametrize("command", [
     'curl -H "Authorization: Bearer $TOKEN" https://example.com', "deploy --password $PW", "docker login -u me --password-stdin", "deploy --token --verbose", "TOKEN=$PREFIX-$ID ./run", 'deploy --token "${TOKEN}"',
-    "token = get_token()", '"${GET_TOKEN:-/opt/v2/get-token}"', "def f(password: str, token=None): pass", "git push origin main", "cat secret.txt",
+    "token = get_token()", '"${GET_TOKEN:-/opt/v2/get-token}"', '"${GET_TOKEN=/opt/v2/get-token}"', "def f(password: str, token=None): pass", "git push origin main", "cat secret.txt",
     'api_key = os.environ["API_KEY"]', "pytest -k token",
 ])
 def test_ordinary_code_and_variable_references_are_sent_unchanged(command: str) -> None:
@@ -135,7 +135,7 @@ def test_mcp_proxy_blocks_a_call_it_could_not_send(tmp_path: Path, monkeypatch) 
         assert proxy._handle_single_call(msg)["result"]["isError"] is True
 
 
-@pytest.mark.parametrize("text", ["a" * 200_000, "token=" * 30_000, "--" + "a-" * 100_000, "token" + " " * 200_000,
+@pytest.mark.parametrize("text", ["a" * 200_000, "token=" * 30_000, "token:" * 30_000, "--" + "a-" * 100_000, "token" + " " * 200_000,
                                   " ".join(f"A{i}_TOKEN=abc12345" for i in range(10_000))])
 def test_a_huge_payload_cannot_stall_the_hook(text: str) -> None:
     start = time.monotonic()

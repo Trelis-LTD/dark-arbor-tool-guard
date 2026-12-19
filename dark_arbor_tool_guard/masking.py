@@ -28,7 +28,7 @@ _PEM_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----E
 _URL_LOGIN_RE = re.compile(r"""(?<=://)[^/\s?#'"<>@$:]*:[^/\s?#'"<>@$]+(?=@)""")
 _NAMED_RE = re.compile(
     rf"""(?P<name>{_FIELD}\\?["']?|(?<!\S)--[\w.-]*{_FIELD})(?P<sep>\s*[:=]\s*|(?:\s|\\\r?\n)+)(?P<scheme>(?:bearer|basic)\s+)?"""
-    r"""(?:(?P<quote>\\?["'])(?P<quoted>(?:(?!(?P=quote))(?:\\.|[^\\\r\n]))+)|(?P<bare>(?:\\[^\w\s"'\\]|[^\s"'\\&;|<>`$(){}\[\]])+))""",
+    r"""(?:(?P<quote>\\?["'])(?P<quoted>(?:(?!(?P=quote))(?:\\.|[^\\\r\n])){1,4096})|(?P<bare>(?:\\[^\w\s"'\\]|[^\s"'\\&;|<>`$(){}\[\]]){1,4096}))""",
     re.I,
 )
 _SHELL_SPLIT_RE = re.compile(r"(\s+|[;&|`<>(){}])")
@@ -71,7 +71,7 @@ def _mask_named(text: str) -> str:
         value = m["quoted"] or m["bare"]
         flag = m["name"].startswith("--")
         prose = not m["sep"].strip() and not flag  # "token abc"
-        prose = prose or m["sep"] == ":" and value[0] in "-=+?"  # ${TOKEN:-command}
+        prose = prose or bool(re.search(r"\$\{\w*\Z", text[max(0, m.start() - 100):m.start()]))  # ${TOKEN:-command}
         attached = m["sep"] == "=" and not m["scheme"]  # NAME=VALUE: the name stays visible in the same word
         if prose or not _is_secret(value, quote=m["quote"] or "", attached=attached, flag=flag):
             start = m.end("name")  # leave this one, but check what follows: `-u TOKEN PASSWORD=...`
