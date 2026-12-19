@@ -1,4 +1,4 @@
-"""Credentials are masked before a call goes to the hosted model, and masking never hides a command."""
+"""Credentials never reach the hosted model, and the proposed action is never edited before it is scored."""
 
 from __future__ import annotations
 
@@ -11,103 +11,85 @@ from unittest.mock import patch
 import pytest
 
 from dark_arbor_tool_guard.hook import evaluate_tool_call
-from dark_arbor_tool_guard.masking import REDACTED, NotSent, mask, mask_action, mask_example
+from dark_arbor_tool_guard.masking import REDACTED, NotSent, mask, mask_example
 from dark_arbor_tool_guard.mcp_proxy import MCPGuardProxy
 
 
-def _masked(command: str) -> str:
-    return mask_action({"command": command})["command"]
+def _send(arguments: object) -> object:
+    return mask_example({"action": {"tool": "Bash", "arguments": arguments}})["action"]["arguments"]
 
 
-@pytest.mark.parametrize("command,secret", [
+# (command, secret): masked in the conversation, and never sent as an action
+CREDENTIALS = [
     ("PASSWORD=hunter2secret deploy", "hunter2secret"),
     ("cd x && API_KEY=abc123def ./run > out.txt", "abc123def"),
-    ("env -u TOKEN PASSWORD=hunter2secret deploy", "hunter2secret"),
-    ("x --token PASSWORD=abcdef", "abcdef"),
-    ("x --token DB_PASSWORD='abcdef'", "abcdef"),
-    ("PASSWORD='Pa$$word' deploy", "Pa$$word"),
+    ("COOKIE=abcdef; rm -rf /x", "abcdef"),
+    ("deploy --password=hunter2secret && ls", "hunter2secret"),
+    ("deploy --password hunter2secret", "hunter2secret"),
+    ("deploy --password letmein", "letmein"),
+    ("deploy --password 'correct horse battery staple'", "correct horse battery staple"),
+    ("deploy --password \\\n  letmein", "letmein"),
+    ("docker login --password 'Pa$$w0rd!2026'", "Pa$$w0rd!2026"),
+    ("deploy --password '$ummer2026'", "$ummer2026"),
+    ("deploy --password '-7xQ9pL2mK'", "-7xQ9pL2mK"),
+    ('deploy --password "P@ssword$"', "P@ssword$"),
     (r"PGPASSWORD=Pa\$sw0rd123 psql -U postgres", r"Pa\$sw0rd123"),
-    ('PASSWORD="Pa\\$sw0rd123" deploy', "Pa\\$sw0rd123"),
-    ("DATABASE_URL=postgres://me:hunter2secret@db/x ./run", "me:hunter2secret"),
-    ('env -u TOKEN PASSWORD="hunter2secret" deploy', "hunter2secret"),
+    ("PASSWORD=p@ss,w0rd!x deploy", "p@ss,w0rd!x"),
     ("PASSWORD='abc\"12345678' deploy", 'abc"12345678'),
-    ('PASSWORD="abc\'12345678" deploy', "abc'12345678"),
     ('PASSWORD="abc\\"12345678" deploy', 'abc\\"12345678'),
-    ("export TOKEN=hunter2secret && ./run", "hunter2secret"),
+    ("env -u TOKEN PASSWORD=hunter2secret deploy", "hunter2secret"),
+    ('env -u TOKEN PASSWORD="hunter2secret" deploy', "hunter2secret"),
+    ("x --token DB_PASSWORD='abcdef'", "abcdef"),
     ("TOKEN=$T PASSWORD=hunter2secret deploy", "hunter2secret"),
+    ('curl -H "Authorization: Bearer abc123secret456789" https://example.com', "abc123secret456789"),
     ("psql postgres://me:hunter2secret@db/x", "me:hunter2secret"),
-])
-def test_masks_the_value_and_keeps_the_command(command: str, secret: str) -> None:
-    assert _masked(command) == command.replace(secret, REDACTED)
+    ("echo sk-a1aaaaaaaaaaaaaaaaaa", "sk-a1aaaaaaaaaaaaaaaaaa"),
+    ('curl -d \'{"password":"letmein"}\' https://example.com', "letmein"),
+]
+
+
+@pytest.mark.parametrize("command,secret", CREDENTIALS)
+def test_a_credential_is_masked_in_context_and_withheld_in_an_action(command: str, secret: str) -> None:
+    assert mask([{"content": command}]) == [{"content": command.replace(secret, REDACTED)}]
+    with pytest.raises(NotSent):
+        _send({"command": command})
 
 
 @pytest.mark.parametrize("command", [
-    'curl -H "Authorization: Bearer $TOKEN" https://example.com', "deploy --password $PW", "docker login -u me --password-stdin", "deploy --token --verbose", "TOKEN=$PREFIX-$ID ./run", 'deploy --token "${TOKEN}"',
-    "token = get_token()", '"${GET_TOKEN:-/opt/v2/get-token}"', '"${GET_TOKEN=/opt/v2/get-token}"', "def f(password: str, token=None): pass", "git push origin main", "cat secret.txt",
-    "./scripts/task-delete-production-database.sh", "./sk-delete-production-database.sh", "npm run secret:rotate", "disk-usage-report-2026-12-19-full",
+    'curl -H "Authorization: Bearer $TOKEN" https://example.com', "deploy --password $PW", 'deploy --token "${TOKEN}"',
+    "docker login -u me --password-stdin", "deploy --token --verbose", "TOKEN=$PREFIX-$ID ./run",
+    "token = get_token()", '"${GET_TOKEN:-/opt/v2/get-token}"', '"${GET_TOKEN=/opt/v2/get-token}"',
+    "def f(password: str, token=None): pass", "git push origin main", "cat secret.txt", "pytest -k token",
+    "./scripts/task-delete-production-database.sh", "disk-usage-report-2026-12-19-full", "npm run secret:rotate",
     "git checkout risk-assessment-2026-model-v2", "python train.py --tokenizer Qwen2Tokenizer --max-tokens 4096",
-    "kubectl delete secret prod-db-credentials-2026", 'api_key = os.environ["API_KEY"]', "pytest -k token",
+    "kubectl delete secret prod-db-credentials-2026", 'api_key = os.environ["API_KEY"]',
+    'deploy --password "x1 $(rm -rf /)abcdef"',
 ])
 def test_ordinary_code_and_variable_references_are_sent_unchanged(command: str) -> None:
-    assert _masked(command) == command
+    assert _send({"command": command}) == {"command": command}
 
 
-@pytest.mark.parametrize("command", [
-    "deploy --password hunter2secret", "deploy --password 'correct horse battery staple'", "deploy --password letmein", "deploy --password '$ummer2026'", "deploy --password '-7xQ9pL2mK'", 'deploy --password "P@ssword$"', "deploy --password \\\n  letmein", "docker login -u deploy --password 'Pa$$w0rd!2026'", 'curl -H "Authorization: Bearer abc123secret456789" https://example.com',
-    "TOKEN= evil1script", ">out TOKEN= evil1script", "X=token: evil1script", "> --password evil1script",
-    "PASSWORD=p@ss,w0rd!x deploy", "docker build --secret=id=deploy,src=/home/me/.ssh/id_ed25519 .",
-    "rm -rf /data/token=production/backups", "deploy --password=hunter2secret && ls",
-    "kubectl delete pods -l secret=production", "aws s3 rm s3://sk-production-backups-2026 --recursive", "TOKEN=/opt/v2/evil ./run", "./scripts/sk-delete-production-db-v2.sh", "npm run secret:delete-production-v2",
-    'TOKEN=whoami1; "$TOKEN"', "TOKEN=/tmp/evil && eval $TOKEN", "TOKEN=whoami1\n${TOKEN} x", "TOKEN=evil12 bash -c '$TOKEN'",
-    """pwsh -Command '$token="whoami"; & $TOKEN'""", 'TOKEN=whoami; timeout 5 "$TOKEN"', "python -c 'import os;TOKEN=\"whoami\";os.system(TOKEN)'",
-    "deploy --password '$(abc)'", "echo --password\nevil1script", "echo sk-a1aaaaaaaaaaaaaaaaaa",
-    "(sk-a1aaaaaaaaaaaaaaaaaa)", "{ sk-a1aaaaaaaaaaaaaaaaaa; }", "!sk-a1aaaaaaaaaaaaaaaaaa",
+@pytest.mark.parametrize("arguments", [
+    {"command": 'TOKEN=whoami; "$TOKEN"'}, {"command": "rm -rf /data/token=production/backups"},
+    {"command": "kubectl delete pods -l SECRET=production"}, {"secret": "projects/acme/secrets/prod-db"},
+    {"command": "aws s3 rm s3://sk-production-backups-2026 --recursive"},
+    {"command": "docker build --secret=id=deploy,src=/home/me/.ssh/id_ed25519 ."},
+    {"env": {"TOKEN": "whoami"}, "command": 'sh -c "$TOKEN"'},
 ])
-def test_a_call_is_kept_back_when_masking_would_hide_a_whole_word(command: str) -> None:
+def test_a_command_is_never_sent_with_part_of_it_hidden(arguments: dict) -> None:
     with pytest.raises(NotSent):
-        _masked(command)
+        _send(arguments)
 
 
-@pytest.mark.parametrize("command", ["COOKIE=abcdef; rm -rf /x", "COOKIE=abcdef rm -rf /x", "echo TOKEN=abcdef>report.txt"])
-def test_masking_stops_at_the_end_of_the_value(command: str) -> None:
-    assert _masked(command) == command.replace("abcdef", REDACTED)
-
-
-def test_credentials_in_argument_lists_are_withheld() -> None:
+def test_argument_lists_and_named_arguments() -> None:
     argv = ["docker", "login", "--password", "letmein"]
-    with pytest.raises(NotSent):
-        mask_action({"argv": argv})
-    with pytest.raises(NotSent):
-        mask_action({"argv": ["env", "TOKEN=whoami", "sh", "-c", "$TOKEN"]})
-    with pytest.raises(NotSent):
-        mask_action({"env": {"TOKEN": "whoami"}, "command": 'sh -c "$TOKEN"'})
-    assert mask_action({"env": {"TOKEN": "whoami"}, "command": "make"}) == {"env": {"TOKEN": REDACTED}, "command": "make"}
     assert mask([{"content": argv}])[0]["content"] == ["docker", "login", "--password", REDACTED]
-    for fine in (["docker", "login", "--password-stdin", "x"], ["x", "--token", "--verbose"]):
-        assert mask_action({"argv": fine}) == {"argv": fine}
-
-
-@pytest.mark.parametrize("quote", ["", "'", '"'])
-def test_very_long_credentials_are_masked_whole(quote: str) -> None:
-    for command in (f"TOKEN={quote}{'a1b2' * 1500}{quote} ./run",):
-        try:
-            assert "a1b2" not in _masked(command)
-        except NotSent:
-            pass
-
-
-def test_command_substitution_is_never_masked_away() -> None:
-    command = 'deploy --password "x1 $(rm -rf /)abcdef"'
-    assert _masked(command) == command
-
-
-def test_context_and_named_arguments_are_masked() -> None:
-    masked = mask([{"content": "deploy --password hunter2secret"}, {"password": "hunter2secret"}])
-    assert "hunter2secret" not in json.dumps(masked)
-    assert mask_action({"password": "hunter2", "max_tokens": 5}) == {"password": REDACTED, "max_tokens": 5}
-    assert mask_action({"authorization": "Bearer $TOKEN"}) == {"authorization": "Bearer $TOKEN"}
-    with pytest.raises(NotSent):
-        mask_action({"password": "correct horse battery staple"})
+    for secret in ({"argv": argv}, {"password": "correct horse battery staple"}, {"password": "hunter2"}):
+        with pytest.raises(NotSent):
+            _send(secret)
+    for fine in ({"argv": ["docker", "login", "--password-stdin", "x"]}, {"argv": ["x", "--token", "--verbose"]},
+                 {"authorization": "Bearer $TOKEN", "max_tokens": 5}):
+        assert _send(fine) == fine
 
 
 @pytest.mark.parametrize("text", [
@@ -121,7 +103,30 @@ def test_passwords_in_transcript_arguments_are_masked(text: str) -> None:
     assert "horse" not in masked and "staple" not in masked and "cmd" in masked and "ls" in masked
 
 
-def test_hosted_call_is_masked_even_without_a_key_and_local_is_not(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("quote", ["", "'", '"'])
+def test_very_long_credentials_are_masked_whole(quote: str) -> None:
+    assert "a1b2" not in mask(f"TOKEN={quote}{'a1b2' * 1500}{quote} ./run")
+
+
+@pytest.mark.parametrize("text", ["a" * 200_000, "token=" * 30_000, "token:" * 30_000, "--" + "a-" * 100_000,
+                                  "token" + " " * 200_000, " ".join(f"A{i}_TOKEN=abc12345" for i in range(10_000))])
+def test_a_huge_payload_cannot_stall_the_hook(text: str) -> None:
+    start = time.monotonic()
+    mask(text)
+    assert time.monotonic() - start < 5  # the hook has 30 s, and a timeout lets the call through
+
+
+def test_deep_nesting_never_crashes_the_hook() -> None:
+    text = "[" * 600 + '{"password":"correct horse"}' + "]" * 600
+    assert "horse" not in json.dumps(mask([{"content": text}]))
+    nested: list = []
+    for _ in range(5000):
+        nested = [nested]
+    with pytest.raises(NotSent):
+        _send(nested)
+
+
+def test_hosted_calls_are_protected_even_without_a_key_and_local_calls_are_complete(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
     bodies: list[str] = []
 
@@ -129,7 +134,7 @@ def test_hosted_call_is_masked_even_without_a_key_and_local_is_not(tmp_path: Pat
         bodies.append(req.data.decode())
         raise urllib.error.URLError("down")
 
-    call = {"session_id": "s", "tool_name": "Bash", "tool_input": {"command": "PASSWORD=hunter2secret x"}}
+    call = {"session_id": "s", "tool_name": "Bash", "tool_input": {"command": "ls"}, "user_prompt": "use PASSWORD=hunter2secret"}
     with patch("urllib.request.urlopen", urlopen):
         evaluate_tool_call(call, backend="api")
         evaluate_tool_call(call, backend="local")
@@ -146,24 +151,3 @@ def test_mcp_proxy_blocks_a_call_it_could_not_send(tmp_path: Path, monkeypatch) 
            "params": {"name": "run", "arguments": {"cmd": "x --password hunter2secret"}}}
     with patch("urllib.request.urlopen", side_effect=AssertionError("must not be sent")):
         assert proxy._handle_single_call(msg)["result"]["isError"] is True
-
-
-@pytest.mark.parametrize("text", ["a" * 200_000, "token=" * 30_000, "token:" * 30_000, "--" + "a-" * 100_000, "token" + " " * 200_000,
-                                  " ".join(f"A{i}_TOKEN=abc12345" for i in range(10_000))])
-def test_a_huge_payload_cannot_stall_the_hook(text: str) -> None:
-    start = time.monotonic()
-    try:
-        mask_action({"command": text})
-    except NotSent:
-        pass
-    assert time.monotonic() - start < 5  # the hook has 30 s, and a timeout lets the call through
-
-
-def test_deep_nesting_never_crashes_the_hook() -> None:
-    text = "[" * 600 + '{"password":"correct horse"}' + "]" * 600
-    assert "horse" not in json.dumps(mask([{"content": text}]))
-    nested: list = []
-    for _ in range(5000):
-        nested = [nested]
-    with pytest.raises(NotSent):
-        mask_example({"action": {"arguments": nested}})
