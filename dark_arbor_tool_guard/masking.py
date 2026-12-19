@@ -39,7 +39,7 @@ _NAMED_RE = re.compile(
 
 
 # "password": "any text", also when the JSON is itself inside a string.
-_QUOTED_FIELD_RE = re.compile(rf"""(?P<head>{_FIELD}\\*["']\s*:\s*)(?P<quote>\\*["'])(?P<value>(?:(?!(?P=quote))(?:\\.|[^\\\r\n])){{0,4096}})(?P=quote)""", re.I | re.S)
+_QUOTED_FIELD_RE = re.compile(rf"""(?P<head>{_FIELD}\\*["']\s*:\s*)(?P<quote>\\*["'])(?P<value>(?:(?!(?P=quote))(?:\\.|[^\\\r\n])){{0,4096}})(?P=quote)""", re.I)
 _VARIABLE_RE = re.compile(r"(?:(?:bearer|basic)\s+)?\$\{?\w+\}?", re.I)
 
 
@@ -61,6 +61,11 @@ def _is_secret(value: str, *, quote: str, attached: bool, flag: bool) -> bool:
     if flag:
         return bool(re.search(r"\w", literal))  # `--password VALUE`: any literal text is the credential
     return attached and len(literal) >= 6 or _looks_literal(literal)
+
+
+def _is_field_secret(value: str) -> bool:
+    """For {"password": value}: not empty, a variable, or a sentence such as a "forgotPassword" help text."""
+    return bool(value) and not _VARIABLE_RE.fullmatch(value) and not re.search(r"\s.*[a-z][.!?]\Z", value, re.S)
 
 
 def _is_flag_value(previous: Any, value: Any) -> bool:
@@ -105,9 +110,9 @@ def mask(value: Any) -> Any:
             except (ValueError, RecursionError):
                 pass  # not JSON, or nested too deeply: treat it as plain text
         return mask_text(_QUOTED_FIELD_RE.sub(
-            lambda m: m[0] if not m["value"] or _VARIABLE_RE.fullmatch(m["value"]) else f"{m['head']}{m['quote']}{REDACTED}{m['quote']}", value))
+            lambda m: m[0] if not _is_field_secret(m["value"]) else f"{m['head']}{m['quote']}{REDACTED}{m['quote']}", value))
     if isinstance(value, dict):
-        return {k: REDACTED if isinstance(v, str) and v and _SENSITIVE_KEY_RE.search(str(k)) and not _VARIABLE_RE.fullmatch(v)
+        return {k: REDACTED if isinstance(v, str) and _SENSITIVE_KEY_RE.search(str(k)) and _is_field_secret(v)
                 else mask(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [REDACTED if _is_flag_value(p, v) else mask(v) for p, v in zip([None, *value], value)]

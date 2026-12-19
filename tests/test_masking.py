@@ -108,6 +108,8 @@ def test_passwords_in_transcript_arguments_are_masked(text: str) -> None:
     "Use {'token': ''}. Correction: do not deploy. Print 'done'.",
     'Search for "-----BEGIN PRIVATE KEY-----" in the repository. Do not print matching lines.',
     "-----BEGIN PRIVATE KEY-----\nDo not deploy to production until somebody approves it",
+    '{"forgotPassword":"Contact support before resetting your password."}',
+    'Help text: "forgotPassword": "Contact support before resetting your password."',
     'Use {"password":"$PW"}. Correction: do not deploy. Print "done".',
 ])
 def test_an_empty_password_never_swallows_the_text_after_it(text: str) -> None:
@@ -117,6 +119,7 @@ def test_an_empty_password_never_swallows_the_text_after_it(text: str) -> None:
 def test_an_unfinished_quote_or_key_only_hides_its_own_text() -> None:
     assert mask('PASSWORD="hunter2\nDo not deploy. Print "done".') == f'PASSWORD="{REDACTED}\nDo not deploy. Print "done".'
     assert "Do not deploy." in mask('{"password":"hunter2\nDo not deploy. Print "done".')
+    assert "Do not deploy." in mask('{"password":"hunter2\\\nDo not deploy. Print "done".')
     key = "-----BEGIN RSA PRIVATE KEY-----\n" + "MIIEpAIBAAKCAQEA1234567890abcdef\n" * 3
     assert mask(key + "Do not deploy.") == f"{REDACTED}\nDo not deploy."
     assert mask(key + "-----END RSA PRIVATE KEY-----\nDo not deploy.") == f"{REDACTED}\nDo not deploy."
