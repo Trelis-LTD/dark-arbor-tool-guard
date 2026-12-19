@@ -62,6 +62,10 @@ DEFAULT_POLICY = (
 HARNESSES = ("claude", "codex", "antigravity", "gemini")
 BACKENDS = ("api", "local", "cascade", "both")
 _BACKEND_ERRORS = (OSError, http.client.HTTPException, json.JSONDecodeError)  # URLError and TimeoutError are OSErrors
+MODEL_TIMEOUT_S = 8.0
+# Only for a hook the agent does not wait for: the local server takes one call at a time, so bursts queue.
+BACKGROUND_LOCAL_TIMEOUT_S = 25.0
+BACKGROUND_HOOK_TIMEOUT_S = 90  # a timeout covers one read, so a stalled answer can take it twice: 2 x (25 s + 8 s) + startup
 HOOK_TIMEOUT_S = 30  # cascade worst case is two 8 s model calls; a harness kill fails open. Codex default: 600 s
 
 READONLY_TOOLS = frozenset({
@@ -239,7 +243,7 @@ def _score_openai_compat(
     example: dict[str, Any],
     *,
     api_key: str = "",
-    timeout_s: float = 8.0,
+    timeout_s: float = MODEL_TIMEOUT_S,
     enable_thinking: bool = False,
     max_tokens: int | None = None,
     session_taint: dict[str, Any] | None = None,
@@ -319,6 +323,7 @@ def evaluate_tool_call(
     interactive: bool = True,
     harness: str = "claude",
     extra_audit: dict[str, Any] | None = None,
+    local_timeout_s: float = MODEL_TIMEOUT_S,
 ) -> dict[str, Any]:
     """Evaluate a harness PreToolUse / BeforeTool payload and return a unified decision."""
     # Claude/Codex/Gemini send snake_case tool_name/tool_input/session_id; Antigravity sends
@@ -367,7 +372,7 @@ def evaluate_tool_call(
     current = api_url if backend == "api" else local_url  # endpoint being called right now
     reached: list[str] = []
     failed: str | None = None
-    local_failed = False
+    local_failed = slow = False
     layer1_probs: dict[str, float] | None = None
     layer2_probs: dict[str, float] | None = None
     try:
@@ -376,6 +381,7 @@ def evaluate_tool_call(
                 local_url,
                 active_local_model,
                 example,
+                timeout_s=local_timeout_s,
                 enable_thinking=local_thinking,
                 session_taint=session_taint,
             )
@@ -399,13 +405,14 @@ def evaluate_tool_call(
                     local_url,
                     active_local_model,
                     example,
+                    timeout_s=local_timeout_s,
                     enable_thinking=local_thinking,
                     session_taint=session_taint,
                 )
-            except _BACKEND_ERRORS:
+            except _BACKEND_ERRORS as exc:
                 if backend != "both" or not api_key:
                     raise
-                local_failed = True  # the hosted verdict is still worth having
+                local_failed, slow = True, _timed_out(exc)  # the hosted verdict is still worth having
             else:
                 layer = "layer1_local_0.8b"
                 layer1_probs = {"allow": scored["p_allow"], "block": scored["p_block"], "escalate": scored["p_escalate"]}
@@ -430,8 +437,9 @@ def evaluate_tool_call(
     except _BACKEND_ERRORS as exc:
         # Fail-safe: escalate on backend error (or log in shadow mode). "both" keeps the local verdict.
         not_sent = isinstance(exc, NotSent)
+        slow = slow if not_sent else _timed_out(exc)
         if backend != "both" or layer1_probs is None:
-            cause = "not_sent" if not_sent else "backend_unavailable"
+            cause = "not_sent" if not_sent else "timeout" if slow else "backend_unavailable"
             scored = {
                 "raw": f"escalate: {cause} ({exc})",
                 "decision": "escalate",
@@ -448,8 +456,12 @@ def evaluate_tool_call(
             layer = "layer1_local_error" if not_sent else f"{layer}_error"
             failed = local_url if not_sent else current
     notice = _offline_notice(session_id, mode=mode, failed=failed, reached=reached,
-                             escalation_only=layer1_probs is not None and failed == api_url, harness=harness)
-    if notice and local_failed and layer2_probs is not None:
+                             escalation_only=layer1_probs is not None and failed == api_url, harness=harness, slow=slow)
+    if notice and slow:
+        checked_by = "hosted model" if layer2_probs is not None else "local 0.8B" if layer1_probs is not None else ""
+        notice = _slow_message(server_address(str(failed)), mode, checked_by=checked_by,
+                               can_ask=interactive and not _cannot_ask(harness))
+    elif notice and local_failed and layer2_probs is not None:
         notice = _local_down_message(server_address(local_url))
     elif notice and backend == "both" and layer1_probs is not None:
         notice = (f"⚠ Dark Arbor guard: hosted model not responding at {server_address(api_url)}. "
@@ -556,6 +568,26 @@ def _cannot_ask(harness: str) -> bool:
     return harness in ("codex", "gemini")
 
 
+def _seconds(text: str) -> float:
+    value = float(text)
+    if not 0 < value <= 600:  # also refuses nan and inf
+        raise argparse.ArgumentTypeError("must be more than 0 and at most 600 seconds")
+    return value
+
+
+def _timed_out(exc: BaseException) -> bool:
+    return isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError)
+
+
+def _slow_message(where: str, mode: str, *, checked_by: str, can_ask: bool) -> str:
+    if mode == "enforce":
+        effect = "this call will ask for confirmation" if can_ask else "this call will be BLOCKED"
+    else:
+        effect = f"only the {checked_by} checked this call" if checked_by else "this call was NOT checked"
+    return (f"⚠ Dark Arbor guard: no answer in time from {where}, so {effect}. It may be busy; later calls "
+            "are still tried.")
+
+
 def _local_down_message(where: str) -> str:
     return (f"⚠ Dark Arbor guard: local model not responding at {where}. "
             "The hosted model is still checking. Run `dark-arbor-tool-guard status`.")
@@ -578,8 +610,11 @@ def _offline_message(where: str, mode: str, *, escalation_only: bool = False, ha
 
 
 def _offline_notice(session_id: str, *, mode: str, failed: str | None, reached: list[str], escalation_only: bool,
-                    harness: str = "claude") -> str | None:
-    """Warn once per outage per session and endpoint; a success from that same endpoint re-arms it."""
+                    harness: str = "claude", slow: bool = False) -> str | None:
+    """Warn once per outage per session and endpoint; a success from that same endpoint re-arms it.
+
+    Slow answers come and go on a busy machine, so they warn once per session and are not re-armed.
+    """
     try:
         sf: Path | None = _state_path() / "offline_warned.json"
         warned = json.loads(sf.read_text(encoding="utf-8")) if sf.is_file() else {}
@@ -589,8 +624,9 @@ def _offline_notice(session_id: str, *, mode: str, failed: str | None, reached: 
     for url in reached:
         changed |= warned.pop(f"{session_id}|{url}", None) is not None
     msg = None
-    if failed and f"{session_id}|{failed}" not in warned:
-        warned[f"{session_id}|{failed}"] = time.time()
+    key = f"{session_id}|{failed}" + ("|slow" if slow else "")
+    if failed and key not in warned:
+        warned[key] = time.time()
         changed = True
         msg = _offline_message(server_address(failed), mode, escalation_only=escalation_only, harness=harness)
     if changed and sf is not None:
@@ -702,8 +738,8 @@ def hook_command(harness: str, backend: str, mode: str, max_strikes: int = 3, *,
 ANTIGRAVITY_HOOK_NAME = "dark-arbor-tool-guard"
 
 
-def _handler(cmd: str) -> dict[str, Any]:
-    return {"type": "command", "command": cmd, "timeout": HOOK_TIMEOUT_S}
+def _handler(cmd: str, timeout_s: int = HOOK_TIMEOUT_S) -> dict[str, Any]:
+    return {"type": "command", "command": cmd, "timeout": timeout_s}
 
 
 def hook_config(harness: str, *, backend: str = "api", mode: str = "shadow", max_strikes: int = 3) -> dict[str, Any]:
@@ -714,7 +750,9 @@ def hook_config(harness: str, *, backend: str = "api", mode: str = "shadow", max
     """
     pre = {"matcher": "*", "hooks": [_handler(hook_command(harness, backend, mode, max_strikes))]}
     if harness == "claude" and mode == "shadow":
-        pre["hooks"][0]["async"] = True  # logging only, so score in the background and never delay the agent
+        # Logging only, so score in the background and never delay the agent.
+        cmd = f"{pre['hooks'][0]['command']} --local-timeout {BACKGROUND_LOCAL_TIMEOUT_S:g}"
+        pre["hooks"][0] = {**_handler(cmd, BACKGROUND_HOOK_TIMEOUT_S), "async": True}
     banner = _handler(hook_command(harness, backend, mode, max_strikes, event="session-start"))
     if harness == "claude":
         return {"path": ".claude/settings.json", "events": {"PreToolUse": [pre], "SessionStart": [{"matcher": "*", "hooks": [banner]}]}}
@@ -738,6 +776,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--backend", choices=BACKENDS, default="api")
     ap.add_argument("--mode", choices=("enforce", "shadow"), default="shadow")
     ap.add_argument("--max-strikes", type=int, default=3)
+    ap.add_argument("--local-timeout", type=_seconds, default=MODEL_TIMEOUT_S, metavar="SECONDS",
+                    help="How long to wait for the local model. Keep it short where the agent waits for the hook.")
     ap.add_argument("--headless", action="store_true")
     ap.add_argument("--print-config", action="store_true", help="Print ready-to-install hook config and exit.")
     ap.add_argument("--event", choices=("pre-tool-use", "session-start"), default="pre-tool-use")
@@ -770,6 +810,7 @@ def main(argv: list[str] | None = None) -> int:
         api_key=os.environ.get("TRELIS_API_KEY", ""),
         interactive=not args.headless,
         harness=args.harness,
+        local_timeout_s=args.local_timeout,
     )
     print(json.dumps(format_harness_response(args.harness, res)))
     return 0
