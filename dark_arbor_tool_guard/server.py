@@ -64,7 +64,7 @@ def ensure_local_model(
         return dest, True
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(f".{dest.name}.{os.getpid()}.part")
-    headers = {"User-Agent": "dark-arbor-tool-guard/0.2.6"}
+    headers = {"User-Agent": "dark-arbor-tool-guard/0.2.7"}
     hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     if hf_token:
         headers["Authorization"] = f"Bearer {hf_token}"
