@@ -165,7 +165,7 @@ def test_retry_stops_cleanly_closes_all_errors_and_avoids_synchronized_tail(
     assert row["layer"] == "api_error" and row["error"] == "http_502"
 
 
-def test_oversleep_and_tiny_budget_never_exceed_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_oversleep_slow_read_and_tiny_budget_never_exceed_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
     # Tiny 1 s budget clamps the initial request timeout to 1 s and refuses a retry after oversleep.
     fake_now = [0.0]
     seen_timeouts: list[float] = []
@@ -187,14 +187,27 @@ def test_oversleep_and_tiny_budget_never_exceed_deadline(monkeypatch: pytest.Mon
 
     assert seen_timeouts == [1.0]
 
+    # Slow response exceeding wall-clock deadline is rejected as timeout rather than accepted late.
+    fake_now[0] = 0.0
 
-def test_both_mode_clamps_hosted_retry_budget_to_remaining_hook_lifetime(monkeypatch: pytest.MonkeyPatch) -> None:
+    def slow_send(req, timeout):
+        fake_now[0] += 6.0
+        return _ok_resp()
+
+    with patch("urllib.request.urlopen", side_effect=slow_send):
+        res = hook.evaluate_tool_call(CALL, backend="api", api_key="k", hosted_retry_s=1.0)
+    assert res["layer"] == "api_error" and res["category"] == "timeout"
+
+
+def test_both_mode_clamps_and_skips_hosted_when_hook_budget_exhausted_and_closes_local_err(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     fake_now = [10.0]
     seen_retry_budgets: list[float] = []
 
     def fake_score(url, model, ex, **kw):
         if not kw.get("hosted"):
-            fake_now[0] += 70.0  # slow local call leaves only 10 s before audit headroom
+            fake_now[0] += 70.0  # leaves 10 s before 10 s audit headroom (90 - 10 - 70 = 10)
             return {"raw": "allow: ok", "decision": "allow", "category": "ok", "p_allow": 1.0, "p_block": 0.0, "p_escalate": 0.0, "latency_ms": 70_000.0}
         seen_retry_budgets.append(kw["retry_budget_s"])
         return {"raw": "allow: ok", "decision": "allow", "category": "ok", "p_allow": 1.0, "p_block": 0.0, "p_escalate": 0.0, "latency_ms": 50.0}
@@ -202,8 +215,32 @@ def test_both_mode_clamps_hosted_retry_budget_to_remaining_hook_lifetime(monkeyp
     monkeypatch.setattr(hook.time, "monotonic", lambda: fake_now[0])
     with patch.object(hook, "_score_openai_compat", side_effect=fake_score):
         hook.evaluate_tool_call(CALL, backend="both", api_key="k", hosted_retry_s=30.0)
-
     assert seen_retry_budgets == [10.0]
+
+    # When local took 85 s (> 90 - 10), hosted is skipped cleanly and local verdict is retained.
+    fake_now[0] = 10.0
+    hosted_called = False
+
+    def exhausted_score(url, model, ex, **kw):
+        nonlocal hosted_called
+        if not kw.get("hosted"):
+            fake_now[0] += 85.0
+            return {"raw": "allow: ok", "decision": "allow", "category": "ok", "p_allow": 1.0, "p_block": 0.0, "p_escalate": 0.0, "latency_ms": 85_000.0}
+        hosted_called = True
+        raise AssertionError("hosted should not be called after hook budget exhaustion")
+
+    with patch.object(hook, "_score_openai_compat", side_effect=exhausted_score):
+        res = hook.evaluate_tool_call(CALL, backend="both", api_key="k", hosted_retry_s=30.0)
+    assert not hosted_called
+    assert res["shadow_decision"] == "allow" and res["layer"] == "layer2_api_error"
+    row = json.loads((tmp_path / "audit.jsonl").read_text().splitlines()[-1])
+    assert row["retained_local_verdict"] is True and row["errors"] == {"hosted": "TimeoutError"}
+
+    # Local HTTPError consumed in `both` mode fallback must be closed before continuing to hosted.
+    local_err = _http_err(500)
+    with patch("urllib.request.urlopen", side_effect=[local_err, _ok_resp()]):
+        res = hook.evaluate_tool_call(CALL, backend="both", api_key="k", hosted_retry_s=0.0)
+    assert local_err.closed and res["layer"] == "layer2_api_local_error"
 
 
 def test_main_and_hook_config_enable_retry_only_for_background_shadow(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -376,11 +413,23 @@ def test_status_verdict_classification_for_skips_unreadable_partial_and_missing_
     assert st["window_calls"] == 1 and st["window_calls_failed"] == 0
     assert st["window_verdict_share"] == 0.0 and st["last_verdict_at"] is None
 
-    # Partial failure in `both` where hosted succeeded: usable verdict, not an operational outage
+    # Partial failure in `both` where hosted succeeded: operational error recorded AND usable verdict counted
     audit.write_text(json.dumps({"ts": now - 10, "layer": "layer2_api_local_error", "error": "TimeoutError", "unreadable": []}) + "\n")
     st = cli.guard_status(home=tmp_path, now=now)
-    assert st["window_calls"] == 1 and st["window_calls_failed"] == 0
+    assert st["window_calls"] == 1 and st["window_calls_failed"] == 1 and st["window_errors"] == {"TimeoutError": 1}
     assert st["window_verdict_share"] == 1.0 and st["last_verdict_at"] == now - 10
+
+    # Symmetric partial failure in `both` where local succeeded and hosted failed: retained local verdict counted
+    audit.write_text(json.dumps({"ts": now - 10, "layer": "layer2_api_error", "error": "http_502", "retained_local_verdict": True, "unreadable": []}) + "\n")
+    st = cli.guard_status(home=tmp_path, now=now)
+    assert st["window_calls"] == 1 and st["window_calls_failed"] == 1 and st["window_errors"] == {"http_502": 1}
+    assert st["window_verdict_share"] == 1.0 and st["last_verdict_at"] == now - 10
+
+    # Cascade hosted failure (synthetic escalation, no retained local verdict): 0% usable verdicts
+    audit.write_text(json.dumps({"ts": now - 10, "layer": "layer2_api_error", "error": "http_502", "category": "backend_unavailable", "layer1_probs": {"allow": 0.4, "block": 0.0, "escalate": 0.6}, "p_block": 0.0, "p_escalate": 1.0}) + "\n")
+    st = cli.guard_status(home=tmp_path, now=now)
+    assert st["window_calls"] == 1 and st["window_calls_failed"] == 1
+    assert st["window_verdict_share"] == 0.0 and st["last_verdict_at"] is None
 
     # Missing layer row: not counted as a verdict
     audit.write_text(json.dumps({"ts": now - 10}) + "\n")
@@ -392,9 +441,9 @@ def test_status_sanitizes_malformed_errors_timestamps_and_deep_json(tmp_path: Pa
     now = 1_800_000_000.0
     deep_json = "[" * 2000 + "]" * 2000
     lines = [
-        # Malformed error dict & free-form category must never leak private text
+        # Malformed error dict, free-form category, and CamelCase-ending-in-Error must never leak private text
         json.dumps({"ts": now - 50, "harness": "codex", "layer": "api_error", "error": {"text": "PRIVATE_DICT"}}),
-        json.dumps({"ts": now - 40, "harness": "codex", "layer": "api_error", "error": "PRIVATE FREEFORM TEXT", "category": "ALSO_PRIVATE"}),
+        json.dumps({"ts": now - 40, "harness": "codex", "layer": "api_error", "error": "PRIVATE FREEFORM TEXT", "category": "PrivateProject42Error"}),
         # Unsupported harness key must not pollute harnesses or leak
         json.dumps({"ts": now - 30, "harness": "PRIVATE_HARNESS", "layer": "api", "decision": "allow"}),
         # Overflowing integer ts, bool ts, negative ts, NaN, future ts, and deep JSON must not crash or distort
@@ -409,7 +458,7 @@ def test_status_sanitizes_malformed_errors_timestamps_and_deep_json(tmp_path: Pa
 
     st = cli.guard_status(home=tmp_path, now=now)
     serialized = json.dumps(st)
-    assert "PRIVATE" not in serialized
+    assert "PRIVATE" not in serialized and "PrivateProject42Error" not in serialized
     assert st["recent_calls"] == 3
     assert st["recent_calls_failed"] == 2
     assert st["recent_errors"] == {"unknown": 2}

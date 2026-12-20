@@ -355,12 +355,25 @@ def _score_openai_compat(
         req = urllib.request.Request(endpoint, data=body_bytes, headers=headers)
         if can_retry:
             remaining = deadline - time.monotonic()
-            req_timeout = min(timeout_s, remaining) if attempt > 0 else min(timeout_s, retry_budget_s)
+            if remaining <= 0:
+                raise TimeoutError("hosted retry budget exhausted")
+            req_timeout = min(timeout_s, remaining)
         else:
             req_timeout = timeout_s
         try:
             with urllib.request.urlopen(req, timeout=req_timeout) as resp:
-                data = json.loads(resp.read())
+                if can_retry:
+                    chunks: list[bytes] = []
+                    while chunk := resp.read(65536):
+                        chunks.append(chunk)
+                        if time.monotonic() > deadline:
+                            raise TimeoutError("hosted retry budget exhausted")
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("hosted retry budget exhausted")
+                    raw_body = b"".join(chunks)
+                else:
+                    raw_body = resp.read()
+                data = json.loads(raw_body)
             break
         except _BACKEND_ERRORS as exc:
             if not (can_retry and _is_retryable_hosted_error(exc)):
@@ -492,6 +505,7 @@ def evaluate_tool_call(
     error: str | None = None
     errors: dict[str, str] = {}  # every model that failed, even when the other one answered
     unreadable: list[str] = []  # models that answered without a decision the guard could read
+    retained_local_verdict = False
 
     def probs_from(model: str, answer: dict[str, Any]) -> dict[str, float]:
         if not answer.get("readable", True):
@@ -537,6 +551,7 @@ def evaluate_tool_call(
             except _BACKEND_ERRORS as exc:
                 if backend != "both" or not api_key:
                     raise
+                _close_http_error(exc)
                 error = errors["local"] = _error_label(exc)
                 local_failed, slow = True, _timed_out(exc)  # the hosted verdict is still worth having
             else:
@@ -549,7 +564,9 @@ def evaluate_tool_call(
                 effective_retry_s = hosted_retry_s
                 if effective_retry_s > 0:
                     hook_remaining = BACKGROUND_HOOK_TIMEOUT_S - _BACKGROUND_AUDIT_HEADROOM_S - (time.monotonic() - t0)
-                    effective_retry_s = max(0.0, min(effective_retry_s, hook_remaining))
+                    if hook_remaining <= 0:
+                        raise TimeoutError("background hook budget exhausted")
+                    effective_retry_s = min(effective_retry_s, hook_remaining)
                 scored = _score_openai_compat(
                     api_url,
                     active_api_model,
@@ -584,6 +601,8 @@ def evaluate_tool_call(
                 "p_escalate": 1.0,
                 "latency_ms": round((time.monotonic() - t0) * 1000.0, 2),
             }
+        else:
+            retained_local_verdict = True
         if not_sent and not local_failed:
             layer = f"{layer}_not_sent"
         else:
@@ -676,6 +695,7 @@ def evaluate_tool_call(
         "error": error,
         "errors": errors,
         "unreadable": unreadable,
+        **({"retained_local_verdict": True} if retained_local_verdict else {}),
         "strikes": strikes,
         "halt": halt,
     }

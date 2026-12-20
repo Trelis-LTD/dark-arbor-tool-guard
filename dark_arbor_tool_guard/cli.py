@@ -154,8 +154,15 @@ HEALTH_MAX_RECENT_CALLS = 50
 _MAX_FUTURE_SKEW_SECONDS = 60.0
 _HOSTED_DECIDING_LAYERS = frozenset({"api", "layer2_api", "layer2_api_local_error"})
 _LOCAL_DECIDING_LAYERS = frozenset({"local", "layer1_local_0.8b"})
-_KNOWN_ERROR_CATEGORIES = frozenset({"timeout", "backend_unavailable", "not_sent", "refused", "unreadable"})
-_SAFE_ERROR_LABEL_RE = re.compile(r"^(?:http_[1-5][0-9]{2}|[A-Z][A-Za-z0-9]{1,39}(?:Error|Exception|Disconnected|Read))$")
+_KNOWN_ERROR_LABELS = frozenset({
+    "timeout", "backend_unavailable", "not_sent", "refused", "unreadable",
+    "TimeoutError", "ConnectionRefusedError", "ConnectionResetError",
+    "ConnectionAbortedError", "BrokenPipeError", "URLError", "HTTPError",
+    "OSError", "SSLError", "SSLCertVerificationError", "gaierror",
+    "RemoteDisconnected", "IncompleteRead", "BadStatusLine",
+    "HTTPException", "JSONDecodeError", "NotSent",
+})
+_HTTP_ERROR_LABEL_RE = re.compile(r"^http_[1-5][0-9]{2}$")
 
 
 def _normalize_error_label(row: dict[str, Any]) -> str:
@@ -165,9 +172,25 @@ def _normalize_error_label(row: dict[str, Any]) -> str:
         if not isinstance(val, str):
             continue
         label = val.strip()
-        if label in _KNOWN_ERROR_CATEGORIES or _SAFE_ERROR_LABEL_RE.fullmatch(label):
+        if label in _KNOWN_ERROR_LABELS or _HTTP_ERROR_LABEL_RE.fullmatch(label):
             return label
     return "unknown"
+
+
+def _has_retained_local_verdict(row: dict[str, Any], unreadable: set[str]) -> bool:
+    if "local" in unreadable:
+        return False
+    if row.get("retained_local_verdict") is True:
+        return True
+    # Legacy rows written before retained_local_verdict: distinguish `both` retained local decision
+    # from `cascade` synthetic escalation (`category` in failure causes, `p_escalate == 1.0`).
+    l1 = row.get("layer1_probs")
+    return (
+        isinstance(l1, dict)
+        and row.get("category") not in ("timeout", "backend_unavailable", "not_sent")
+        and row.get("p_block") == l1.get("block")
+        and row.get("p_escalate") == l1.get("escalate")
+    )
 
 
 def _classify_audit_row(row: dict[str, Any]) -> tuple[bool, bool, bool]:
@@ -177,11 +200,14 @@ def _classify_audit_row(row: dict[str, Any]) -> tuple[bool, bool, bool]:
         return False, True, False
     unreadable_raw = row.get("unreadable")
     unreadable = {m for m in unreadable_raw if isinstance(m, str)} if isinstance(unreadable_raw, list) else set()
+    is_error = layer.endswith("_error")
     if layer in _HOSTED_DECIDING_LAYERS:
-        return False, False, "hosted" not in unreadable
+        return is_error, False, "hosted" not in unreadable
     if layer in _LOCAL_DECIDING_LAYERS:
-        return False, False, "local" not in unreadable
-    if layer.endswith("_error"):
+        return is_error, False, "local" not in unreadable
+    if layer == "layer2_api_error":
+        return True, False, _has_retained_local_verdict(row, unreadable)
+    if is_error:
         return True, False, False
     return False, False, False
 
