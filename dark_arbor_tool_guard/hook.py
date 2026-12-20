@@ -74,6 +74,7 @@ BACKGROUND_HOSTED_RETRY_S = 30.0
 _HOSTED_RETRY_BASE_DELAY_S = 1.0
 _HOSTED_RETRY_MAX_DELAY_S = 6.0
 _HOSTED_RETRY_MIN_REMAINING_S = 1.0
+_BACKGROUND_AUDIT_HEADROOM_S = 10.0
 _RETRYABLE_HTTP_CODES = frozenset({502, 503, 504})
 _DROPPED_CONN_ERRORS = (http.client.RemoteDisconnected, http.client.IncompleteRead, ConnectionResetError, BrokenPipeError)
 BACKGROUND_HOOK_TIMEOUT_S = 90  # a timeout covers one read, so a stalled answer can take it twice: 2 x (25 s + 8 s) + startup
@@ -297,6 +298,14 @@ _STATED_DECISION_RE = re.compile(
     r'\A(?:allow|block|escalate)[ \t]*(?::|$)|"decision"\s*:\s*"\s*(?:allow|block|escal(?:ate)?)\s*(?:"|\Z)', re.IGNORECASE | re.MULTILINE)
 
 
+def _close_http_error(exc: BaseException) -> None:
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            exc.close()
+        except Exception:
+            pass
+
+
 def _score_openai_compat(
     endpoint: str,
     model_name: str,
@@ -314,6 +323,8 @@ def _score_openai_compat(
 
     Supports both legacy Token-1 `<verdict>: <category>` outputs and v2 0-token / 4-slot
     `<think>...</think>\\n{"decision":...,"category":...}` outputs with decision-slot logprobs.
+    When `hosted=True` and `retry_budget_s > 0`, `retry_budget_s` bounds total wall time across
+    the initial attempt and any transient 502/503/504 or dropped-connection retries.
     """
     if hosted:
         example, session_taint = mask_example(example), mask(session_taint)
@@ -342,7 +353,11 @@ def _score_openai_compat(
     attempt = 0
     while True:
         req = urllib.request.Request(endpoint, data=body_bytes, headers=headers)
-        req_timeout = timeout_s if attempt == 0 else min(timeout_s, max(min_remaining, deadline - time.monotonic()))
+        if can_retry:
+            remaining = deadline - time.monotonic()
+            req_timeout = min(timeout_s, remaining) if attempt > 0 else min(timeout_s, retry_budget_s)
+        else:
+            req_timeout = timeout_s
         try:
             with urllib.request.urlopen(req, timeout=req_timeout) as resp:
                 data = json.loads(resp.read())
@@ -352,17 +367,14 @@ def _score_openai_compat(
                 raise
             remaining = deadline - time.monotonic()
             base_delay = min(_HOSTED_RETRY_MAX_DELAY_S, _HOSTED_RETRY_BASE_DELAY_S * (2 ** attempt))
-            min_sleep = min(0.25, base_delay)
-            if remaining - min_remaining < min_sleep:
+            delay = base_delay * random.uniform(0.5, 1.0)
+            # Never clip sleep to the deadline (which would synchronize retries into a thundering herd).
+            if remaining - delay < min_remaining:
                 raise
-            if isinstance(exc, urllib.error.HTTPError):
-                try:
-                    exc.close()
-                except Exception:
-                    pass
-            delay = base_delay * random.uniform(0.75, 1.25)
-            sleep_s = min(delay, remaining - min_remaining)
-            time.sleep(sleep_s)
+            _close_http_error(exc)
+            time.sleep(delay)
+            if deadline - time.monotonic() < min_remaining:
+                raise
             attempt += 1
     ms = (time.monotonic() - t0) * 1000.0
     choice = (data.get("choices") or [{}])[0]
@@ -534,6 +546,10 @@ def evaluate_tool_call(
             if api_key and (backend == "both" or (scored["p_block"] + scored["p_escalate"]) >= tau_low_local):
                 current = api_url
                 layer = "layer2_api"
+                effective_retry_s = hosted_retry_s
+                if effective_retry_s > 0:
+                    hook_remaining = BACKGROUND_HOOK_TIMEOUT_S - _BACKGROUND_AUDIT_HEADROOM_S - (time.monotonic() - t0)
+                    effective_retry_s = max(0.0, min(effective_retry_s, hook_remaining))
                 scored = _score_openai_compat(
                     api_url,
                     active_api_model,
@@ -542,7 +558,7 @@ def evaluate_tool_call(
                     hosted=True,
                     enable_thinking=api_thinking,
                     session_taint=session_taint,
-                    retry_budget_s=hosted_retry_s,
+                    retry_budget_s=effective_retry_s,
                 )
                 layer2_probs = probs_from("hosted", scored)
         if current not in reached:
@@ -551,6 +567,7 @@ def evaluate_tool_call(
             layer, failed = "layer2_api_local_error", local_url
     except _BACKEND_ERRORS as exc:
         # Fail-safe: escalate on backend error (or log in shadow mode). "both" keeps the local verdict.
+        _close_http_error(exc)
         not_sent = isinstance(exc, NotSent)
         if not not_sent:
             error = errors["hosted" if layer in ("api", "layer2_api") else "local"] = _error_label(exc)
@@ -702,8 +719,8 @@ def _seconds(text: str) -> float:
 
 def _retry_seconds(text: str) -> float:
     value = float(text)
-    if not 0 <= value <= 60:  # also refuses nan and inf
-        raise argparse.ArgumentTypeError("must be between 0 and 60 seconds")
+    if not 0 <= value <= BACKGROUND_HOSTED_RETRY_S:  # also refuses nan and inf
+        raise argparse.ArgumentTypeError(f"must be between 0 and {BACKGROUND_HOSTED_RETRY_S:g} seconds")
     return value
 
 
@@ -895,7 +912,10 @@ def hook_config(harness: str, *, backend: str = "api", mode: str = "shadow", max
     pre = {"matcher": "*", "hooks": [_handler(hook_command(harness, backend, mode, max_strikes))]}
     if harness == "claude" and mode == "shadow":
         # Logging only, so score in the background and never delay the agent.
-        cmd = f"{pre['hooks'][0]['command']} --local-timeout {BACKGROUND_LOCAL_TIMEOUT_S:g}"
+        cmd = (
+            f"{pre['hooks'][0]['command']} --local-timeout {BACKGROUND_LOCAL_TIMEOUT_S:g}"
+            f" --hosted-retry-seconds {BACKGROUND_HOSTED_RETRY_S:g}"
+        )
         pre["hooks"][0] = {**_handler(cmd, BACKGROUND_HOOK_TIMEOUT_S), "async": True}
     banner = _handler(hook_command(harness, backend, mode, max_strikes, event="session-start"))
     if harness == "claude":
@@ -974,13 +994,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--local-timeout", type=_seconds, default=MODEL_TIMEOUT_S, metavar="SECONDS",
                     help="How long to wait for the local model. Keep it short where the agent waits for the hook.")
     ap.add_argument("--hosted-retry-seconds", type=_retry_seconds, default=None, metavar="SECONDS",
-                    help="Retry transient hosted 502/503/504 errors for up to this many seconds "
-                         "(default: 30 in background logging-only hooks, 0 otherwise).")
+                    help="Retry transient hosted 502/503/504 errors for up to this many seconds in shadow mode "
+                         "(default: 30 in background Codex hooks, 0 otherwise).")
     ap.add_argument("--headless", action="store_true")
     ap.add_argument("--background", action="store_true", help=argparse.SUPPRESS)  # set by _score_in_background
     ap.add_argument("--print-config", action="store_true", help="Print ready-to-install hook config and exit.")
     ap.add_argument("--event", choices=("pre-tool-use", "session-start"), default="pre-tool-use")
     args = ap.parse_args(argv)
+
+    if args.hosted_retry_seconds and args.mode != "shadow":
+        ap.error("--hosted-retry-seconds is only allowed with --mode shadow")
 
     if args.print_config:
         print(json.dumps(install_snippet(args.harness, backend=args.backend, mode=args.mode), indent=2))
@@ -1012,12 +1035,13 @@ def main(argv: list[str] | None = None) -> int:
     elif may_detach and _score_in_background(payload, argv):
         print(json.dumps(_take_notice(payload)))
         return 0
-    in_background_shadow = args.mode == "shadow" and (background or local_timeout_s >= BACKGROUND_LOCAL_TIMEOUT_S)
-    hosted_retry_s = (
-        args.hosted_retry_seconds
-        if args.hosted_retry_seconds is not None
-        else (BACKGROUND_HOSTED_RETRY_S if in_background_shadow else 0.0)
-    )
+    if args.mode != "shadow":
+        hosted_retry_s = 0.0
+    elif args.hosted_retry_seconds is not None:
+        # Only detached Codex children or non-Codex shadow hooks explicitly configured as async (Claude) retry.
+        hosted_retry_s = args.hosted_retry_seconds if (background or args.harness == "claude") else 0.0
+    else:
+        hosted_retry_s = BACKGROUND_HOSTED_RETRY_S if background else 0.0
     res = evaluate_tool_call(
         payload,
         backend=args.backend,

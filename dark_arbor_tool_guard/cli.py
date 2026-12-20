@@ -151,18 +151,50 @@ def uninstall_harnesses(harnesses: list[str], *, home: Path | None = None, dry_r
 
 HEALTH_WINDOW_SECONDS = 3600
 HEALTH_MAX_RECENT_CALLS = 50
+_MAX_FUTURE_SKEW_SECONDS = 60.0
+_HOSTED_DECIDING_LAYERS = frozenset({"api", "layer2_api", "layer2_api_local_error"})
+_LOCAL_DECIDING_LAYERS = frozenset({"local", "layer1_local_0.8b"})
+_KNOWN_ERROR_CATEGORIES = frozenset({"timeout", "backend_unavailable", "not_sent", "refused", "unreadable"})
+_SAFE_ERROR_LABEL_RE = re.compile(r"^(?:http_[1-5][0-9]{2}|[A-Z][A-Za-z0-9]{1,39}(?:Error|Exception|Disconnected|Read))$")
 
 
-def _is_error_row(row: dict[str, Any]) -> bool:
-    return str(row.get("layer", "")).endswith("_error")
+def _normalize_error_label(row: dict[str, Any]) -> str:
+    """Strictly allowlist counts-only error labels so malformed audit fields never leak call content."""
+    for key in ("error", "category"):
+        val = row.get(key)
+        if not isinstance(val, str):
+            continue
+        label = val.strip()
+        if label in _KNOWN_ERROR_CATEGORIES or _SAFE_ERROR_LABEL_RE.fullmatch(label):
+            return label
+    return "unknown"
+
+
+def _classify_audit_row(row: dict[str, Any]) -> tuple[bool, bool, bool]:
+    """Return (is_operational_error, is_intentional_skip, has_usable_verdict) from one source of truth."""
+    layer = row.get("layer") if isinstance(row.get("layer"), str) else ""
+    if layer.endswith("_not_sent"):
+        return False, True, False
+    unreadable_raw = row.get("unreadable")
+    unreadable = {m for m in unreadable_raw if isinstance(m, str)} if isinstance(unreadable_raw, list) else set()
+    if layer in _HOSTED_DECIDING_LAYERS:
+        return False, False, "hosted" not in unreadable
+    if layer in _LOCAL_DECIDING_LAYERS:
+        return False, False, "local" not in unreadable
+    if layer.endswith("_error"):
+        return True, False, False
+    return False, False, False
 
 
 def _row_ts(row: dict[str, Any]) -> float | None:
     ts = row.get("ts")
     if isinstance(ts, bool) or not isinstance(ts, (int, float)):
         return None
-    val = float(ts)
-    return val if math.isfinite(val) else None
+    try:
+        val = float(ts)
+    except OverflowError:
+        return None
+    return val if math.isfinite(val) and val >= 0 else None
 
 
 def _audit_health(
@@ -175,11 +207,13 @@ def _audit_health(
     """Counts-only audit summary (single streaming pass): never exposes tool arguments, prompts, or call content."""
     now_ts = time.time() if now is None else float(now)
     since = now_ts - window_s
+    max_ts = now_ts + _MAX_FUTURE_SKEW_SECONDS
     last_call: dict[str, float] = {}
     last_verdict_at: float | None = None
     total_lines = 0
-    recent: deque[dict[str, Any]] = deque(maxlen=max_recent)
-    window_rows: deque[dict[str, Any]] = deque(maxlen=max_recent)
+    # Store only classified counts metadata in bounded deques (never retain raw rows).
+    recent: deque[tuple[bool, str]] = deque(maxlen=max_recent)
+    window_rows: deque[tuple[bool, bool, bool, str]] = deque(maxlen=max_recent)
     if audit_path.is_file():
         with audit_path.open("r", encoding="utf-8", errors="replace") as fh:
             for ln in fh:
@@ -188,26 +222,31 @@ def _audit_health(
                 total_lines += 1
                 try:
                     row = json.loads(ln)
-                except ValueError:
+                except (ValueError, RecursionError):
                     continue
                 if not isinstance(row, dict):
                     continue
-                recent.append(row)
                 ts = _row_ts(row)
-                if ts is not None:
-                    h = str(row.get("harness") or "claude")  # rows before the harness field were Claude-only
+                if ts is None or ts > max_ts:
+                    continue
+                is_error, is_skip, has_verdict = _classify_audit_row(row)
+                err_label = _normalize_error_label(row) if is_error else ""
+                recent.append((is_error, err_label))
+                raw_harness = row.get("harness")
+                h = "claude" if raw_harness is None else (raw_harness if isinstance(raw_harness, str) else "")
+                if h in HARNESSES:
                     prev = last_call.get(h)
                     last_call[h] = ts if prev is None else max(prev, ts)
-                    layer = str(row.get("layer", ""))
-                    if not layer.endswith("_error") and not layer.endswith("_not_sent"):
-                        last_verdict_at = ts if last_verdict_at is None else max(last_verdict_at, ts)
-                    if ts >= since:
-                        window_rows.append(row)
-    recent_errors = Counter(str(r.get("error") or r.get("category")) for r in recent if _is_error_row(r))
-    window_errors = Counter(str(r.get("error") or r.get("category")) for r in window_rows if _is_error_row(r))
+                if has_verdict:
+                    last_verdict_at = ts if last_verdict_at is None else max(last_verdict_at, ts)
+                if ts >= since:
+                    window_rows.append((is_error, is_skip, has_verdict, err_label))
+    recent_errors = Counter(err for is_err, err in recent if is_err)
+    window_errors = Counter(err for is_err, _skip, _verdict, err in window_rows if is_err)
     window_calls = len(window_rows)
     window_failed = sum(window_errors.values())
-    window_verdict_share = round((window_calls - window_failed) / window_calls, 4) if window_calls else None
+    scorable = [has_verdict for _err, is_skip, has_verdict, _label in window_rows if not is_skip]
+    window_verdict_share = round(sum(1 for ok in scorable if ok) / len(scorable), 4) if scorable else None
     return {
         "last_call": last_call,
         "last_verdict_at": last_verdict_at,
