@@ -18,9 +18,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
-from collections import Counter
+import time
+from collections import Counter, deque
 from pathlib import Path
 from typing import Any
 
@@ -147,24 +149,158 @@ def uninstall_harnesses(harnesses: list[str], *, home: Path | None = None, dry_r
     return out
 
 
-def _last_calls() -> dict[str, float]:
-    """Latest audit timestamp per harness: 'installed' is not 'running' (Codex skips unapproved hooks)."""
-    last: dict[str, float] = {}
-    audit_path = _state_path() / "audit.jsonl"
+HEALTH_WINDOW_SECONDS = 3600
+HEALTH_MAX_RECENT_CALLS = 50
+_MAX_FUTURE_SKEW_SECONDS = 60.0
+_HOSTED_DECIDING_LAYERS = frozenset({"api", "layer2_api", "layer2_api_local_error"})
+_LOCAL_DECIDING_LAYERS = frozenset({"local", "layer1_local_0.8b"})
+_KNOWN_ERROR_LABELS = frozenset({
+    "timeout", "backend_unavailable", "not_sent", "refused", "unreadable",
+    "TimeoutError", "ConnectionRefusedError", "ConnectionResetError",
+    "ConnectionAbortedError", "BrokenPipeError", "URLError", "HTTPError",
+    "OSError", "SSLError", "SSLCertVerificationError", "gaierror",
+    "RemoteDisconnected", "IncompleteRead", "BadStatusLine",
+    "HTTPException", "JSONDecodeError", "NotSent",
+})
+_HTTP_ERROR_LABEL_RE = re.compile(r"^http_[1-5][0-9]{2}$")
+
+
+def _normalize_error_label(row: dict[str, Any]) -> str:
+    """Strictly allowlist counts-only error labels so malformed audit fields never leak call content."""
+    for key in ("error", "category"):
+        val = row.get(key)
+        if not isinstance(val, str):
+            continue
+        label = val.strip()
+        if label in _KNOWN_ERROR_LABELS or _HTTP_ERROR_LABEL_RE.fullmatch(label):
+            return label
+    return "unknown"
+
+
+def _finite_prob(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        f = float(val)
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) and 0.0 <= f <= 1.0 else None
+
+
+def _has_retained_local_verdict(row: dict[str, Any], unreadable: set[str]) -> bool:
+    if "local" in unreadable:
+        return False
+    if row.get("retained_local_verdict") is True:
+        return True
+    # Legacy rows written before retained_local_verdict: distinguish `both` retained local decision
+    # from `cascade` synthetic escalation (`category` in failure causes, `p_escalate == 1.0`).
+    l1 = row.get("layer1_probs")
+    if not isinstance(l1, dict) or row.get("category") in ("timeout", "backend_unavailable", "not_sent"):
+        return False
+    rb, re_ = _finite_prob(row.get("p_block")), _finite_prob(row.get("p_escalate"))
+    lb, le = _finite_prob(l1.get("block")), _finite_prob(l1.get("escalate"))
+    return rb is not None and re_ is not None and rb == lb and re_ == le
+
+
+def _classify_audit_row(row: dict[str, Any]) -> tuple[bool, bool, bool]:
+    """Return (is_operational_error, is_intentional_skip, has_usable_verdict) from one source of truth."""
+    layer = row.get("layer") if isinstance(row.get("layer"), str) else ""
+    if layer.endswith("_not_sent"):
+        return False, True, False
+    unreadable_raw = row.get("unreadable")
+    unreadable = {m for m in unreadable_raw if isinstance(m, str)} if isinstance(unreadable_raw, list) else set()
+    is_error = layer.endswith("_error")
+    if layer in _HOSTED_DECIDING_LAYERS:
+        return is_error, False, "hosted" not in unreadable
+    if layer in _LOCAL_DECIDING_LAYERS:
+        return is_error, False, "local" not in unreadable
+    if layer == "layer2_api_error":
+        return True, False, _has_retained_local_verdict(row, unreadable)
+    if is_error:
+        return True, False, False
+    return False, False, False
+
+
+def _row_ts(row: dict[str, Any]) -> float | None:
+    ts = row.get("ts")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        return None
+    try:
+        val = float(ts)
+    except OverflowError:
+        return None
+    return val if math.isfinite(val) and val >= 0 else None
+
+
+def _audit_health(
+    audit_path: Path,
+    *,
+    window_s: float = HEALTH_WINDOW_SECONDS,
+    max_recent: int = HEALTH_MAX_RECENT_CALLS,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Counts-only audit summary (single streaming pass): never exposes tool arguments, prompts, or call content."""
+    now_ts = time.time() if now is None else float(now)
+    since = now_ts - window_s
+    max_ts = now_ts + _MAX_FUTURE_SKEW_SECONDS
+    last_call: dict[str, float] = {}
+    last_verdict_at: float | None = None
+    total_lines = 0
+    # Store only classified counts metadata in bounded deques (never retain raw rows).
+    recent: deque[tuple[bool, str]] = deque(maxlen=max_recent)
+    window_rows: deque[tuple[bool, bool, bool, str]] = deque(maxlen=max_recent)
     if audit_path.is_file():
-        for ln in audit_path.read_text(encoding="utf-8").splitlines():
-            try:
-                row = json.loads(ln)
-            except ValueError:
-                continue
-            h = row.get("harness", "claude")  # rows before the harness field were Claude-only
-            last[h] = max(last.get(h, 0.0), float(row.get("ts", 0.0)))
-    return last
+        with audit_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                if not ln.strip():
+                    continue
+                total_lines += 1
+                try:
+                    row = json.loads(ln)
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                ts = _row_ts(row)
+                if ts is None or ts > max_ts:
+                    continue
+                is_error, is_skip, has_verdict = _classify_audit_row(row)
+                err_label = _normalize_error_label(row) if is_error else ""
+                recent.append((is_error, err_label))
+                raw_harness = row.get("harness")
+                h = "claude" if raw_harness is None else (raw_harness if isinstance(raw_harness, str) else "")
+                if h in HARNESSES:
+                    prev = last_call.get(h)
+                    last_call[h] = ts if prev is None else max(prev, ts)
+                if has_verdict:
+                    last_verdict_at = ts if last_verdict_at is None else max(last_verdict_at, ts)
+                if ts >= since:
+                    window_rows.append((is_error, is_skip, has_verdict, err_label))
+    recent_errors = Counter(err for is_err, err in recent if is_err)
+    window_errors = Counter(err for is_err, _skip, _verdict, err in window_rows if is_err)
+    window_calls = len(window_rows)
+    window_failed = sum(window_errors.values())
+    scorable = [has_verdict for _err, is_skip, has_verdict, _label in window_rows if not is_skip]
+    window_verdict_share = round(sum(1 for ok in scorable if ok) / len(scorable), 4) if scorable else None
+    return {
+        "last_call": last_call,
+        "last_verdict_at": last_verdict_at,
+        "audit_events": total_lines,
+        "recent_calls": len(recent),
+        "recent_calls_failed": sum(recent_errors.values()),
+        "recent_errors": dict(recent_errors),
+        "window_seconds": int(window_s),
+        "window_calls": window_calls,
+        "window_calls_failed": window_failed,
+        "window_verdict_share": window_verdict_share,
+        "window_errors": dict(window_errors),
+    }
 
 
-def guard_status(home: Path | None = None) -> dict[str, Any]:
+def guard_status(home: Path | None = None, *, now: float | None = None) -> dict[str, Any]:
     root = home or Path.home()
-    last = _last_calls()
+    health = _audit_health(_state_path() / "audit.jsonl", now=now)
+    last = health["last_call"]
     harnesses: dict[str, Any] = {}
     for h in HARNESSES:
         path = root / hook_config(h)["path"]
@@ -175,17 +311,6 @@ def guard_status(home: Path | None = None) -> dict[str, Any]:
                         "backend": b.group(1) if b else None, "last_call": last.get(h),
                         # Before 0.2.8 the command could import code from the project folder.
                         "reinstall_needed": bool(re.search(r"-m (?:dark_arbor_tool_guard|dark_arbor_guard|guard)\.hook", text))}
-    audit_path = _state_path() / "audit.jsonl"
-    rows = [ln for ln in audit_path.read_text(encoding="utf-8").splitlines() if ln.strip()] if audit_path.is_file() else []
-    # A failed call is logged as "escalate", which looks like a verdict: count failures separately.
-    failed = sum(1 for ln in rows[-50:] if re.search(r'"layer": "\w[^"]*_error"', ln))
-    recent = []
-    for ln in rows[-50:]:
-        try:
-            recent.append(json.loads(ln))
-        except ValueError:
-            continue
-    errors = Counter(str(r.get("error") or r.get("category")) for r in recent if str(r.get("layer", "")).endswith("_error"))
     url = server.local_url()
     return {
         "installed": {h: v["installed"] for h, v in harnesses.items()},
@@ -194,10 +319,16 @@ def guard_status(home: Path | None = None) -> dict[str, Any]:
         "local_url": url,
         "local_server": "live" if server.server_is_live(url) else "unreachable",
         "server_agent_installed": server.server_agent_installed(root),
-        "audit_events": len(rows),
-        "recent_calls": len(rows[-50:]),
-        "recent_calls_failed": failed,
-        "recent_errors": dict(errors),
+        "audit_events": health["audit_events"],
+        "recent_calls": health["recent_calls"],
+        "recent_calls_failed": health["recent_calls_failed"],
+        "recent_errors": health["recent_errors"],
+        "last_verdict_at": health["last_verdict_at"],
+        "window_seconds": health["window_seconds"],
+        "window_calls": health["window_calls"],
+        "window_calls_failed": health["window_calls_failed"],
+        "window_verdict_share": health["window_verdict_share"],
+        "window_errors": health["window_errors"],
     }
 
 
