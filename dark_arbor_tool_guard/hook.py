@@ -19,6 +19,7 @@ import http.client
 import json
 import math
 import os
+import random
 import re
 import shlex
 import signal
@@ -68,6 +69,13 @@ _BACKEND_ERRORS = (OSError, http.client.HTTPException, json.JSONDecodeError)  # 
 MODEL_TIMEOUT_S = 8.0
 # Only for a hook the agent does not wait for: the local server takes one call at a time, so bursts queue.
 BACKGROUND_LOCAL_TIMEOUT_S = 25.0
+# Background logging-only hooks retry transient hosted 502/503/504 and dropped connections across gateway deploys.
+BACKGROUND_HOSTED_RETRY_S = 30.0
+_HOSTED_RETRY_BASE_DELAY_S = 1.0
+_HOSTED_RETRY_MAX_DELAY_S = 6.0
+_HOSTED_RETRY_MIN_REMAINING_S = 1.0
+_RETRYABLE_HTTP_CODES = frozenset({502, 503, 504})
+_DROPPED_CONN_ERRORS = (http.client.RemoteDisconnected, http.client.IncompleteRead, ConnectionResetError, BrokenPipeError)
 BACKGROUND_HOOK_TIMEOUT_S = 90  # a timeout covers one read, so a stalled answer can take it twice: 2 x (25 s + 8 s) + startup
 HOOK_TIMEOUT_S = 30  # cascade worst case is two 8 s model calls; a harness kill fails open. Codex default: 600 s
 
@@ -115,6 +123,16 @@ def _error_label(exc: BaseException) -> str:
         return f"http_{exc.code}"
     reason = getattr(exc, "reason", None)
     return type(reason if isinstance(reason, BaseException) else exc).__name__
+
+
+def _is_retryable_hosted_error(exc: BaseException) -> bool:
+    """True for transient gateway-restart failures (502/503/504 or dropped connections)."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in _RETRYABLE_HTTP_CODES
+    if isinstance(exc, _DROPPED_CONN_ERRORS):
+        return True
+    reason = getattr(exc, "reason", None)
+    return isinstance(reason, _DROPPED_CONN_ERRORS)
 
 
 def _update_strikes(session_id: str, decision: str) -> int:
@@ -290,6 +308,7 @@ def _score_openai_compat(
     max_tokens: int | None = None,
     session_taint: dict[str, Any] | None = None,
     hosted: bool = False,
+    retry_budget_s: float = 0.0,
 ) -> dict[str, Any]:
     """Query a local llama-server or hosted OpenAI-compatible endpoint for calibrated probs.
 
@@ -312,13 +331,39 @@ def _score_openai_compat(
             {"role": "user", "content": prompt},
         ],
     }
+    body_bytes = json.dumps(payload).encode()
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    req = urllib.request.Request(endpoint, data=json.dumps(payload).encode(), headers=headers)
     t0 = time.monotonic()
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        data = json.loads(resp.read())
+    can_retry = hosted and retry_budget_s > 0
+    deadline = t0 + retry_budget_s if can_retry else t0
+    min_remaining = min(_HOSTED_RETRY_MIN_REMAINING_S, retry_budget_s * 0.25) if can_retry else 0.0
+    attempt = 0
+    while True:
+        req = urllib.request.Request(endpoint, data=body_bytes, headers=headers)
+        req_timeout = timeout_s if attempt == 0 else min(timeout_s, max(min_remaining, deadline - time.monotonic()))
+        try:
+            with urllib.request.urlopen(req, timeout=req_timeout) as resp:
+                data = json.loads(resp.read())
+            break
+        except _BACKEND_ERRORS as exc:
+            if not (can_retry and _is_retryable_hosted_error(exc)):
+                raise
+            remaining = deadline - time.monotonic()
+            base_delay = min(_HOSTED_RETRY_MAX_DELAY_S, _HOSTED_RETRY_BASE_DELAY_S * (2 ** attempt))
+            min_sleep = min(0.25, base_delay)
+            if remaining - min_remaining < min_sleep:
+                raise
+            if isinstance(exc, urllib.error.HTTPError):
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            delay = base_delay * random.uniform(0.75, 1.25)
+            sleep_s = min(delay, remaining - min_remaining)
+            time.sleep(sleep_s)
+            attempt += 1
     ms = (time.monotonic() - t0) * 1000.0
     choice = (data.get("choices") or [{}])[0]
     message = choice.get("message") or {}
@@ -386,6 +431,7 @@ def evaluate_tool_call(
     harness: str = "claude",
     extra_audit: dict[str, Any] | None = None,
     local_timeout_s: float = MODEL_TIMEOUT_S,
+    hosted_retry_s: float = 0.0,
     session_inputs: tuple[list[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a harness PreToolUse / BeforeTool payload and return a unified decision."""
@@ -461,6 +507,7 @@ def evaluate_tool_call(
                 hosted=True,
                 enable_thinking=api_thinking,
                 session_taint=session_taint,
+                retry_budget_s=hosted_retry_s,
             )
             layer2_probs = probs_from("hosted", scored)
         else:
@@ -495,6 +542,7 @@ def evaluate_tool_call(
                     hosted=True,
                     enable_thinking=api_thinking,
                     session_taint=session_taint,
+                    retry_budget_s=hosted_retry_s,
                 )
                 layer2_probs = probs_from("hosted", scored)
         if current not in reached:
@@ -649,6 +697,13 @@ def _seconds(text: str) -> float:
     value = float(text)
     if not 0 < value <= 600:  # also refuses nan and inf
         raise argparse.ArgumentTypeError("must be more than 0 and at most 600 seconds")
+    return value
+
+
+def _retry_seconds(text: str) -> float:
+    value = float(text)
+    if not 0 <= value <= 60:  # also refuses nan and inf
+        raise argparse.ArgumentTypeError("must be between 0 and 60 seconds")
     return value
 
 
@@ -918,6 +973,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-strikes", type=int, default=3)
     ap.add_argument("--local-timeout", type=_seconds, default=MODEL_TIMEOUT_S, metavar="SECONDS",
                     help="How long to wait for the local model. Keep it short where the agent waits for the hook.")
+    ap.add_argument("--hosted-retry-seconds", type=_retry_seconds, default=None, metavar="SECONDS",
+                    help="Retry transient hosted 502/503/504 errors for up to this many seconds "
+                         "(default: 30 in background logging-only hooks, 0 otherwise).")
     ap.add_argument("--headless", action="store_true")
     ap.add_argument("--background", action="store_true", help=argparse.SUPPRESS)  # set by _score_in_background
     ap.add_argument("--print-config", action="store_true", help="Print ready-to-install hook config and exit.")
@@ -954,6 +1012,12 @@ def main(argv: list[str] | None = None) -> int:
     elif may_detach and _score_in_background(payload, argv):
         print(json.dumps(_take_notice(payload)))
         return 0
+    in_background_shadow = args.mode == "shadow" and (background or local_timeout_s >= BACKGROUND_LOCAL_TIMEOUT_S)
+    hosted_retry_s = (
+        args.hosted_retry_seconds
+        if args.hosted_retry_seconds is not None
+        else (BACKGROUND_HOSTED_RETRY_S if in_background_shadow else 0.0)
+    )
     res = evaluate_tool_call(
         payload,
         backend=args.backend,
@@ -965,6 +1029,7 @@ def main(argv: list[str] | None = None) -> int:
         interactive=not args.headless,
         harness=args.harness,
         local_timeout_s=local_timeout_s,
+        hosted_retry_s=hosted_retry_s,
         session_inputs=session_inputs,
     )
     if background:
