@@ -199,6 +199,50 @@ def test_oversleep_slow_read_and_tiny_budget_never_exceed_deadline(monkeypatch: 
     assert res["layer"] == "api_error" and res["category"] == "timeout"
 
 
+def test_real_http_response_truncated_body_retries_and_slow_trickle_obeys_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_sleep = time.sleep
+
+    class _Stream(io.RawIOBase):
+        def __init__(self, body_chunks: list[bytes], content_length: int, delay_s: float = 0.0) -> None:
+            header = f"HTTP/1.1 200 OK\r\nContent-Length: {content_length}\r\n\r\n".encode()
+            self._parts = iter([header, *body_chunks])
+            self._delay = delay_s
+
+        def readable(self) -> bool:
+            return True
+
+        def readinto(self, b: bytearray) -> int:
+            data = next(self._parts, b"")
+            if self._delay and len(data) == 1:
+                real_sleep(self._delay)
+            b[: len(data)] = data
+            return len(data)
+
+        def makefile(self, *args: object) -> io.BufferedReader:
+            return io.BufferedReader(self)
+
+    # 1. Premature EOF on a real HTTPResponse with missing Content-Length bytes must retry and recover.
+    truncated = http.client.HTTPResponse(_Stream([b'{"cho'], content_length=12))
+    truncated.begin()
+    monkeypatch.setattr(hook, "_HOSTED_RETRY_BASE_DELAY_S", 0.01)
+    monkeypatch.setattr(hook.time, "sleep", lambda _: None)
+    with patch("urllib.request.urlopen", side_effect=[truncated, _ok_resp()]) as send:
+        res = hook.evaluate_tool_call(CALL, backend="api", api_key="k", hosted_retry_s=5.0)
+    assert res["layer"] == "api" and send.call_count == 2
+
+    # 2. Slow byte-by-byte trickle must abort promptly after the deadline via read1(), not wait for all bytes.
+    trickle = http.client.HTTPResponse(_Stream([b"x"] * 20, content_length=20, delay_s=0.02))
+    trickle.begin()
+    t0 = time.monotonic()
+    with patch("urllib.request.urlopen", return_value=trickle):
+        res = hook.evaluate_tool_call(CALL, backend="api", api_key="k", hosted_retry_s=0.06)
+    elapsed = time.monotonic() - t0
+    assert res["layer"] == "api_error" and res["category"] == "timeout"
+    assert elapsed < 0.15  # aborts right after 60 ms instead of waiting 400 ms for all 20 bytes
+
+
 def test_both_mode_clamps_and_skips_hosted_when_hook_budget_exhausted_and_closes_local_err(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -427,6 +471,12 @@ def test_status_verdict_classification_for_skips_unreadable_partial_and_missing_
 
     # Cascade hosted failure (synthetic escalation, no retained local verdict): 0% usable verdicts
     audit.write_text(json.dumps({"ts": now - 10, "layer": "layer2_api_error", "error": "http_502", "category": "backend_unavailable", "layer1_probs": {"allow": 0.4, "block": 0.0, "escalate": 0.6}, "p_block": 0.0, "p_escalate": 1.0}) + "\n")
+    st = cli.guard_status(home=tmp_path, now=now)
+    assert st["window_calls"] == 1 and st["window_calls_failed"] == 1
+    assert st["window_verdict_share"] == 0.0 and st["last_verdict_at"] is None
+
+    # Malformed legacy row with empty layer1_probs must NOT pass None == None as a retained verdict
+    audit.write_text(json.dumps({"ts": now - 10, "layer": "layer2_api_error", "layer1_probs": {}}) + "\n")
     st = cli.guard_status(home=tmp_path, now=now)
     assert st["window_calls"] == 1 and st["window_calls_failed"] == 1
     assert st["window_verdict_share"] == 0.0 and st["last_verdict_at"] is None

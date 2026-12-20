@@ -306,6 +306,41 @@ def _close_http_error(exc: BaseException) -> None:
             pass
 
 
+def _set_response_timeout(resp: Any, timeout_s: float) -> None:
+    raw = getattr(getattr(resp, "fp", None), "raw", None)
+    sock = getattr(raw, "_sock", None)
+    if sock is not None and hasattr(sock, "settimeout"):
+        try:
+            sock.settimeout(timeout_s)
+        except OSError:
+            pass
+
+
+def _read_response_with_deadline(resp: Any, deadline: float) -> bytes:
+    """Read an HTTP response using single-read chunks so slow streams and truncated bodies obey the deadline."""
+    read_chunk = getattr(resp, "read1", resp.read)
+    chunks: list[bytes] = []
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("hosted retry budget exhausted")
+        _set_response_timeout(resp, remaining)
+        chunk = read_chunk(65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        if time.monotonic() > deadline:
+            raise TimeoutError("hosted retry budget exhausted")
+    raw_body = b"".join(chunks)
+    if time.monotonic() > deadline:
+        raise TimeoutError("hosted retry budget exhausted")
+    # HTTPResponse.read(amt)/read1(amt) can return EOF early without raising IncompleteRead.
+    expected_remaining = getattr(resp, "length", None)
+    if isinstance(expected_remaining, int) and expected_remaining > 0:
+        raise http.client.IncompleteRead(raw_body, expected_remaining)
+    return raw_body
+
+
 def _score_openai_compat(
     endpoint: str,
     model_name: str,
@@ -362,17 +397,7 @@ def _score_openai_compat(
             req_timeout = timeout_s
         try:
             with urllib.request.urlopen(req, timeout=req_timeout) as resp:
-                if can_retry:
-                    chunks: list[bytes] = []
-                    while chunk := resp.read(65536):
-                        chunks.append(chunk)
-                        if time.monotonic() > deadline:
-                            raise TimeoutError("hosted retry budget exhausted")
-                    if time.monotonic() > deadline:
-                        raise TimeoutError("hosted retry budget exhausted")
-                    raw_body = b"".join(chunks)
-                else:
-                    raw_body = resp.read()
+                raw_body = _read_response_with_deadline(resp, deadline) if can_retry else resp.read()
                 data = json.loads(raw_body)
             break
         except _BACKEND_ERRORS as exc:

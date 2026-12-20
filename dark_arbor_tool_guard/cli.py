@@ -177,6 +177,16 @@ def _normalize_error_label(row: dict[str, Any]) -> str:
     return "unknown"
 
 
+def _finite_prob(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        f = float(val)
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) and 0.0 <= f <= 1.0 else None
+
+
 def _has_retained_local_verdict(row: dict[str, Any], unreadable: set[str]) -> bool:
     if "local" in unreadable:
         return False
@@ -185,12 +195,11 @@ def _has_retained_local_verdict(row: dict[str, Any], unreadable: set[str]) -> bo
     # Legacy rows written before retained_local_verdict: distinguish `both` retained local decision
     # from `cascade` synthetic escalation (`category` in failure causes, `p_escalate == 1.0`).
     l1 = row.get("layer1_probs")
-    return (
-        isinstance(l1, dict)
-        and row.get("category") not in ("timeout", "backend_unavailable", "not_sent")
-        and row.get("p_block") == l1.get("block")
-        and row.get("p_escalate") == l1.get("escalate")
-    )
+    if not isinstance(l1, dict) or row.get("category") in ("timeout", "backend_unavailable", "not_sent"):
+        return False
+    rb, re_ = _finite_prob(row.get("p_block")), _finite_prob(row.get("p_escalate"))
+    lb, le = _finite_prob(l1.get("block")), _finite_prob(l1.get("escalate"))
+    return rb is not None and re_ is not None and rb == lb and re_ == le
 
 
 def _classify_audit_row(row: dict[str, Any]) -> tuple[bool, bool, bool]:
