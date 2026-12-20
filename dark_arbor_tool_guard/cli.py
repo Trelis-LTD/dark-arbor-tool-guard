@@ -29,7 +29,8 @@ from typing import Any
 from dark_arbor_tool_guard import export as guard_export
 from dark_arbor_tool_guard import health_report
 from dark_arbor_tool_guard import server
-from dark_arbor_tool_guard.hook import ANTIGRAVITY_HOOK_NAME, BACKENDS, HARNESSES, _state_path, hook_config, hosted_api_key, main as hook_main
+from dark_arbor_tool_guard.hook import ANTIGRAVITY_HOOK_NAME, BACKENDS, HARNESSES, _state_path, hook_config, main as hook_main
+from dark_arbor_tool_guard.hosted_key import hosted_api_key
 from dark_arbor_tool_guard.mcp_proxy import MCPGuardProxy
 
 MARKER = "dark_arbor_tool_guard.hook"
@@ -465,13 +466,16 @@ def main(argv: list[str] | None = None) -> int:
             cmd = cmd[1:]
         if not cmd:
             ap.error("mcp-proxy requires a server command after `--`")
-        proxy = MCPGuardProxy(
-            server_name=args.server_name,
-            command=cmd,
-            backend=args.backend,
-            mode=args.mode,
-            model=args.model,
-        )
+        try:
+            proxy = MCPGuardProxy(
+                server_name=args.server_name,
+                command=cmd,
+                backend=args.backend,
+                mode=args.mode,
+                model=args.model,
+            )
+        except ValueError as exc:
+            ap.exit(1, f"error: {exc}\n")
         return proxy.run()
     if args.cmd == "status":
         print(json.dumps(guard_status(), indent=2, sort_keys=True))
