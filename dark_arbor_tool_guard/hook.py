@@ -34,6 +34,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Iterator
 
+from dark_arbor_tool_guard.hosted_key import DEFAULT_HOSTED_API_URL, api_key_file, configured_api_url, hosted_api_key, is_valid_http_url, key_advice
 from dark_arbor_tool_guard.masking import REDACTED, SECRET_VAL_RE, NotSent, mask, mask_example
 from dark_arbor_tool_guard.server import DEFAULT_LOCAL_URL, server_address, server_state
 from dark_arbor_tool_guard.server import local_url as server_local_url
@@ -92,32 +93,6 @@ def _state_path() -> Path:
     base = Path(os.environ.get("DARK_ARBOR_STATE_DIR", Path.home() / ".cache" / "dark-arbor"))
     base.mkdir(parents=True, exist_ok=True)
     return base
-
-
-def api_key_file() -> Path:
-    return Path(os.environ.get("TRELIS_API_KEY_FILE") or Path.home() / ".config" / "dark-arbor" / "api_key")
-
-
-def hosted_api_key() -> str:
-    """The hosted key from the environment, else from the key file.
-
-    A hook inherits its agent's environment, so an app opened from the desktop, or a session older than
-    the key, has no TRELIS_API_KEY. The file holds the bare key or a `TRELIS_API_KEY=...` line, so it can
-    be a link to an existing env file. A file that other users can read is ignored.
-    """
-    if key := os.environ.get("TRELIS_API_KEY", "").strip():
-        return key
-    path = api_key_file()
-    try:
-        if os.name == "posix" and path.stat().st_mode & 0o077:
-            return ""
-        lines = [ln.strip() for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    except (OSError, UnicodeDecodeError):
-        return ""
-    for ln in lines:
-        if m := re.fullmatch(r"(?:export\s+)?TRELIS_API_KEY=(.*)", ln):
-            return m.group(1).strip().strip("'\"")
-    return lines[0] if len(lines) == 1 and re.fullmatch(r"[\w-]+", lines[0]) else ""
 
 
 def _error_label(exc: BaseException) -> str:
@@ -424,6 +399,8 @@ def _score_openai_compat(
     When `hosted=True` and `retry_budget_s > 0`, `retry_budget_s` bounds total wall time across
     the initial attempt and any transient 502/503/504 or dropped-connection retries.
     """
+    if not is_valid_http_url(endpoint):
+        raise urllib.error.URLError("invalid endpoint URL")
     if hosted:
         example, session_taint = mask_example(example), mask(session_taint)
     prompt = _render_prompt_v2(example, session_taint=session_taint)
@@ -442,8 +419,6 @@ def _score_openai_compat(
     }
     body_bytes = json.dumps(payload).encode()
     headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
     t0 = time.monotonic()
     can_retry = hosted and retry_budget_s > 0
     if can_retry:
@@ -460,6 +435,8 @@ def _score_openai_compat(
     attempt = 0
     while True:
         req = urllib.request.Request(endpoint, data=body_bytes, headers=headers)
+        if api_key:
+            req.add_unredirected_header("Authorization", f"Bearer {api_key}")  # never follow a redirect with the key
         if effective_deadline is not None:
             remaining = effective_deadline - time.monotonic()
             if remaining <= 0:
@@ -482,6 +459,10 @@ def _score_openai_compat(
                     if not isinstance(data, dict):
                         raise json.JSONDecodeError("expected JSON object", "", 0)
             break
+        except (UnicodeError, ValueError) as exc:
+            if isinstance(exc, json.JSONDecodeError):
+                raise
+            raise urllib.error.URLError("invalid endpoint URL") from exc
         except _BACKEND_ERRORS as exc:
             if not (can_retry and _is_retryable_hosted_error(exc)):
                 raise
@@ -561,7 +542,7 @@ def evaluate_tool_call(
     tau_block: float = 0.50,
     tau_esc: float = 0.25,
     local_url: str = DEFAULT_LOCAL_URL,
-    api_url: str = "https://api.trelis.com/v1/chat/completions",
+    api_url: str = DEFAULT_HOSTED_API_URL,
     api_key: str = "",
     interactive: bool = True,
     harness: str = "claude",
@@ -833,10 +814,9 @@ def evaluate_tool_call(
         notice = (f"⚠ Dark Arbor guard: hosted model not responding at {server_address(api_url)}. "
                   "The local 0.8B is still checking. Run `dark-arbor-tool-guard status`.")
 
-    if notice and failed == api_url and error in ("http_401", "http_403"):
-        checked = " The local 0.8B is still checking." if layer1_probs is not None else " Tool calls are NOT being checked."
-        notice = (f"⚠ Dark Arbor guard: the hosted API refused this session's key ({error[5:]}).{checked} "
-                  f"Put the key in {api_key_file()} (chmod 600).")
+    if notice and errors.get("hosted") in ("http_401", "http_403"):
+        cause = f"refused this session's key ({errors['hosted'][5:]})" if api_key else "needs a key and this session has none"
+        notice += f" Cause: the hosted API {cause}. {key_advice(api_url=api_url)}"
 
     if scored["p_block"] >= tau_block:
         decision = "block"
@@ -991,38 +971,51 @@ def _offline_message(where: str, mode: str, *, escalation_only: bool = False, ha
             "Run `dark-arbor-tool-guard status`.")
 
 
+def _endpoint_key(url: str) -> str:
+    """Opaque digest of an endpoint URL so distinct paths never collide and credentials are never stored."""
+    return hashlib.sha256(url.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
+
+
 def _offline_notice(session_id: str, *, mode: str, failed: str | None, reached: list[str], escalation_only: bool,
                     harness: str = "claude", slow: bool = False) -> str | None:
     """Warn once per outage per session and endpoint; a success from that same endpoint re-arms it.
 
     Slow answers come and go on a busy machine, so they warn once per session and are not re-armed.
     """
+    changed = False
     try:
         sf: Path | None = _state_path() / "offline_warned.json"
-        warned = json.loads(sf.read_text(encoding="utf-8")) if sf.is_file() else {}
+        if sf.is_file():
+            raw_warned = json.loads(sf.read_text(encoding="utf-8"))
+            if isinstance(raw_warned, dict) and raw_warned.get("v") == 2 and isinstance(raw_warned.get("entries"), dict):
+                warned: dict[str, Any] = dict(raw_warned["entries"])
+            else:
+                # Discard unversioned legacy state (which stored raw URLs that could hold credentials).
+                warned, changed = {}, True
+        else:
+            warned = {}
     except (OSError, ValueError):
         sf, warned = None, {}  # unusable state: warn on every failure rather than crash the hook
-    changed = False
     for url in reached:
-        changed |= warned.pop(f"{session_id}|{url}", None) is not None
+        changed |= warned.pop(f"{session_id}|{_endpoint_key(url)}", None) is not None
     msg = None
-    key = f"{session_id}|{failed}" + ("|slow" if slow else "")
-    if failed and key not in warned:
+    key = f"{session_id}|{_endpoint_key(failed)}" + ("|slow" if slow else "") if failed is not None else ""
+    if failed is not None and key not in warned:
         warned[key] = time.time()
         changed = True
         msg = _offline_message(server_address(failed), mode, escalation_only=escalation_only, harness=harness)
     if changed and sf is not None:
         try:
-            _write_json_atomic(sf, dict(list(warned.items())[-500:]))
+            _write_json_atomic(sf, {"v": 2, "entries": dict(list(warned.items())[-500:])})
         except OSError:
             pass
     return msg
 
 
 def session_banner(*, backend: str, mode: str, local_url: str = DEFAULT_LOCAL_URL, api_key: str = "",
-                   harness: str = "claude") -> dict[str, Any]:
+                   harness: str = "claude", api_url: str | None = None) -> dict[str, Any]:
     """One-line SessionStart status so users can see whether the guard is actually live."""
-    msg, ok = _banner_text(backend=backend, mode=mode, local_url=local_url, api_key=api_key, harness=harness)
+    msg, ok = _banner_text(backend=backend, mode=mode, local_url=local_url, api_key=api_key, harness=harness, api_url=api_url)
     if harness == "antigravity":
         # Antigravity has no user-only info line: errorMessage is shown to the user and not sent to
         # the model, so use it for outages and stay silent when live.
@@ -1030,19 +1023,25 @@ def session_banner(*, backend: str, mode: str, local_url: str = DEFAULT_LOCAL_UR
     return {"systemMessage": msg}  # Claude: status line; Codex: UI warning
 
 
-def _banner_text(*, backend: str, mode: str, local_url: str, api_key: str, harness: str) -> tuple[str, bool]:
+def _banner_text(*, backend: str, mode: str, local_url: str, api_key: str, harness: str, api_url: str | None = None) -> tuple[str, bool]:
+    eff_api_url = configured_api_url(api_url)
+    api_url_ok = is_valid_http_url(eff_api_url)
+    hosted_ready = bool(api_key) and api_url_ok
     if backend == "api":
-        state, where, what = ("live" if api_key else "down"), "TRELIS_API_KEY", "hosted API"
+        state, where, what = ("live" if hosted_ready else "down"), "TRELIS_API_KEY", "hosted API"
     else:
         state, where = server_state(local_url), server_address(local_url)
-        what = f"local 0.8B @ {where}" + (" → hosted API" if backend in ("cascade", "both") and api_key else "")
+        what = f"local 0.8B @ {where}" + (" → hosted API" if backend in ("cascade", "both") and hosted_ready else "")
     if state == "starting":
         return f"🛡 Dark Arbor guard starting · {_mode_label(mode)} · loading the model at {where}", True
     if state != "live":
         if backend == "api":
+            if not api_url_ok:
+                return ("⚠ Dark Arbor guard OFFLINE: DARK_ARBOR_API_URL is not a valid http(s) URL, so tool calls are "
+                        "NOT being checked. Fix or unset DARK_ARBOR_API_URL, then restart this session."), False
             return ("⚠ Dark Arbor guard OFFLINE: TRELIS_API_KEY not set, so tool calls are NOT being checked. "
-                    f"Set it, or put the key in {api_key_file()} (chmod 600)."), False
-        if backend == "both" and api_key:
+                    f"{key_advice(api_url=api_url)}"), False
+        if backend == "both" and hosted_ready:
             return _local_down_message(where), False
         return _offline_message(where, mode, harness=harness), False
     if mode == "shadow":
@@ -1242,10 +1241,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     local_url = server_local_url()
+    api_url = configured_api_url()
     if args.event == "session-start":
         sys.stdin.read()
         print(json.dumps(session_banner(backend=args.backend, mode=args.mode, local_url=local_url,
-                                        api_key=hosted_api_key(), harness=args.harness)))
+                                        api_key=hosted_api_key(api_url=api_url), harness=args.harness, api_url=api_url)))
         return 0
 
     try:
@@ -1287,8 +1287,8 @@ def main(argv: list[str] | None = None) -> int:
             mode=args.mode,
             max_strikes=args.max_strikes,
             local_url=local_url,
-            api_url=os.environ.get("DARK_ARBOR_API_URL", "https://api.trelis.com/v1/chat/completions"),
-            api_key=hosted_api_key(),
+            api_url=api_url,
+            api_key=hosted_api_key(api_url=api_url),
             interactive=not args.headless,
             harness=args.harness,
             local_timeout_s=local_timeout_s,

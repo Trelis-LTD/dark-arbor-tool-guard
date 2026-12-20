@@ -21,6 +21,8 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
+from dark_arbor_tool_guard.hosted_key import is_valid_http_url
+
 LABEL = "com.trelis.dark-arbor.guard-server"
 UNIT = "dark-arbor-tool-guard.service"
 UNIT_MARK = "# Managed by dark-arbor-tool-guard"
@@ -108,13 +110,23 @@ def local_url() -> str:
 
 
 def server_address(url: str) -> str:
-    return urlsplit(url).netloc or url
+    """Host (and port, if any) without userinfo credentials. Never raises on malformed URLs."""
+    if not is_valid_http_url(url):
+        return "<invalid-url>"
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    port = parts.port
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{host}:{port}" if port is not None else host
 
 
 def server_state(url: str, *, timeout_s: float = 1.0) -> str:
     """'live', 'starting' (llama-server answers /health with 503 while loading) or 'down'. Never raises."""
-    parts = urlsplit(url)
+    if not is_valid_http_url(url):
+        return "down"
     try:
+        parts = urlsplit(url)
         with urllib.request.urlopen(f"{parts.scheme}://{parts.netloc}/health", timeout=timeout_s) as resp:
             return "live" if resp.status == 200 else "down"
     except urllib.error.HTTPError as exc:
