@@ -243,48 +243,89 @@ def test_real_http_response_truncated_body_retries_and_slow_trickle_obeys_deadli
     assert elapsed < 0.15  # aborts right after 60 ms instead of waiting 400 ms for all 20 bytes
 
 
-def test_both_mode_clamps_and_skips_hosted_when_hook_budget_exhausted_and_closes_local_err(
+def test_both_mode_runs_hosted_first_clamps_local_and_closes_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_now = [10.0]
     seen_retry_budgets: list[float] = []
+    seen_local_timeouts: list[float] = []
 
     def fake_score(url, model, ex, **kw):
-        if not kw.get("hosted"):
-            fake_now[0] += 70.0  # leaves 10 s before 10 s audit headroom (90 - 10 - 70 = 10)
-            return {"raw": "allow: ok", "decision": "allow", "category": "ok", "p_allow": 1.0, "p_block": 0.0, "p_escalate": 0.0, "latency_ms": 70_000.0}
-        seen_retry_budgets.append(kw["retry_budget_s"])
+        if kw.get("hosted"):
+            seen_retry_budgets.append(kw["retry_budget_s"])
+            fake_now[0] += 28.0  # leaves 82 s before 10 s audit headroom (120 - 10 - 28 = 82)
+            return {"raw": "allow: ok", "decision": "allow", "category": "ok", "p_allow": 1.0, "p_block": 0.0, "p_escalate": 0.0, "latency_ms": 28_000.0}
+        seen_local_timeouts.append(kw["timeout_s"])
         return {"raw": "allow: ok", "decision": "allow", "category": "ok", "p_allow": 1.0, "p_block": 0.0, "p_escalate": 0.0, "latency_ms": 50.0}
 
     monkeypatch.setattr(hook.time, "monotonic", lambda: fake_now[0])
     with patch.object(hook, "_score_openai_compat", side_effect=fake_score):
-        hook.evaluate_tool_call(CALL, backend="both", api_key="k", hosted_retry_s=30.0)
-    assert seen_retry_budgets == [10.0]
+        hook.evaluate_tool_call(CALL, backend="both", api_key="k", local_timeout_s=90.0, hosted_retry_s=30.0)
+    assert seen_retry_budgets == [30.0]
+    assert seen_local_timeouts == [82.0]
 
-    # When local took 85 s (> 90 - 10), hosted is skipped cleanly and local verdict is retained.
+    # When hosted took 112 s (> 120 - 10), local is skipped cleanly and the hosted verdict is kept.
     fake_now[0] = 10.0
-    hosted_called = False
+    local_called = False
 
     def exhausted_score(url, model, ex, **kw):
-        nonlocal hosted_called
-        if not kw.get("hosted"):
-            fake_now[0] += 85.0
-            return {"raw": "allow: ok", "decision": "allow", "category": "ok", "p_allow": 1.0, "p_block": 0.0, "p_escalate": 0.0, "latency_ms": 85_000.0}
-        hosted_called = True
-        raise AssertionError("hosted should not be called after hook budget exhaustion")
+        nonlocal local_called
+        if kw.get("hosted"):
+            fake_now[0] += 112.0
+            return {"raw": "allow: ok", "decision": "allow", "category": "ok", "p_allow": 1.0, "p_block": 0.0, "p_escalate": 0.0, "latency_ms": 112_000.0}
+        local_called = True
+        raise AssertionError("local should not be called after hook budget exhaustion")
 
     with patch.object(hook, "_score_openai_compat", side_effect=exhausted_score):
-        res = hook.evaluate_tool_call(CALL, backend="both", api_key="k", hosted_retry_s=30.0)
-    assert not hosted_called
-    assert res["shadow_decision"] == "allow" and res["layer"] == "layer2_api_error"
+        res = hook.evaluate_tool_call(CALL, backend="both", api_key="k", local_timeout_s=90.0, hosted_retry_s=30.0)
+    assert not local_called
+    assert res["shadow_decision"] == "allow" and res["layer"] == "layer2_api_local_error"
     row = json.loads((tmp_path / "audit.jsonl").read_text().splitlines()[-1])
-    assert row["retained_local_verdict"] is True and row["errors"] == {"hosted": "TimeoutError"}
+    assert row["layer2_probs"] is not None and row["layer1_probs"] is None and row["errors"] == {"local": "TimeoutError"}
 
-    # Local HTTPError consumed in `both` mode fallback must be closed before continuing to hosted.
+    # Budget exhaustion after hosted FAILURE (even with retries=0) also skips local cleanly.
+    fake_now[0] = 10.0
+    local_called = False
+
+    def hosted_fail_exhausted(url, model, ex, **kw):
+        nonlocal local_called
+        if kw.get("hosted"):
+            fake_now[0] += 115.0
+            raise ConnectionResetError("reset")
+        local_called = True
+        raise AssertionError("local should not be called after hook budget exhaustion")
+
+    with patch.object(hook, "_score_openai_compat", side_effect=hosted_fail_exhausted):
+        res = hook.evaluate_tool_call(CALL, backend="both", api_key="k", local_timeout_s=90.0, hosted_retry_s=0.0, hook_budget_s=120.0)
+    assert not local_called and res["layer"] == "layer2_api_error"
+    row = json.loads((tmp_path / "audit.jsonl").read_text().splitlines()[-1])
+    assert row["errors"] == {"hosted": "ConnectionResetError", "local": "TimeoutError"}
+
+    # Cascade mode still clamps hosted retry budget after local waits.
+    fake_now[0] = 10.0
+    cascade_budgets: list[float] = []
+
+    def cascade_score(url, model, ex, **kw):
+        if not kw.get("hosted"):
+            fake_now[0] += 100.0  # leaves 10 s before 10 s audit headroom (120 - 10 - 100 = 10)
+            return {"raw": "escalate: unsure", "decision": "escalate", "category": "unsure", "p_allow": 0.2, "p_block": 0.0, "p_escalate": 0.8, "latency_ms": 100_000.0}
+        cascade_budgets.append(kw["retry_budget_s"])
+        return {"raw": "allow: ok", "decision": "allow", "category": "ok", "p_allow": 1.0, "p_block": 0.0, "p_escalate": 0.0, "latency_ms": 50.0}
+
+    with patch.object(hook, "_score_openai_compat", side_effect=cascade_score):
+        hook.evaluate_tool_call(CALL, backend="cascade", api_key="k", hosted_retry_s=30.0)
+    assert cascade_budgets == [10.0]
+
+    # HTTPErrors consumed in `both` mode fallback (either hosted or local) must be closed.
     local_err = _http_err(500)
-    with patch("urllib.request.urlopen", side_effect=[local_err, _ok_resp()]):
+    with patch("urllib.request.urlopen", side_effect=[_ok_resp(), local_err]):
         res = hook.evaluate_tool_call(CALL, backend="both", api_key="k", hosted_retry_s=0.0)
     assert local_err.closed and res["layer"] == "layer2_api_local_error"
+
+    hosted_err = _http_err(500)
+    with patch("urllib.request.urlopen", side_effect=[hosted_err, _ok_resp()]):
+        res = hook.evaluate_tool_call(CALL, backend="both", api_key="k", hosted_retry_s=0.0)
+    assert hosted_err.closed and res["layer"] == "layer2_api_error"
 
 
 def test_main_and_hook_config_enable_retry_only_for_background_shadow(monkeypatch: pytest.MonkeyPatch) -> None:

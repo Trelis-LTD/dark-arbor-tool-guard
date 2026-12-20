@@ -56,13 +56,14 @@ def test_an_answer_without_a_decision_is_logged_as_unreadable(
 
 
 def test_each_model_is_logged_on_its_own(tmp_path: Path) -> None:
-    assert _row(tmp_path, _reply(""), _reply(GOOD), backend="both")["unreadable"] == ["local"]
-    assert _row(tmp_path, _reply(GOOD), _reply(""), backend="both")["unreadable"] == ["hosted"]
+    # In `both` mode, hosted is queried first and local second; `unreadable` keeps canonical order.
+    assert _row(tmp_path, _reply(GOOD), _reply(""), backend="both")["unreadable"] == ["local"]
+    assert _row(tmp_path, _reply(""), _reply(GOOD), backend="both")["unreadable"] == ["hosted"]
     assert _row(tmp_path, _reply(""), _reply(""), backend="both")["unreadable"] == ["local", "hosted"]
 
 
 def test_a_failed_model_is_not_an_unreadable_one(tmp_path: Path) -> None:
-    row = _row(tmp_path, _reply(""), ConnectionRefusedError(), backend="both")
+    row = _row(tmp_path, ConnectionRefusedError(), _reply(""), backend="both")
     assert row["unreadable"] == ["local"] and row["errors"] == {"hosted": "ConnectionRefusedError"}
 
 
@@ -70,7 +71,7 @@ def test_local_and_cascade(tmp_path: Path) -> None:
     assert _row(tmp_path, _reply(""), backend="local")["unreadable"] == ["local"]
     row = _row(tmp_path, _reply(""), _reply(GOOD), backend="cascade")  # unreadable counts as risky, so hosted is asked
     assert row["unreadable"] == ["local"] and row["layer"] == "layer2_api" and row["decision"] == "allow"
-    row = _row(tmp_path, ConnectionRefusedError(), _reply(""), backend="both")
+    row = _row(tmp_path, _reply(""), ConnectionRefusedError(), backend="both")
     assert row["unreadable"] == ["hosted"] and row["errors"] == {"local": "ConnectionRefusedError"}
 
 

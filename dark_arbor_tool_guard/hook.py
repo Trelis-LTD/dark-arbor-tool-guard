@@ -14,6 +14,7 @@ Includes:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import http.client
 import json
@@ -26,11 +27,12 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from dark_arbor_tool_guard.masking import REDACTED, SECRET_VAL_RE, NotSent, mask, mask_example
 from dark_arbor_tool_guard.server import DEFAULT_LOCAL_URL, server_address, server_state
@@ -68,7 +70,7 @@ BACKENDS = ("api", "local", "cascade", "both")
 _BACKEND_ERRORS = (OSError, http.client.HTTPException, json.JSONDecodeError)  # URLError and TimeoutError are OSErrors
 MODEL_TIMEOUT_S = 8.0
 # Only for a hook the agent does not wait for: the local server takes one call at a time, so bursts queue.
-BACKGROUND_LOCAL_TIMEOUT_S = 25.0
+BACKGROUND_LOCAL_TIMEOUT_S = 90.0
 # Background logging-only hooks retry transient hosted 502/503/504 and dropped connections across gateway deploys.
 BACKGROUND_HOSTED_RETRY_S = 30.0
 _HOSTED_RETRY_BASE_DELAY_S = 1.0
@@ -77,7 +79,7 @@ _HOSTED_RETRY_MIN_REMAINING_S = 1.0
 _BACKGROUND_AUDIT_HEADROOM_S = 10.0
 _RETRYABLE_HTTP_CODES = frozenset({502, 503, 504})
 _DROPPED_CONN_ERRORS = (http.client.RemoteDisconnected, http.client.IncompleteRead, ConnectionResetError, BrokenPipeError)
-BACKGROUND_HOOK_TIMEOUT_S = 90  # a timeout covers one read, so a stalled answer can take it twice: 2 x (25 s + 8 s) + startup
+BACKGROUND_HOOK_TIMEOUT_S = 120  # hosted call (or retries) + queued local call + audit headroom; a kill drops the audit row
 HOOK_TIMEOUT_S = 30  # cascade worst case is two 8 s model calls; a harness kill fails open. Codex default: 600 s
 
 READONLY_TOOLS = frozenset({
@@ -316,24 +318,84 @@ def _set_response_timeout(resp: Any, timeout_s: float) -> None:
             pass
 
 
-def _read_response_with_deadline(resp: Any, deadline: float) -> bytes:
+@contextlib.contextmanager
+def _wall_clock_deadline(deadline: float | None, *, label: str) -> Iterator[None]:
+    """Enforce an absolute wall-clock deadline across DNS, connect, TLS, headers, and body reads on POSIX main thread."""
+    if (
+        deadline is None
+        or not hasattr(signal, "setitimer")
+        or not hasattr(signal, "SIGALRM")
+        or threading.current_thread() is not threading.main_thread()
+    ):
+        yield
+        return
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError(label)
+
+    started = time.monotonic()
+    prev_rem, prev_interval = signal.getitimer(signal.ITIMER_REAL)
+    outer_due: float | None = started + prev_rem if prev_rem > 0 else None
+    prev_handler = signal.getsignal(signal.SIGALRM)
+
+    def _on_alarm(signum: int, frame: Any) -> None:
+        nonlocal outer_due
+        now = time.monotonic()
+        if outer_due is not None and now >= outer_due - 0.001:
+            outer_due = now + prev_interval if prev_interval > 0 else None
+            if callable(prev_handler):
+                prev_handler(signum, frame)
+        now = time.monotonic()
+        if now >= deadline - 0.001:
+            raise TimeoutError(label)
+        next_due = min(deadline, outer_due) if outer_due is not None else deadline
+        signal.setitimer(signal.ITIMER_REAL, max(0.001, next_due - now))
+
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, _on_alarm)
+        first_due = min(deadline, outer_due) if outer_due is not None else deadline
+        signal.setitimer(signal.ITIMER_REAL, max(0.001, first_due - time.monotonic()))
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, prev_handler)
+        if outer_due is not None:
+            left = outer_due - time.monotonic()
+            if left > 0:
+                signal.setitimer(signal.ITIMER_REAL, max(0.001, left), prev_interval)
+            elif prev_interval > 0:
+                signal.setitimer(signal.ITIMER_REAL, prev_interval, prev_interval)
+
+
+def _read_response_with_deadline(resp: Any, deadline: float, *, label: str = "hosted retry budget exhausted") -> bytes:
     """Read an HTTP response using single-read chunks so slow streams and truncated bodies obey the deadline."""
-    read_chunk = getattr(resp, "read1", resp.read)
+    has_read1 = hasattr(resp, "read1")
+    read_chunk = resp.read1 if has_read1 else resp.read
     chunks: list[bytes] = []
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError("hosted retry budget exhausted")
+            raise TimeoutError(label)
         _set_response_timeout(resp, remaining)
-        chunk = read_chunk(65536)
+        if has_read1:
+            chunk = read_chunk(65536)
+        else:
+            try:
+                chunk = read_chunk(65536)
+            except TypeError:
+                chunk = read_chunk()
+                if chunk:
+                    chunks.append(chunk)
+                break
         if not chunk:
             break
         chunks.append(chunk)
         if time.monotonic() > deadline:
-            raise TimeoutError("hosted retry budget exhausted")
+            raise TimeoutError(label)
     raw_body = b"".join(chunks)
     if time.monotonic() > deadline:
-        raise TimeoutError("hosted retry budget exhausted")
+        raise TimeoutError(label)
     # HTTPResponse.read(amt)/read1(amt) can return EOF early without raising IncompleteRead.
     expected_remaining = getattr(resp, "length", None)
     if isinstance(expected_remaining, int) and expected_remaining > 0:
@@ -353,6 +415,7 @@ def _score_openai_compat(
     session_taint: dict[str, Any] | None = None,
     hosted: bool = False,
     retry_budget_s: float = 0.0,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Query a local llama-server or hosted OpenAI-compatible endpoint for calibrated probs.
 
@@ -383,27 +446,47 @@ def _score_openai_compat(
         headers["Authorization"] = f"Bearer {api_key}"
     t0 = time.monotonic()
     can_retry = hosted and retry_budget_s > 0
-    deadline = t0 + retry_budget_s if can_retry else t0
+    if can_retry:
+        effective_deadline: float | None = t0 + retry_budget_s
+        if deadline is not None:
+            effective_deadline = min(effective_deadline, deadline)
+    elif deadline is not None:
+        # Never widen a single non-retried call past its own timeout_s (e.g. hosted 8 s with retries=0).
+        effective_deadline = min(deadline, t0 + timeout_s)
+    else:
+        effective_deadline = None
+    deadline_label = "hosted retry budget exhausted" if can_retry else "background hook budget exhausted"
     min_remaining = min(_HOSTED_RETRY_MIN_REMAINING_S, retry_budget_s * 0.25) if can_retry else 0.0
     attempt = 0
     while True:
         req = urllib.request.Request(endpoint, data=body_bytes, headers=headers)
-        if can_retry:
-            remaining = deadline - time.monotonic()
+        if effective_deadline is not None:
+            remaining = effective_deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("hosted retry budget exhausted")
+                raise TimeoutError(deadline_label)
             req_timeout = min(timeout_s, remaining)
         else:
             req_timeout = timeout_s
         try:
-            with urllib.request.urlopen(req, timeout=req_timeout) as resp:
-                raw_body = _read_response_with_deadline(resp, deadline) if can_retry else resp.read()
-                data = json.loads(raw_body)
+            with _wall_clock_deadline(effective_deadline, label=deadline_label):
+                with urllib.request.urlopen(req, timeout=req_timeout) as resp:
+                    raw_body = (
+                        _read_response_with_deadline(resp, effective_deadline, label=deadline_label)
+                        if effective_deadline is not None
+                        else resp.read()
+                    )
+                    try:
+                        data = json.loads(raw_body)
+                    except UnicodeDecodeError as exc:
+                        raise json.JSONDecodeError("invalid UTF-8 response", "", 0) from exc
+                    if not isinstance(data, dict):
+                        raise json.JSONDecodeError("expected JSON object", "", 0)
             break
         except _BACKEND_ERRORS as exc:
             if not (can_retry and _is_retryable_hosted_error(exc)):
                 raise
-            remaining = deadline - time.monotonic()
+            assert effective_deadline is not None
+            remaining = effective_deadline - time.monotonic()
             base_delay = min(_HOSTED_RETRY_MAX_DELAY_S, _HOSTED_RETRY_BASE_DELAY_S * (2 ** attempt))
             delay = base_delay * random.uniform(0.5, 1.0)
             # Never clip sleep to the deadline (which would synchronize retries into a thundering herd).
@@ -411,18 +494,21 @@ def _score_openai_compat(
                 raise
             _close_http_error(exc)
             time.sleep(delay)
-            if deadline - time.monotonic() < min_remaining:
+            if effective_deadline - time.monotonic() < min_remaining:
                 raise
             attempt += 1
     ms = (time.monotonic() - t0) * 1000.0
-    choice = (data.get("choices") or [{}])[0]
-    message = choice.get("message") or {}
+    raw_choices = data.get("choices")
+    choice = raw_choices[0] if isinstance(raw_choices, list) and raw_choices and isinstance(raw_choices[0], dict) else {}
+    raw_message = choice.get("message")
+    message = raw_message if isinstance(raw_message, dict) else {}
     text = str(message.get("content") or "").strip()
     reasoning_text = str(message.get("reasoning_content") or message.get("reasoning") or "").strip()
 
     parsed_decision, parsed_category, micro_trace_tokens = _parse_guard_output(text, reasoning_text)
 
-    lp_content = (choice.get("logprobs") or {}).get("content") or []
+    raw_logprobs = choice.get("logprobs")
+    lp_content = raw_logprobs.get("content") if isinstance(raw_logprobs, dict) and isinstance(raw_logprobs.get("content"), list) else []
     probs = _extract_decision_slot_probs(lp_content)
     # The parsers are lenient, so also check that the model itself wrote a decision. One cut off after it still counts.
     readable = (parsed_decision is not None or probs is not None) and bool(
@@ -482,9 +568,11 @@ def evaluate_tool_call(
     extra_audit: dict[str, Any] | None = None,
     local_timeout_s: float = MODEL_TIMEOUT_S,
     hosted_retry_s: float = 0.0,
+    hook_budget_s: float | None = None,
     session_inputs: tuple[list[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a harness PreToolUse / BeforeTool payload and return a unified decision."""
+    t0 = time.monotonic()
     # Claude/Codex/Gemini send snake_case tool_name/tool_input/session_id; Antigravity sends
     # camelCase toolCall{name,args}, conversationId and lastUserInput.
     if backend == "both" and mode == "enforce":
@@ -537,16 +625,53 @@ def evaluate_tool_call(
             unreadable.append(model)
         return {"allow": answer["p_allow"], "block": answer["p_block"], "escalate": answer["p_escalate"]}
 
-    t0 = time.monotonic()
+    def fail_safe_scored(cause: str, exc: BaseException | None) -> dict[str, Any]:
+        return {
+            "raw": f"escalate: {cause} ({exc})",
+            "decision": "escalate",
+            "category": cause,
+            "micro_trace_tokens": 0,
+            "p_allow": 0.0,
+            "p_block": 0.0,
+            "p_escalate": 1.0,
+            "latency_ms": round((time.monotonic() - t0) * 1000.0, 2),
+        }
+
+    effective_hook_budget_s = (
+        hook_budget_s
+        if hook_budget_s is not None
+        else float(BACKGROUND_HOOK_TIMEOUT_S) if hosted_retry_s > 0 else None
+    )
+    if effective_hook_budget_s is not None:
+        audit_headroom_s = min(_BACKGROUND_AUDIT_HEADROOM_S, effective_hook_budget_s * 0.25)
+        hook_deadline: float | None = t0 + max(0.0, effective_hook_budget_s - audit_headroom_s)
+    else:
+        hook_deadline = None
+
+    def _local_budget() -> tuple[float, dict[str, Any]]:
+        if hook_deadline is None:
+            return local_timeout_s, {}
+        now = time.monotonic()
+        remaining = hook_deadline - now
+        if remaining <= 0:
+            raise TimeoutError("background hook budget exhausted")
+        eff = min(local_timeout_s, remaining)
+        return eff, {"deadline": min(hook_deadline, now + eff)}
+
+    def _hosted_deadline_kw() -> dict[str, Any]:
+        return {"deadline": hook_deadline} if hook_deadline is not None else {}
+
     try:
         if backend == "local":
+            eff_local_timeout, deadline_kw = _local_budget()
             scored = _score_openai_compat(
                 local_url,
                 active_local_model,
                 example,
-                timeout_s=local_timeout_s,
+                timeout_s=eff_local_timeout,
                 enable_thinking=local_thinking,
                 session_taint=session_taint,
+                **deadline_kw,
             )
             layer1_probs = probs_from("local", scored)
         elif backend == "api":
@@ -559,39 +684,110 @@ def evaluate_tool_call(
                 enable_thinking=api_thinking,
                 session_taint=session_taint,
                 retry_budget_s=hosted_retry_s,
+                **_hosted_deadline_kw(),
             )
             layer2_probs = probs_from("hosted", scored)
-        else:
-            # Cascade: 0.8B local first; only escalate uncertain/high-risk band to hosted API.
-            # Both: hosted scores every call, so misses by the 0.8B are visible too.
+        elif backend == "both" and api_key:
+            # Hosted is the verdict we trust: call it first so a queued local server never
+            # delays or starves hosted, then run local for comparison (or fallback if hosted failed).
+            hosted_scored: dict[str, Any] | None = None
+            hosted_not_sent = False
+            hosted_slow = False
+            hosted_exc: BaseException | None = None
+            current = api_url
+            layer = "layer2_api"
             try:
-                scored = _score_openai_compat(
+                hosted_scored = _score_openai_compat(
+                    api_url,
+                    active_api_model,
+                    example,
+                    api_key=api_key,
+                    hosted=True,
+                    enable_thinking=api_thinking,
+                    session_taint=session_taint,
+                    retry_budget_s=hosted_retry_s,
+                    **_hosted_deadline_kw(),
+                )
+            except _BACKEND_ERRORS as exc:
+                _close_http_error(exc)
+                hosted_exc = exc
+                hosted_not_sent = isinstance(exc, NotSent)
+                hosted_slow = False if hosted_not_sent else _timed_out(exc)
+                if not hosted_not_sent:
+                    error = errors["hosted"] = _error_label(exc)
+            else:
+                layer2_probs = probs_from("hosted", hosted_scored)
+                reached.append(api_url)
+                scored = hosted_scored
+
+            try:
+                effective_local_timeout_s, deadline_kw = _local_budget()
+                local_scored = _score_openai_compat(
                     local_url,
                     active_local_model,
                     example,
-                    timeout_s=local_timeout_s,
+                    timeout_s=effective_local_timeout_s,
                     enable_thinking=local_thinking,
                     session_taint=session_taint,
+                    **deadline_kw,
                 )
-            except _BACKEND_ERRORS as exc:
-                if backend != "both" or not api_key:
-                    raise
-                _close_http_error(exc)
-                error = errors["local"] = _error_label(exc)
-                local_failed, slow = True, _timed_out(exc)  # the hosted verdict is still worth having
+            except _BACKEND_ERRORS as local_exc:
+                _close_http_error(local_exc)
+                errors["local"] = _error_label(local_exc)
+                local_failed = True
+                if hosted_scored is not None:
+                    error = errors["local"]
+                    slow = _timed_out(local_exc)
+                elif hosted_not_sent:
+                    error = errors["local"]
+                    slow = _timed_out(local_exc)
+                    layer, failed = "layer1_local_error", local_url
+                    scored = fail_safe_scored("timeout" if slow else "backend_unavailable", local_exc)
+                else:
+                    slow = hosted_slow
+                    layer, failed = "layer2_api_error", api_url
+                    scored = fail_safe_scored("timeout" if slow else "backend_unavailable", hosted_exc)
             else:
-                layer = "layer1_local_0.8b"
-                layer1_probs = probs_from("local", scored)
+                layer1_probs = probs_from("local", local_scored)
                 reached.append(local_url)
-            if api_key and (backend == "both" or (scored["p_block"] + scored["p_escalate"]) >= tau_low_local):
+                if hosted_scored is None:
+                    scored = local_scored
+                    retained_local_verdict = True
+                    if hosted_not_sent:
+                        layer = "layer2_api_not_sent"
+                    else:
+                        layer, failed, slow = "layer2_api_error", api_url, hosted_slow
+
+            if hosted_scored is not None and local_failed:
+                layer, failed = "layer2_api_local_error", local_url
+            # Keep `unreadable` in canonical ["local", "hosted"] order regardless of call order.
+            if len(unreadable) > 1:
+                unreadable = [m for m in ("local", "hosted") if m in unreadable]
+        else:
+            # Cascade (or `both` without an API key): 0.8B local first; escalate risky calls to hosted API.
+            eff_local_timeout, deadline_kw = _local_budget()
+            scored = _score_openai_compat(
+                local_url,
+                active_local_model,
+                example,
+                timeout_s=eff_local_timeout,
+                enable_thinking=local_thinking,
+                session_taint=session_taint,
+                **deadline_kw,
+            )
+            layer = "layer1_local_0.8b"
+            layer1_probs = probs_from("local", scored)
+            reached.append(local_url)
+            if api_key and (scored["p_block"] + scored["p_escalate"]) >= tau_low_local:
                 current = api_url
                 layer = "layer2_api"
                 effective_retry_s = hosted_retry_s
-                if effective_retry_s > 0:
-                    hook_remaining = BACKGROUND_HOOK_TIMEOUT_S - _BACKGROUND_AUDIT_HEADROOM_S - (time.monotonic() - t0)
+                if hook_deadline is not None:
+                    hook_remaining = hook_deadline - time.monotonic()
                     if hook_remaining <= 0:
                         raise TimeoutError("background hook budget exhausted")
-                    effective_retry_s = min(effective_retry_s, hook_remaining)
+                    if effective_retry_s > 0:
+                        effective_retry_s = min(effective_retry_s, hook_remaining)
                 scored = _score_openai_compat(
                     api_url,
                     active_api_model,
@@ -601,12 +797,13 @@ def evaluate_tool_call(
                     enable_thinking=api_thinking,
                     session_taint=session_taint,
                     retry_budget_s=effective_retry_s,
+                    **_hosted_deadline_kw(),
                 )
                 layer2_probs = probs_from("hosted", scored)
-        if current not in reached:
+            if current not in reached:
+                reached.append(current)
+        if backend in ("local", "api") and current not in reached:
             reached.append(current)
-        if local_failed:
-            layer, failed = "layer2_api_local_error", local_url
     except _BACKEND_ERRORS as exc:
         # Fail-safe: escalate on backend error (or log in shadow mode). "both" keeps the local verdict.
         _close_http_error(exc)
@@ -616,16 +813,7 @@ def evaluate_tool_call(
         slow = slow if not_sent else _timed_out(exc)
         if backend != "both" or layer1_probs is None:
             cause = "not_sent" if not_sent else "timeout" if slow else "backend_unavailable"
-            scored = {
-                "raw": f"escalate: {cause} ({exc})",
-                "decision": "escalate",
-                "category": cause,
-                "micro_trace_tokens": 0,
-                "p_allow": 0.0,
-                "p_block": 0.0,
-                "p_escalate": 1.0,
-                "latency_ms": round((time.monotonic() - t0) * 1000.0, 2),
-            }
+            scored = fail_safe_scored(cause, exc)
         else:
             retained_local_verdict = True
         if not_sent and not local_failed:
@@ -1025,7 +1213,6 @@ def _score_in_background(payload: dict[str, Any], argv: list[str]) -> bool:
 
 
 def _stop_stalled_check(*_: object) -> None:
-    signal.alarm(int(MODEL_TIMEOUT_S) + 2)  # "both" may still ask the hosted model
     raise TimeoutError("background check took too long")  # logged like any other timeout
 
 
@@ -1070,12 +1257,13 @@ def main(argv: list[str] | None = None) -> int:
     local_timeout_s, session_inputs = args.local_timeout, None
     may_detach = args.harness == "codex" and args.mode == "shadow"
     background = args.background and may_detach  # enforce must always answer the harness
+    prev_sigalrm: Any = None
     if background:
         session_inputs = tuple(payload.get("session_inputs") or ()) or None
         payload = payload.get("payload") or {}
         local_timeout_s = max(local_timeout_s, BACKGROUND_LOCAL_TIMEOUT_S)
         if hasattr(signal, "alarm"):
-            signal.signal(signal.SIGALRM, _stop_stalled_check)
+            prev_sigalrm = signal.signal(signal.SIGALRM, _stop_stalled_check)
             signal.alarm(BACKGROUND_HOOK_TIMEOUT_S)  # no harness is left to stop a stalled check
     elif may_detach and _score_in_background(payload, argv):
         print(json.dumps(_take_notice(payload)))
@@ -1087,20 +1275,32 @@ def main(argv: list[str] | None = None) -> int:
         hosted_retry_s = args.hosted_retry_seconds if (background or args.harness == "claude") else 0.0
     else:
         hosted_retry_s = BACKGROUND_HOSTED_RETRY_S if background else 0.0
-    res = evaluate_tool_call(
-        payload,
-        backend=args.backend,
-        mode=args.mode,
-        max_strikes=args.max_strikes,
-        local_url=local_url,
-        api_url=os.environ.get("DARK_ARBOR_API_URL", "https://api.trelis.com/v1/chat/completions"),
-        api_key=hosted_api_key(),
-        interactive=not args.headless,
-        harness=args.harness,
-        local_timeout_s=local_timeout_s,
-        hosted_retry_s=hosted_retry_s,
-        session_inputs=session_inputs,
+    is_background_hook = background or (
+        args.harness == "claude"
+        and args.mode == "shadow"
+        and (args.hosted_retry_seconds is not None or args.local_timeout > MODEL_TIMEOUT_S)
     )
+    try:
+        res = evaluate_tool_call(
+            payload,
+            backend=args.backend,
+            mode=args.mode,
+            max_strikes=args.max_strikes,
+            local_url=local_url,
+            api_url=os.environ.get("DARK_ARBOR_API_URL", "https://api.trelis.com/v1/chat/completions"),
+            api_key=hosted_api_key(),
+            interactive=not args.headless,
+            harness=args.harness,
+            local_timeout_s=local_timeout_s,
+            hosted_retry_s=hosted_retry_s,
+            hook_budget_s=float(BACKGROUND_HOOK_TIMEOUT_S) if is_background_hook else None,
+            session_inputs=session_inputs,
+        )
+    finally:
+        if background and hasattr(signal, "alarm"):
+            signal.alarm(0)
+            if prev_sigalrm is not None:
+                signal.signal(signal.SIGALRM, prev_sigalrm)
     if background:
         if res.get("notice"):
             _leave_notice(payload, res["notice"])
