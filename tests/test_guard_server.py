@@ -235,7 +235,9 @@ def test_linux_install_writes_a_memory_capped_unit(tmp_path: Path) -> None:
     res = server.install_server(_model(tmp_path), home=tmp_path, llama_server="/x/llama-server", runner=run,
                                 platform="linux", port=DEAD_PORT)
     unit = Path(res["unit"]).read_text()
-    assert "MemoryMax=1800M" in unit and "Restart=always" in unit and '"--cache-ram" "0"' in unit
+    assert server.CACHE_RAM_MIB == 64 and server.CTX_CHECKPOINTS == 4
+    assert "MemoryMax=1800M" in unit and "Restart=always" in unit
+    assert '"--cache-ram" "64"' in unit and '"--ctx-checkpoints" "4"' in unit
     assert unit.startswith(server.UNIT_MARK)
     assert calls[-3:] == [["daemon-reload"], ["enable", server.UNIT], ["restart", server.UNIT]]
     assert server.server_agent_installed(tmp_path)
@@ -296,7 +298,7 @@ def test_linux_unit_follows_a_custom_config_folder(tmp_path: Path, monkeypatch) 
 def test_linux_without_a_user_service_manager_gives_the_command_to_run(tmp_path: Path) -> None:
     no_bus = lambda cmd, **_kw: SimpleNamespace(returncode=1, stdout="", stderr="Failed to connect to bus")  # noqa: E731
     res = server.install_server(_model(tmp_path), home=tmp_path, llama_server="/x/llama-server", runner=no_bus, platform="linux")
-    assert res["installed"] is False and "--cache-ram 0" in res["hint"]
+    assert res["installed"] is False and "--cache-ram 64" in res["hint"] and "--ctx-checkpoints 4" in res["hint"]
     assert not server._unit_path(tmp_path).exists()
 
 
@@ -304,7 +306,7 @@ def test_linux_without_llama_server_gives_the_command_to_run(tmp_path: Path, mon
     monkeypatch.setattr(server.shutil, "which", lambda _name: None)
     run = FakeRunner()
     res = server.install_server(_model(tmp_path), home=tmp_path, runner=run, platform="linux")
-    assert res["installed"] is False and "--cache-ram 0" in res["hint"] and run.calls == []
+    assert res["installed"] is False and "--cache-ram 64" in res["hint"] and run.calls == []
 
 
 def test_linux_service_failures_and_foreign_units_are_left_safe(tmp_path: Path) -> None:

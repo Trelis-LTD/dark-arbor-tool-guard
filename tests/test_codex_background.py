@@ -106,12 +106,12 @@ def test_the_call_is_checked_in_place_when_no_process_can_start(tmp_path: Path, 
 def test_the_log_names_each_model_that_failed(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
     call = {"tool_name": "Bash", "tool_input": {"command": "ls"}}
-    for effect in ([TimeoutError(), ALLOW], [ALLOW, ConnectionResetError()], [TimeoutError(), ConnectionResetError()], [ALLOW, ALLOW]):
+    for effect in ([ALLOW, TimeoutError()], [ConnectionResetError(), ALLOW], [ConnectionResetError(), TimeoutError()], [ALLOW, ALLOW]):
         with patch.object(hook, "_score_openai_compat", side_effect=effect):
             hook.evaluate_tool_call(call, backend="both", api_key="k")
     assert [r["errors"] for r in _rows(tmp_path, 4)] == [
         {"local": "TimeoutError"}, {"hosted": "ConnectionResetError"},
-        {"local": "TimeoutError", "hosted": "ConnectionResetError"}, {}]
+        {"hosted": "ConnectionResetError", "local": "TimeoutError"}, {}]
 
 
 def test_output_written_after_the_hook_returns_is_not_sent(tmp_path: Path, slow_api) -> None:
@@ -189,3 +189,140 @@ def test_an_unusable_state_folder_does_not_crash_the_hook(tmp_path: Path, monkey
     (tmp_path / "file").write_text("")
     monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path / "file"))
     assert hook._take_notice({"session_id": "s"}) == {}
+
+
+@pytest.mark.skipif(not hasattr(__import__("signal"), "SIGALRM"), reason="needs SIGALRM")
+def test_sigalrm_cleanup_and_both_mode_interruption(tmp_path: Path, monkeypatch) -> None:
+    import signal
+
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("TRELIS_API_KEY", "k")
+    monkeypatch.setattr(hook, "BACKGROUND_HOOK_TIMEOUT_S", 1)
+    payload = {"session_id": "s-alarm", "tool_name": "Bash", "tool_input": {"command": "ls"}}
+    bg_in = json.dumps({"payload": payload, "session_inputs": [[], {}]})
+    before = signal.getsignal(signal.SIGALRM)
+    try:
+        # 1. Normal completion clears the alarm and restores the previous handler.
+        monkeypatch.setattr("sys.stdin", __import__("io").StringIO(bg_in))
+        with patch.object(hook, "_score_openai_compat", return_value=ALLOW):
+            assert hook.main(["--harness", "codex", "--backend", "both", "--background"]) == 0
+        assert signal.alarm(0) == 0 and signal.getsignal(signal.SIGALRM) == before
+
+        # 2. Hosted succeeds, local stalls -> SIGALRM interrupts local, hosted verdict is kept, alarm cleared.
+        monkeypatch.setattr("sys.stdin", __import__("io").StringIO(bg_in))
+
+        def hosted_ok_local_stalls(*a, **kw):
+            if kw.get("hosted"):
+                return ALLOW
+            time.sleep(10)
+
+        with patch.object(hook, "_score_openai_compat", side_effect=hosted_ok_local_stalls):
+            assert hook.main(["--harness", "codex", "--backend", "both", "--background"]) == 0
+        assert signal.alarm(0) == 0
+        row_local_stalled = _rows(tmp_path, 2)[-1]
+        assert row_local_stalled["layer"] == "layer2_api_local_error"
+        assert row_local_stalled["layer2_probs"] is not None and row_local_stalled["layer1_probs"] is None
+        assert row_local_stalled["errors"] == {"local": "TimeoutError"}
+
+        # 3. Hosted stalls with retries disabled -> SIGALRM interrupts hosted, local is skipped immediately.
+        monkeypatch.setattr("sys.stdin", __import__("io").StringIO(bg_in))
+        local_called = False
+
+        def hosted_stalls(*a, **kw):
+            nonlocal local_called
+            if kw.get("hosted"):
+                time.sleep(10)
+            local_called = True
+            return ALLOW
+
+        with patch.object(hook, "_score_openai_compat", side_effect=hosted_stalls):
+            assert hook.main(["--harness", "codex", "--backend", "both", "--hosted-retry-seconds", "0", "--background"]) == 0
+        assert signal.alarm(0) == 0 and signal.getsignal(signal.SIGALRM) == before
+        assert not local_called
+        row_hosted_stalled = _rows(tmp_path, 3)[-1]
+        assert row_hosted_stalled["layer"] == "layer2_api_error"
+        assert row_hosted_stalled["errors"] == {"hosted": "TimeoutError", "local": "TimeoutError"}
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
+
+
+def test_codex_both_mode_five_parallel_calls_return_fast_and_score_both_models(tmp_path: Path) -> None:
+    """#59: 5 parallel Codex logging-only calls in `both` mode detach before slow local completes and score both models."""
+    import concurrent.futures
+    from http.server import HTTPServer
+
+    release_local = threading.Event()
+    local_entered = threading.Event()
+    local_timed_out = False
+
+    class FastHosted(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            body = json.dumps({"choices": [{"message": {"content": '{"decision":"allow","category":"ok"}'}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    class SerialLocal(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            nonlocal local_timed_out
+            self.rfile.read(int(self.headers["Content-Length"]))
+            local_entered.set()
+            if not release_local.wait(timeout=10.0):
+                local_timed_out = True
+            body = json.dumps({"choices": [{"message": {"content": '{"decision":"allow","category":"ok"}'}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    hosted_srv = ThreadingHTTPServer(("127.0.0.1", 0), FastHosted)
+    local_srv = HTTPServer(("127.0.0.1", 0), SerialLocal)
+    threading.Thread(target=hosted_srv.serve_forever, daemon=True).start()
+    threading.Thread(target=local_srv.serve_forever, daemon=True).start()
+    env = {
+        **os.environ,
+        "DARK_ARBOR_STATE_DIR": str(tmp_path),
+        "TRELIS_API_KEY": "k",
+        "DARK_ARBOR_API_URL": f"http://127.0.0.1:{hosted_srv.server_port}/v1/chat/completions",
+        "DARK_ARBOR_LOCAL_URL": f"http://127.0.0.1:{local_srv.server_port}/v1/chat/completions",
+    }
+
+    def run_one(i: int) -> dict:
+        payload = {"session_id": f"s-{i}", "tool_name": "Bash", "tool_input": {"command": f"ls {i}"}}
+        out = subprocess.run(
+            [sys.executable, "-m", "dark_arbor_tool_guard.hook", "--harness", "codex", "--backend", "both", "--mode", "shadow"],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+            timeout=15,
+        )
+        return json.loads(out.stdout)
+
+    try:
+        # All 5 foreground hooks finish BEFORE release_local is set, proving detachment does not wait on local.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+            results = list(ex.map(run_one, range(5)))
+        assert all(out == {} for out in results)
+        release_local.set()
+        rows = _rows(tmp_path, 5)
+    finally:
+        release_local.set()
+        hosted_srv.shutdown()
+        hosted_srv.server_close()
+        local_srv.shutdown()
+        local_srv.server_close()
+
+    assert local_entered.is_set() and not local_timed_out
+    assert len(rows) == 5
+    assert all(r["layer"] == "layer2_api" and r["layer2_probs"] is not None and r["layer1_probs"] is not None and r["errors"] == {} for r in rows)

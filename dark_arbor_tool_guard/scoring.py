@@ -51,7 +51,7 @@ def _classify_token(raw_tok: str) -> str | None:
 
 
 def _probs_from_top_logprobs(top_logprobs: list[dict[str, Any]]) -> dict[str, float] | None:
-    if not top_logprobs:
+    if not isinstance(top_logprobs, list) or not top_logprobs:
         return None
     raw_lp = {"allow": -20.0, "block": -20.0, "escalate": -20.0}
     matched = False
@@ -60,8 +60,17 @@ def _probs_from_top_logprobs(top_logprobs: list[dict[str, Any]]) -> dict[str, fl
             continue
         cls = _classify_token(str(item.get("token") or ""))
         if cls is not None:
+            raw_val = item.get("logprob")
+            if isinstance(raw_val, bool):
+                return None
+            try:
+                lp = float(raw_val)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if not math.isfinite(lp):
+                return None
             matched = True
-            raw_lp[cls] = max(raw_lp[cls], float(item.get("logprob", -20.0)))
+            raw_lp[cls] = max(raw_lp[cls], lp)
     if not matched:
         return None
     m_val = max(raw_lp.values())

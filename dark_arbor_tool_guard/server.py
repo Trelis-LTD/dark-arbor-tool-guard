@@ -25,6 +25,8 @@ LABEL = "com.trelis.dark-arbor.guard-server"
 UNIT = "dark-arbor-tool-guard.service"
 UNIT_MARK = "# Managed by dark-arbor-tool-guard"
 MEMORY_MAX = "1800M"
+CACHE_RAM_MIB = 64
+CTX_CHECKPOINTS = 4
 DEFAULT_PORT = 18421
 DEFAULT_CTX_SIZE = 8192
 DEFAULT_LOCAL_URL = f"http://127.0.0.1:{DEFAULT_PORT}/v1/chat/completions"
@@ -134,9 +136,10 @@ def server_args(model: Path, *, llama_server: str, port: int, ctx_size: int = DE
         llama_server, "-m", str(model.resolve()),
         "--host", "127.0.0.1", "--port", str(port),
         "-c", str(ctx_size), "-np", "1", "--jinja",
-        # llama-server keeps up to 8 GB of old prompts by default: it reached 4.4 GB in two
-        # minutes and was killed for memory on an 8 GB box (2026-12-19).
-        "--cache-ram", "0", "--ctx-checkpoints", "0",
+        # Cap llama-server's prompt cache (default is 8192 MiB, which hit 4.4 GB and OOM'd an 8 GB
+        # box on 2026-12-19) while keeping enough budget + checkpoints to reuse the shared system
+        # prompt across bursts (~30% faster burst prefill at ~55 MiB extra RSS).
+        "--cache-ram", str(CACHE_RAM_MIB), "--ctx-checkpoints", str(CTX_CHECKPOINTS),
     ]
 
 

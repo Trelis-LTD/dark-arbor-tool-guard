@@ -260,7 +260,7 @@ def test_both_keeps_the_local_verdict_when_hosted_fails(tmp_path: Path, monkeypa
     monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
     block = {"raw": "block: x", "p_allow": 0.01, "p_block": 0.98, "p_escalate": 0.01, "latency_ms": 9.0}
     call = {"session_id": "k", "tool_name": "Bash", "tool_input": {"command": "x"}}
-    with patch("dark_arbor_tool_guard.hook._score_openai_compat", side_effect=[block, urllib.error.URLError("down")]):
+    with patch("dark_arbor_tool_guard.hook._score_openai_compat", side_effect=[urllib.error.URLError("down"), block]):
         res = evaluate_tool_call(call, backend="both", mode="shadow", api_key="k")
     assert res["decision"] == "allow" and res["shadow_decision"] == "block"
     assert "local 0.8B is still checking." in res["notice"]
@@ -278,7 +278,7 @@ def test_both_still_scores_hosted_when_the_local_server_is_down(tmp_path: Path, 
     block = {"raw": "block: x", "p_allow": 0.01, "p_block": 0.98, "p_escalate": 0.01, "latency_ms": 9.0}
     call = {"session_id": "h", "tool_name": "Bash", "tool_input": {"command": "x"}}
     layers = []
-    for replies, key in (([down, block], "k"), ([down, down], "k"), ([down], "")):
+    for replies, key in (([block, down], "k"), ([down, down], "k"), ([down], "")):
         with patch("dark_arbor_tool_guard.hook._score_openai_compat", side_effect=replies):
             res = evaluate_tool_call(call, backend="both", api_key=key)
         layers.append((res["layer"], res["shadow_decision"]))
