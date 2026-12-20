@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from dark_arbor_tool_guard import export as guard_export
+from dark_arbor_tool_guard import health_report
 from dark_arbor_tool_guard import server
 from dark_arbor_tool_guard.hook import ANTIGRAVITY_HOOK_NAME, BACKENDS, HARNESSES, _state_path, hook_config, hosted_api_key, main as hook_main
 from dark_arbor_tool_guard.mcp_proxy import MCPGuardProxy
@@ -154,15 +155,6 @@ HEALTH_MAX_RECENT_CALLS = 50
 _MAX_FUTURE_SKEW_SECONDS = 60.0
 _HOSTED_DECIDING_LAYERS = frozenset({"api", "layer2_api", "layer2_api_local_error"})
 _LOCAL_DECIDING_LAYERS = frozenset({"local", "layer1_local_0.8b"})
-_KNOWN_ERROR_LABELS = frozenset({
-    "timeout", "backend_unavailable", "not_sent", "refused", "unreadable",
-    "TimeoutError", "ConnectionRefusedError", "ConnectionResetError",
-    "ConnectionAbortedError", "BrokenPipeError", "URLError", "HTTPError",
-    "OSError", "SSLError", "SSLCertVerificationError", "gaierror",
-    "RemoteDisconnected", "IncompleteRead", "BadStatusLine",
-    "HTTPException", "JSONDecodeError", "NotSent",
-})
-_HTTP_ERROR_LABEL_RE = re.compile(r"^http_[1-5][0-9]{2}$")
 
 
 def _normalize_error_label(row: dict[str, Any]) -> str:
@@ -172,7 +164,7 @@ def _normalize_error_label(row: dict[str, Any]) -> str:
         if not isinstance(val, str):
             continue
         label = val.strip()
-        if label in _KNOWN_ERROR_LABELS or _HTTP_ERROR_LABEL_RE.fullmatch(label):
+        if health_report.is_allowed_error_label(label):
             return label
     return "unknown"
 
@@ -281,7 +273,8 @@ def _audit_health(
     window_calls = len(window_rows)
     window_failed = sum(window_errors.values())
     scorable = [has_verdict for _err, is_skip, has_verdict, _label in window_rows if not is_skip]
-    window_verdict_share = round(sum(1 for ok in scorable if ok) / len(scorable), 4) if scorable else None
+    window_verdicts = sum(1 for ok in scorable if ok)
+    window_verdict_share = round(window_verdicts / len(scorable), 4) if scorable else None
     return {
         "last_call": last_call,
         "last_verdict_at": last_verdict_at,
@@ -291,13 +284,16 @@ def _audit_health(
         "recent_errors": dict(recent_errors),
         "window_seconds": int(window_s),
         "window_calls": window_calls,
+        "window_scorable_calls": len(scorable),
+        "window_verdicts": window_verdicts,
         "window_calls_failed": window_failed,
         "window_verdict_share": window_verdict_share,
         "window_errors": dict(window_errors),
     }
 
 
-def guard_status(home: Path | None = None, *, now: float | None = None) -> dict[str, Any]:
+def _guard_health_status(home: Path | None = None, *, now: float | None = None) -> dict[str, Any]:
+    """Counts-only health + harness state without making any local-server network probe."""
     root = home or Path.home()
     health = _audit_health(_state_path() / "audit.jsonl", now=now)
     last = health["last_call"]
@@ -311,14 +307,11 @@ def guard_status(home: Path | None = None, *, now: float | None = None) -> dict[
                         "backend": b.group(1) if b else None, "last_call": last.get(h),
                         # Before 0.2.8 the command could import code from the project folder.
                         "reinstall_needed": bool(re.search(r"-m (?:dark_arbor_tool_guard|dark_arbor_guard|guard)\.hook", text))}
-    url = server.local_url()
     return {
         "installed": {h: v["installed"] for h, v in harnesses.items()},
         "harnesses": harnesses,
         "api_key_set": bool(hosted_api_key()),
-        "local_url": url,
-        "local_server": "live" if server.server_is_live(url) else "unreachable",
-        "server_agent_installed": server.server_agent_installed(root),
+        "health_reporter_installed": health_report.health_reporter_installed(root),
         "audit_events": health["audit_events"],
         "recent_calls": health["recent_calls"],
         "recent_calls_failed": health["recent_calls_failed"],
@@ -326,9 +319,23 @@ def guard_status(home: Path | None = None, *, now: float | None = None) -> dict[
         "last_verdict_at": health["last_verdict_at"],
         "window_seconds": health["window_seconds"],
         "window_calls": health["window_calls"],
+        "window_scorable_calls": health["window_scorable_calls"],
+        "window_verdicts": health["window_verdicts"],
         "window_calls_failed": health["window_calls_failed"],
         "window_verdict_share": health["window_verdict_share"],
         "window_errors": health["window_errors"],
+    }
+
+
+def guard_status(home: Path | None = None, *, now: float | None = None) -> dict[str, Any]:
+    root = home or Path.home()
+    base = _guard_health_status(root, now=now)
+    url = server.local_url()
+    return {
+        **base,
+        "local_url": url,
+        "local_server": "live" if server.server_is_live(url) else "unreachable",
+        "server_agent_installed": server.server_agent_installed(root),
     }
 
 
@@ -401,6 +408,18 @@ def main(argv: list[str] | None = None) -> int:
     p_mcp.add_argument("--model", type=str, default=None, help="Optional local model path or identifier.")
     p_mcp.add_argument("server_cmd", nargs=argparse.REMAINDER, help="Real MCP server command after `--`.")
 
+    p_rep = sub.add_parser("report-health", help="Send counts-only guard health to a router or install a periodic reporter.")
+    p_rep.add_argument("action", nargs="?", choices=("send", "install", "uninstall"), default="send")
+    p_rep.add_argument("--url", type=str, default=None, help="HTTPS health report endpoint URL (or DARK_ARBOR_HEALTH_URL).")
+    p_rep.add_argument("--machine-id", type=str, default=None, help="Machine slug (default: DARK_ARBOR_HEALTH_MACHINE_ID or hostname).")
+    p_rep.add_argument("--factory", type=str, default=None, help="Optional routing group/factory slug (or DARK_ARBOR_HEALTH_FACTORY).")
+    p_rep.add_argument("--token-file", type=Path, default=None, help="Bearer token file (0600, default: ~/.config/dark-arbor/health_token).")
+    p_rep.add_argument("--ttl", type=int, default=None,
+                       help=f"Staleness TTL in seconds (default: {health_report.DEFAULT_TTL_SECONDS}).")
+    p_rep.add_argument("--interval", type=int, default=None,
+                       help=f"Periodic report interval in seconds for install (default: {health_report.DEFAULT_INTERVAL_SECONDS}).")
+    p_rep.add_argument("--dry-run", action="store_true", help="Print payload or install plan without sending or modifying agents.")
+
     args = ap.parse_args(argv)
     if args.cmd == "hook":
         return hook_main(args.hook_args)
@@ -456,6 +475,48 @@ def main(argv: list[str] | None = None) -> int:
         return proxy.run()
     if args.cmd == "status":
         print(json.dumps(guard_status(), indent=2, sort_keys=True))
+        return 0
+    if args.cmd == "report-health":
+        if args.action == "send" and args.interval is not None:
+            ap.error("--interval only applies to `report-health install`")
+        if args.action == "uninstall" and any(
+            v is not None for v in (args.url, args.machine_id, args.factory, args.token_file, args.ttl, args.interval)
+        ):
+            ap.error("`report-health uninstall` only accepts --dry-run")
+        ttl = health_report.DEFAULT_TTL_SECONDS if args.ttl is None else args.ttl
+        interval = health_report.DEFAULT_INTERVAL_SECONDS if args.interval is None else args.interval
+        try:
+            if args.action == "uninstall":
+                res: Any = health_report.uninstall_health_reporter(dry_run=args.dry_run)
+            elif args.action == "install":
+                url = args.url if args.url is not None else (os.environ.get("DARK_ARBOR_HEALTH_URL") or "").strip()
+                res = health_report.install_health_reporter(
+                    url=url,
+                    machine_id=args.machine_id,
+                    factory=args.factory,
+                    interval_seconds=interval,
+                    ttl_seconds=ttl,
+                    token_file=args.token_file,
+                    dry_run=args.dry_run,
+                )
+            else:
+                payload = health_report.build_health_payload(
+                    status=_guard_health_status(),
+                    machine_id=args.machine_id,
+                    factory=args.factory,
+                    ttl_seconds=ttl,
+                )
+                if args.dry_run:
+                    res = payload
+                else:
+                    res = health_report.send_health_report(
+                        payload,
+                        url=args.url,
+                        token_file=args.token_file,
+                    )
+        except (OSError, RuntimeError, ValueError) as exc:
+            ap.exit(1, f"error: {exc}\n")
+        print(json.dumps(res, indent=2, sort_keys=True))
         return 0
     if args.cmd == "server":
         try:
