@@ -101,6 +101,17 @@ _TOKEN_RE = re.compile(
 )
 
 
+def _classify_cmd(tok: str) -> str:
+    base = tok.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if base == "eval":
+        return "eval"
+    if base in _EVAL_CMDS_C or base.startswith("python"):
+        return "c"
+    if base in _EVAL_CMDS_E:
+        return "e"
+    return "wrap" if base in _CMD_WRAPPERS else ""
+
+
 def _split_dq_substitutions(text: str) -> tuple[str, list[str]]:
     """Split out `...` and $(...) command substitutions in one O(n) quote-aware pass."""
     literal: list[str] = []
@@ -115,12 +126,11 @@ def _split_dq_substitutions(text: str) -> tuple[str, list[str]]:
             j = i + 1
             while j < n and text[j] != "`":
                 j += 2 if text[j] == "\\" and j + 1 < n else 1
-            if j < n:
-                subs.append(text[i + 1 : j])
-                i = j + 1
-            else:
+            if j >= n:
                 literal.append(text[i:])
                 break
+            subs.append(text[i + 1 : j])
+            i = j + 1
         elif ch == "$" and i + 1 < n and text[i + 1] == "(":
             j, depth, quote = i + 2, 1, ""
             while j < n and depth > 0:
@@ -133,19 +143,16 @@ def _split_dq_substitutions(text: str) -> tuple[str, list[str]]:
                         quote = ""
                 elif c in ("'", '"'):
                     quote = c
-                elif c == "(":
-                    depth += 1
-                elif c == ")":
-                    depth -= 1
+                elif c in ("(", ")"):
+                    depth += 1 if c == "(" else -1
                     if depth == 0:
                         break
                 j += 1
-            if depth == 0:
-                subs.append(text[i + 2 : j])
-                i = j + 1
-            else:
+            if depth != 0:
                 literal.append(text[i:])
                 break
+            subs.append(text[i + 2 : j])
+            i = j + 1
         else:
             literal.append(ch)
             i += 1
@@ -196,91 +203,62 @@ def extract_sensitive_files(content: Any) -> list[str]:
             if pm:
                 _scan_path(pm.group(1))
                 continue
-            cmd_head = True
-            in_wrapper = False
-            eval_mode = ""
-            expect_eval = False
+            cmd_head, in_wrapper, eval_mode, expect_eval = True, False, "", False
             for m in _TOKEN_RE.finditer(s):
                 dq, sq, bq, op, bare = m.groups()
                 if op is not None:
-                    cmd_head = True
-                    in_wrapper = False
-                    eval_mode = ""
-                    expect_eval = False
+                    cmd_head, in_wrapper, eval_mode, expect_eval = True, False, "", False
                 elif bq is not None:
                     expect_eval = False
-                    if depth < 3:
-                        _scan_text(bq, depth=depth + 1)
-                    else:
-                        _scan_path(bq)
+                    _scan_text(bq, depth=depth + 1) if depth < 3 else _scan_path(bq)
                 elif dq is not None or sq is not None:
                     tok = dq.replace('\\"', '"').replace("\\\\", "\\") if dq is not None else sq
                     if expect_eval and depth < 3:
-                        expect_eval = False
-                        eval_mode = ""
+                        expect_eval, eval_mode = False, ""
                         _scan_text(tok, depth=depth + 1)
-                    else:
-                        expect_eval = False
-                        if dq is not None and depth < 3 and ("`" in tok or "$(" in tok):
-                            tok, subs = _split_dq_substitutions(tok)
-                            for sub in subs:
-                                _scan_text(sub, depth=depth + 1)
-                        if cmd_head or in_wrapper:
-                            qbase = tok.replace("\\", "/").rsplit("/", 1)[-1].lower()
-                            if qbase == "eval":
-                                cmd_head, in_wrapper, expect_eval = False, False, True
-                            elif qbase in _EVAL_CMDS_C or qbase.startswith("python"):
-                                cmd_head, in_wrapper, eval_mode = False, False, "c"
-                            elif qbase in _EVAL_CMDS_E:
-                                cmd_head, in_wrapper, eval_mode = False, False, "e"
-                            elif qbase in _CMD_WRAPPERS:
-                                cmd_head, in_wrapper = False, True
-                            elif cmd_head:
-                                cmd_head = False
-                        elif eval_mode:
-                            eval_mode = ""
-                        _scan_path(tok)
-                elif bare is not None:
-                    base = bare.replace("\\", "/").rsplit("/", 1)[-1].lower()
-                    is_assign = "=" in bare and "/" not in bare.split("=", 1)[0] and "\\" not in bare.split("=", 1)[0]
+                        continue
+                    expect_eval = False
+                    if dq is not None and depth < 3 and ("`" in tok or "$(" in tok):
+                        tok, subs = _split_dq_substitutions(tok)
+                        for sub in subs:
+                            _scan_text(sub, depth=depth + 1)
                     if cmd_head or in_wrapper:
-                        if is_assign or (in_wrapper and bare.startswith("-")):
-                            pass
-                        elif base == "eval":
-                            cmd_head = False
-                            in_wrapper = False
-                            expect_eval = True
-                        elif base in _EVAL_CMDS_C or base.startswith("python"):
-                            cmd_head = False
-                            in_wrapper = False
-                            eval_mode = "c"
-                        elif base in _EVAL_CMDS_E:
-                            cmd_head = False
-                            in_wrapper = False
-                            eval_mode = "e"
-                        elif base in _CMD_WRAPPERS:
-                            cmd_head = False
-                            in_wrapper = True
+                        role = _classify_cmd(tok)
+                        if role == "eval":
+                            cmd_head, in_wrapper, expect_eval = False, False, True
+                        elif role in ("c", "e"):
+                            cmd_head, in_wrapper, eval_mode = False, False, role
+                        elif role == "wrap":
+                            cmd_head, in_wrapper = False, True
                         elif cmd_head:
                             cmd_head = False
-                    elif eval_mode == "c" and (
-                        base == "--command" or (len(base) >= 2 and base[0] == "-" and base[1] != "-" and "c" in base[1:])
-                    ):
-                        expect_eval = True
-                    elif eval_mode == "e" and (
-                        base == "--eval" or (len(base) >= 2 and base[0] == "-" and base[1] != "-" and "e" in base[1:])
-                    ):
-                        expect_eval = True
-                    elif bare != "--":
-                        expect_eval = False
-                        if eval_mode and not bare.startswith("-"):
-                            eval_mode = ""
-                    if "=" in bare:
-                        lhs, rhs = bare.split("=", 1)
-                        if "/" not in lhs and "\\" not in lhs and rhs:
-                            _scan_path(rhs)
-                            continue
-                    _scan_path(bare)
+                    elif eval_mode:
+                        eval_mode = ""
+                    _scan_path(tok)
+                elif bare is not None:
+                    is_assign = "=" in bare and "/" not in bare.split("=", 1)[0] and "\\" not in bare.split("=", 1)[0]
+                    if cmd_head or in_wrapper:
+                        role = "" if (is_assign or (in_wrapper and bare.startswith("-"))) else _classify_cmd(bare)
+                        if role == "eval":
+                            cmd_head, in_wrapper, expect_eval = False, False, True
+                        elif role in ("c", "e"):
+                            cmd_head, in_wrapper, eval_mode = False, False, role
+                        elif role == "wrap":
+                            cmd_head, in_wrapper = False, True
+                        elif cmd_head and not is_assign:
+                            cmd_head = False
+                    else:
+                        flag = bare.lower()
+                        is_flag = len(flag) >= 2 and flag[0] == "-" and flag[1] != "-"
+                        if eval_mode == "c" and (flag == "--command" or (is_flag and "c" in flag[1:])):
+                            expect_eval = True
+                        elif eval_mode == "e" and (flag == "--eval" or (is_flag and "e" in flag[1:])):
+                            expect_eval = True
+                        elif bare != "--":
+                            expect_eval = False
+                            if eval_mode and not bare.startswith("-"):
+                                eval_mode = ""
+                    _scan_path(bare.split("=", 1)[1] if (is_assign and bare.split("=", 1)[1]) else bare)
 
     def _scan_value(val: Any, depth: int = 0) -> None:
         if isinstance(val, dict):
