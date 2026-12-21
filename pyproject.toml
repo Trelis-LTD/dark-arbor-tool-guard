@@ -26,8 +26,8 @@ dependencies = []
 
 [project.urls]
 Homepage = "https://trelis.com"
-Repository = "https://github.com/TrelisResearch/dark-arbor-tool-guard"
-Issues = "https://github.com/TrelisResearch/dark-arbor-tool-guard/issues"
+Repository = "https://github.com/Trelis-LTD/dark-arbor-tool-guard"
+Issues = "https://github.com/Trelis-LTD/dark-arbor-tool-guard/issues"
 
 [project.scripts]
 dark-arbor-tool-guard = "dark_arbor_tool_guard.cli:main"

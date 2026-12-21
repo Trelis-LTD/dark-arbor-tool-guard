@@ -56,7 +56,7 @@ To compare the two models, `--backend both` scores every call with the local and
   # Put a bearer token in a 0600 file (~/.config/dark-arbor/health_token) and install a 5-minute reporter
   dark-arbor-tool-guard report-health install --url https://your-router.example/api/guard/health --machine-id laptop
   ```
-- Source: [TrelisResearch/dark-arbor-tool-guard](https://github.com/TrelisResearch/dark-arbor-tool-guard).
+- Source: [Trelis-LTD/dark-arbor-tool-guard](https://github.com/Trelis-LTD/dark-arbor-tool-guard).
 
 ---
 
