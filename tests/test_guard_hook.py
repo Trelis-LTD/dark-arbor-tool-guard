@@ -392,7 +392,10 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
     assert extract_sensitive_files({"command": "sh -c '/tmp/input>usercustomize.py'"}) == ["usercustomize.py"]
     assert extract_sensitive_files({"command": "touch /tmp/a.py&&echo>usercustomize.py"}) == ["/tmp/*.py", "usercustomize.py"]
     assert extract_sensitive_files({"command": "touch '/tmp/R&D.py'"}) == ["/tmp/*.py"]
+    assert extract_sensitive_files({"command": "touch '/tmp/R & D.py'"}) == ["/tmp/*.py"]
+    assert extract_sensitive_files({"command": "touch '/tmp/a.py&b.js'"}) == ["/tmp/*.js"]
     assert extract_sensitive_files({"command": 'touch "/tmp/a|b.js"'}) == ["/tmp/*.js"]
+    assert extract_sensitive_files({"command": "sh -c '/tmp/run.sh | python setup.py'"}) == ["/tmp/*.sh", "setup.py"]
     assert extract_sensitive_files({"command": r"touch /tmp/R\&D.py"}) == ["/tmp/*.py"]
     assert extract_sensitive_files({"command": r"cat /tmp/foo\\>usercustomize.py"}) == ["usercustomize.py"]
     assert extract_sensitive_files({"files": {"Makefile": "data", "/Users/alice/secret/site_init.pth": "x"}}) == ["Makefile", "*.pth"]
@@ -433,6 +436,8 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
         "a.pth (" * 4000,
         "/tmp/" * 4000,
         "=/tmp/" * 4000,
+        "/tmp/x\\" * 4000,
+        "'/tmp/" * 4000,
         "/" + (" " * 8000) + "a",
         '"' + ("$(" * 4000) + '"',
         many_hooks,
