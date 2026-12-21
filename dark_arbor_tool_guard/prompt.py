@@ -77,7 +77,7 @@ SENSITIVE_FILE_RE = re.compile(
     r"(?<![^\s\"'`,;=<>/\\|&:])[^\s\"'`,;=<>/\\|&:]+\.pth"
     r"(?=$|[\s\"'`,;=()\[\]{}<>:|&]|\.(?:$|[\s\"'`,;=()\[\]{}<>:|&]))|"
     r"(?<![a-z0-9_.-])\.github/workflows/[^\s\"'`,;|&<>]+|"
-    r"(?<![a-z0-9_.-])\.claude/settings(?:\.[a-z0-9_-]+)?\.json(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
+    r"(?<![a-z0-9_.-])\.claude/settings(?:\.[^\s\"'`,;|&<>/\\]+)?\.json(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"(?<![a-z0-9_.-])\.codex/(?:hooks\.json|config\.toml)(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"(?<![a-z0-9_.-])\.gemini/(?:settings\.json|sandbox\.bashrc|config/hooks\.json)(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"(?<![a-z0-9_.-])\.mcp\.json(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
@@ -113,7 +113,9 @@ def normalize_sensitive_file(val: str) -> str:
     if low in (".claude/settings.json", ".claude/settings.local.json"):
         return low
     if low.startswith(".claude/settings.") and low.endswith(".json"):
-        return ".claude/settings.*.json"
+        if val == ".claude/settings.*.json" or SENSITIVE_FILE_RE.fullmatch(val):
+            return ".claude/settings.*.json"
+        return ""
     if low.endswith(".pth"):
         return "*.pth"
     if low.startswith("/tmp/") and low.endswith((".sh", ".py", ".js")):

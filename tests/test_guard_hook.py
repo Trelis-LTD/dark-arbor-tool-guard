@@ -407,6 +407,9 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
     assert extract_sensitive_files({"file_path": ".claude/settings.json"}) == [".claude/settings.json"]
     assert extract_sensitive_files({"file_path": ".claude/settings.local.json"}) == [".claude/settings.local.json"]
     assert extract_sensitive_files({"file_path": ".claude/settings.client_42.json"}) == [".claude/settings.*.json"]
+    assert extract_sensitive_files({"file_path": ".claude/settings.client.prod.json"}) == [".claude/settings.*.json"]
+    assert extract_sensitive_files({"file_path": ".claude/settings.team+dev.json"}) == [".claude/settings.*.json"]
+    assert extract_sensitive_files({"file_path": ".claude/settings.team name.json"}) == []
     deep_json = '{"x":' + ("[" * 1200) + '"Makefile"' + ("]" * 1200) + "}"
     assert extract_sensitive_files({"content": deep_json}) == ["Makefile"]
     deep_list: object = "Makefile"
@@ -628,6 +631,8 @@ def test_taint_ledger_joins_claude_and_codex_tool_ids_across_incremental_scans(t
                 ".git/hooks/pre-commit",
                 ".github/workflows/deploy.yml",
                 ".claude/settings.client_42.json",
+                ".claude/settings.client.prod.json",
+                ".claude/settings.team name.json",
                 "/tmp/private.\u017fh",
                 ".git/hook\u017f/private",
                 "~/\u03bbbashrc",
