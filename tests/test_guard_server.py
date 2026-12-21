@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 import pytest
 
-from dark_arbor_tool_guard import server
+from dark_arbor_tool_guard import __version__, server
 from dark_arbor_tool_guard.cli import guard_status, install_harnesses, uninstall_harnesses
 from dark_arbor_tool_guard.hook import evaluate_tool_call, format_harness_response, session_banner
 
@@ -577,6 +577,7 @@ def test_ensure_local_model_auto_downloads_caches_and_supports_dry_run(tmp_path:
     def fake_open(req, timeout=120):
         calls["n"] += 1
         assert server.DEFAULT_GGUF_FILENAME in req.full_url
+        assert req.get_header("User-agent") == f"dark-arbor-tool-guard/{__version__}"
         return _FakeResp(b"GGUF_PAYLOAD")
 
     # Dry-run reports would_download without hitting network or creating file
@@ -622,3 +623,40 @@ def test_install_server_without_model_auto_downloads_on_darwin_and_linux(tmp_pat
     monkeypatch.setattr(server.shutil, "which", lambda _name: None)
     res_lin = server.install_server(None, home=tmp_path, runner=FakeRunner(), platform="linux")
     assert res_lin["installed"] is False and "llama-server -m" in res_lin["hint"] and "8192" in res_lin["hint"]
+
+
+def test_ensure_local_model_hf_token_is_unredirected(tmp_path: Path, monkeypatch) -> None:
+    import io
+    import urllib.request
+
+    monkeypatch.delenv("DARK_ARBOR_STATE_DIR", raising=False)
+    monkeypatch.setenv("HF_TOKEN", "hf_test_secret_token")
+    captured: list[urllib.request.Request] = []
+
+    class _FakeResp(io.BytesIO):
+        headers = {"Content-Length": "4"}
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def fake_open(req, timeout=120):
+        captured.append(req)
+        return _FakeResp(b"GGUF")
+
+    server.ensure_local_model(None, home=tmp_path, dry_run=False, opener=fake_open)
+    assert len(captured) == 1
+    req = captured[0]
+    assert req.unredirected_hdrs.get("Authorization") == "Bearer hf_test_secret_token"
+    assert "Authorization" not in req.headers
+    redirected = urllib.request.HTTPRedirectHandler().redirect_request(
+        req, None, 302, "Found", {}, "https://cdn-lfs.example/model.gguf",
+    )
+    assert redirected is not None
+    assert redirected.get_header("Authorization") is None
+
+
+def test_package_version_matches_pyproject_and_lock() -> None:
+    root = Path(__file__).resolve().parents[1]
+    pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
+    uv_lock = (root / "uv.lock").read_text(encoding="utf-8")
+    assert f'version = "{__version__}"' in pyproject
+    assert f'version = "{__version__}"' in uv_lock
