@@ -89,13 +89,19 @@ SENSITIVE_FILE_RE = re.compile(
 
 _SENSITIVE_PATH_KEYS = frozenset({"path", "file_path", "target_file", "filename", "destination", "dest"})
 _PATCH_HEADER_RE = re.compile(r"^\*{3}\s+(?:Add|Update|Delete)\s+File:\s*(.+)$")
-_SHELL_OPS_RE = re.compile(r'["\'`;|&<>]')
 _TOKEN_RE = re.compile(
     r'"((?:\\.|[^"\\])*)"'
     r"|'([^']*)'"
     r"|`([^`]*)`"
-    r"|([^\s\"'`;|&<>()\[\]{}]+)"
+    r"|([^\s\"'`;|&<>()]+)"
 )
+
+
+def _is_eval_trigger(tok: str) -> bool:
+    t = tok.lower()
+    if t in ("eval", "--command", "--eval"):
+        return True
+    return len(t) >= 2 and t[0] == "-" and t[1] != "-" and ("c" in t[1:] or "e" in t[1:])
 
 
 def extract_sensitive_files(content: Any) -> list[str]:
@@ -142,15 +148,26 @@ def extract_sensitive_files(content: Any) -> list[str]:
             if pm:
                 _scan_path(pm.group(1))
                 continue
+            prev_bare = ""
             for m in _TOKEN_RE.finditer(s):
                 dq, sq, bq, bare = m.groups()
-                if dq is not None or sq is not None or bq is not None:
-                    tok = dq.replace('\\"', '"').replace("\\\\", "\\") if dq is not None else (sq if sq is not None else bq)
-                    if not _SHELL_OPS_RE.search(tok):
-                        _scan_path(tok)
-                    elif depth < 2:
+                if bq is not None:
+                    prev_bare = ""
+                    if depth < 3:
+                        _scan_text(bq, depth=depth + 1)
+                    else:
+                        _scan_path(bq)
+                elif dq is not None or sq is not None:
+                    tok = dq.replace('\\"', '"').replace("\\\\", "\\") if dq is not None else sq
+                    is_eval = _is_eval_trigger(prev_bare)
+                    prev_bare = ""
+                    if is_eval and depth < 3:
                         _scan_text(tok, depth=depth + 1)
+                    else:
+                        _scan_path(tok)
                 elif bare is not None:
+                    if bare != "--":
+                        prev_bare = bare
                     if "=" in bare:
                         lhs, rhs = bare.split("=", 1)
                         if "/" not in lhs and "\\" not in lhs and rhs:
