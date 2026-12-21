@@ -316,6 +316,10 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
     assert SENSITIVE_FILE_RE.findall("/Users/alice/secret-client/venv/site_init.pth") == ["site_init.pth"]
     assert SENSITIVE_FILE_RE.findall("/Users/alice/private.pth/site_init.pth") == ["site_init.pth"]
     assert SENSITIVE_FILE_RE.findall(r"C:\Users\alice\private.pth\site_init.pth") == ["site_init.pth"]
+    assert SENSITIVE_FILE_RE.findall("/Users/alice/private.pth+old/start+.pth") == ["start+.pth"]
+    assert SENSITIVE_FILE_RE.findall("/Users/alice/private.pth (backup)/start+.pth") == ["start+.pth"]
+    assert SENSITIVE_FILE_RE.findall("/private.pth+.pth/site_init.pth") == ["site_init.pth"]
+    assert SENSITIVE_FILE_RE.findall(r"C:\private.pth+.pth\site_init.pth") == ["site_init.pth"]
 
     for non_sink in (
         "foo.pthreads",
