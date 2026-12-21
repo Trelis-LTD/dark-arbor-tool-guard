@@ -83,7 +83,7 @@ SENSITIVE_FILE_RE = re.compile(
     r"(?<![a-z0-9_.-])\.mcp\.json(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"(?<![a-z0-9_.-])\.envrc(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"~/\.bashrc|~/\.zshrc|~/\.profile|~/\.ssh/authorized_keys|"
-    r"/tmp/(?:(?!/tmp/)(?:\\[^/\n\r]|[^\s\"'`,;|&<>\\]))+\.(?:sh|py|js)"
+    r"/tmp/(?:(?!/tmp/)(?:\\(?!/tmp/)[^\n\r]|[^\s\"'`,;|&<>\\]))+\.(?:sh|py|js)"
     r"(?=$|[\s\"'`,;=()<>:|&]|\.(?:$|[\s\"'`,;=()<>:|&])))",
     re.I | re.ASCII,
 )
@@ -91,10 +91,11 @@ SENSITIVE_FILE_RE = re.compile(
 _SENSITIVE_PATH_KEYS = frozenset({"path", "file_path", "target_file", "filename", "destination", "dest"})
 _PATCH_HEADER_RE = re.compile(r"^\*{3}\s+(?:Add|Update|Delete)\s+File:\s*(.+)$")
 _QUOTED_TMP_RE = re.compile(
-    r"'(/tmp/(?:(?!&&|\|\|)[^'\n\r;<>])+\.(?:sh|py|js))'|"
-    r'"(/tmp/(?:(?!&&|\|\|)[^"\n\r;<>])+\.(?:sh|py|js))"',
+    r"'(/tmp/[^'\n\r]+\.(?:sh|py|js))'|\"(/tmp/[^\"\n\r]+\.(?:sh|py|js))\"",
     re.I | re.ASCII,
 )
+_SHELL_CMD_PREFIX_RE = re.compile(r"(?:^|[\s;|&(])(?:-[a-z]*c|eval)$", re.I)
+_SHELL_PIPE_REDIR_RE = re.compile(r"\s[|<>]\s")
 _NORMALIZED_SENSITIVE_WILDCARDS = frozenset({
     ".git/hooks/*",
     ".github/workflows/*",
@@ -169,7 +170,13 @@ def extract_sensitive_files(content: Any) -> list[str]:
                 continue
             def _consume_quoted_tmp(m: re.Match[str]) -> str:
                 tok = m.group(1) or m.group(2)
-                if any(not x.lower().startswith("/tmp/") for x in SENSITIVE_FILE_RE.findall(tok)):
+                prefix = s[max(0, m.start() - 64) : m.start()].rstrip()
+                if (
+                    _SHELL_CMD_PREFIX_RE.search(prefix)
+                    or _SHELL_PIPE_REDIR_RE.search(tok)
+                    or "/tmp/" in tok[5:].lower()
+                    or any(not x.lower().startswith("/tmp/") for x in SENSITIVE_FILE_RE.findall(tok))
+                ):
                     return m.group(0)
                 _add(tok)
                 return " "
