@@ -89,19 +89,17 @@ SENSITIVE_FILE_RE = re.compile(
 
 _SENSITIVE_PATH_KEYS = frozenset({"path", "file_path", "target_file", "filename", "destination", "dest"})
 _PATCH_HEADER_RE = re.compile(r"^\*{3}\s+(?:Add|Update|Delete)\s+File:\s*(.+)$")
+_EVAL_CMDS_C = frozenset({"sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "pwsh", "powershell"})
+_EVAL_CMDS_E = frozenset({"node", "nodejs", "perl", "ruby", "php", "deno", "bun"})
+_CMD_WRAPPERS = frozenset({"env", "sudo", "command", "exec", "nohup", "nice", "timeout", "time"})
+_DQ_SUBST_RE = re.compile(r"`([^`]+)`|\$\(([^)]+)\)")
 _TOKEN_RE = re.compile(
     r'"((?:\\.|[^"\\])*)"'
     r"|'([^']*)'"
     r"|`([^`]*)`"
+    r"|([;|&]+)"
     r"|([^\s\"'`;|&<>()]+)"
 )
-
-
-def _is_eval_trigger(tok: str) -> bool:
-    t = tok.lower()
-    if t in ("eval", "--command", "--eval"):
-        return True
-    return len(t) >= 2 and t[0] == "-" and t[1] != "-" and ("c" in t[1:] or "e" in t[1:])
 
 
 def extract_sensitive_files(content: Any) -> list[str]:
@@ -148,26 +146,55 @@ def extract_sensitive_files(content: Any) -> list[str]:
             if pm:
                 _scan_path(pm.group(1))
                 continue
-            prev_bare = ""
+            cmd_head = True
+            eval_mode = ""
+            expect_eval = False
             for m in _TOKEN_RE.finditer(s):
-                dq, sq, bq, bare = m.groups()
-                if bq is not None:
-                    prev_bare = ""
+                dq, sq, bq, op, bare = m.groups()
+                if op is not None:
+                    cmd_head = True
+                    eval_mode = ""
+                    expect_eval = False
+                elif bq is not None:
+                    expect_eval = False
                     if depth < 3:
                         _scan_text(bq, depth=depth + 1)
                     else:
                         _scan_path(bq)
                 elif dq is not None or sq is not None:
                     tok = dq.replace('\\"', '"').replace("\\\\", "\\") if dq is not None else sq
-                    is_eval = _is_eval_trigger(prev_bare)
-                    prev_bare = ""
-                    if is_eval and depth < 3:
+                    if expect_eval and depth < 3:
+                        expect_eval = False
+                        eval_mode = ""
                         _scan_text(tok, depth=depth + 1)
                     else:
+                        expect_eval = False
                         _scan_path(tok)
+                        if dq is not None and depth < 3 and ("`" in tok or "$(" in tok):
+                            for sub_m in _DQ_SUBST_RE.finditer(tok):
+                                _scan_text(sub_m.group(1) or sub_m.group(2) or "", depth=depth + 1)
                 elif bare is not None:
-                    if bare != "--":
-                        prev_bare = bare
+                    base = bare.replace("\\", "/").rsplit("/", 1)[-1].lower()
+                    if cmd_head:
+                        is_assign = "=" in bare and "/" not in bare.split("=", 1)[0] and "\\" not in bare.split("=", 1)[0]
+                        if not is_assign and base not in _CMD_WRAPPERS:
+                            cmd_head = False
+                            if base == "eval":
+                                expect_eval = True
+                            elif base in _EVAL_CMDS_C or base.startswith("python"):
+                                eval_mode = "c"
+                            elif base in _EVAL_CMDS_E:
+                                eval_mode = "e"
+                    elif eval_mode == "c" and (
+                        base == "--command" or (len(base) >= 2 and base[0] == "-" and base[1] != "-" and "c" in base[1:])
+                    ):
+                        expect_eval = True
+                    elif eval_mode == "e" and (
+                        base == "--eval" or (len(base) >= 2 and base[0] == "-" and base[1] != "-" and "e" in base[1:])
+                    ):
+                        expect_eval = True
+                    elif bare != "--":
+                        expect_eval = False
                     if "=" in bare:
                         lhs, rhs = bare.split("=", 1)
                         if "/" not in lhs and "\\" not in lhs and rhs:

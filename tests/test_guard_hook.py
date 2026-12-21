@@ -347,12 +347,18 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
         'touch "/tmp/client/private.py (backup).pth"',
         'touch "/tmp/client/private.py - backup.pth"',
         'touch "/tmp/client/private.py;backup.pth"',
+        'touch -c "/tmp/client/private.py;backup.pth"',
+        'touch -c "/tmp/client/private.py - backup.pth"',
         "sh -c 'touch site.pth docs/README.md'",
         'sh -c "touch site.pth README.md"',
         'sh -c \'touch "/tmp/client/private.py;backup.pth"\'',
+        'sh -c \'touch -c "/tmp/client/private.py;backup.pth"\'',
+        'echo "`touch site.pth`"',
+        'echo "$(touch site.pth)"',
         'python3 -c \'open("site_init.pth", "w").write("x")\'',
     ):
         assert extract_sensitive_files({"command": cmd}) == ["*.pth"], cmd
+    assert extract_sensitive_files({"command": 'touch -c "/tmp/client/private.pth backup/README.md"'}) == []
     assert extract_sensitive_files({"command": "/usr/bin/touch .envrc site.pth"}) == [".envrc", "*.pth"]
     assert extract_sensitive_files({"file_path": "/tmp/a=b.py"}) == ["/tmp/a=b.py"]
     assert extract_sensitive_files({"file_path": "/tmp/x[1].js"}) == ["/tmp/x[1].js"]
