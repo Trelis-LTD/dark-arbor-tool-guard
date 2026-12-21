@@ -326,9 +326,17 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
         r"C:\Users\alice\private.pth [backup]\start+.pth",
         "/private.pth+.pth/site_init.pth",
         r"C:\private.pth+.pth\site_init.pth",
+        "/tmp/client/private.py.pth",
     ):
         assert extract_sensitive_files({"file_path": path}) == ["*.pth"], path
         assert extract_sensitive_files(path) == ["*.pth"], path
+
+    for cmd in (
+        "touch /venv/site.pth /work/README.md",
+        "touch site_init.pth /tmp/marker",
+        "touch /venv/site.pth ./README.md",
+    ):
+        assert extract_sensitive_files({"command": cmd}) == ["*.pth"], cmd
 
     for benign_path in (
         "/Users/alice/private.pth backup/README.md",
@@ -356,7 +364,8 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
     ):
         assert not SENSITIVE_FILE_RE.search(non_sink), f"SENSITIVE_FILE_RE false positive on {non_sink}"
 
-    for blob in ("a" * 8000, "a/" * 4000, ".p" * 4000, "a.pth (" * 4000):
+    many_hooks = " ".join(f".git/hooks/h{i}" for i in range(4000))
+    for blob in ("a" * 8000, "a/" * 4000, ".p" * 4000, "a.pth (" * 4000, "/tmp/" * 4000, many_hooks):
         t0 = time.monotonic()
         extract_sensitive_files(blob)
         assert (time.monotonic() - t0) < 0.05

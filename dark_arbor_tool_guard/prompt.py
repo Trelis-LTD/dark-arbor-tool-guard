@@ -81,22 +81,26 @@ SENSITIVE_FILE_RE = re.compile(
     r"(?<![a-z0-9_.-])\.gemini/(?:settings\.json|sandbox\.bashrc|config/hooks\.json)(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"(?<![a-z0-9_.-])\.mcp\.json(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"(?<![a-z0-9_.-])\.envrc(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
-    r"~/.bashrc|~/.zshrc|~/.profile|~/.ssh/authorized_keys|/tmp/[^\s\"'`,;]+\.(?:sh|py|js))",
+    r"~/.bashrc|~/.zshrc|~/.profile|~/.ssh/authorized_keys|"
+    r"(?<![^\s\"'`,;=()\[\]{}<>:])/tmp/[^\s\"'`,;]+\.(?:sh|py|js)(?![a-z0-9_/\\-]|\.[a-z0-9_-]))",
     re.I,
 )
 
 _SENSITIVE_PATH_KEYS = frozenset({"path", "file_path", "target_file", "filename", "destination", "dest"})
 _PTH_LOOKAHEAD_CAP = 256
 _PTH_DELIMS = ("\n", "\r", '"', "'", "`", ",", ";", "|", "&", "<", ">")
+_NEXT_ARG_PREFIXES = ("/", "\\", "./", "../", "~/", "-")
 
 
 def extract_sensitive_files(content: Any) -> list[str]:
     """Extract sensitive sink identifiers in linear time without leaking `.pth` paths/filenames."""
     found: list[str] = []
+    seen: set[str] = set()
 
     def _add(val: str) -> None:
         norm = "*.pth" if val.lower().endswith(".pth") else val
-        if norm and norm not in found:
+        if norm and norm not in seen:
+            seen.add(norm)
             found.append(norm)
 
     def _scan_path(raw_path: str) -> None:
@@ -106,6 +110,7 @@ def extract_sensitive_files(content: Any) -> list[str]:
         base = p.replace("\\", "/").rsplit("/", 1)[-1]
         if len(base) > 4 and base.lower().endswith(".pth"):
             _add("*.pth")
+            return
         for m in SENSITIVE_FILE_RE.findall(p):
             if not m.lower().endswith(".pth"):
                 _add(m)
@@ -121,6 +126,9 @@ def extract_sensitive_files(content: Any) -> list[str]:
                     if idx != -1 and idx < cut:
                         cut = idx
                 span = tail[:cut]
+                if span and span[0].isspace() and span.lstrip().startswith(_NEXT_ARG_PREFIXES):
+                    _add("*.pth")
+                    continue
                 if "/" in span or "\\" in span.replace('\\"', "").replace("\\'", ""):
                     continue
                 _add("*.pth")
