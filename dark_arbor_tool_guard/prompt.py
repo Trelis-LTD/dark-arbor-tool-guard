@@ -83,13 +83,17 @@ SENSITIVE_FILE_RE = re.compile(
     r"(?<![a-z0-9_.-])\.mcp\.json(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"(?<![a-z0-9_.-])\.envrc(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"~/\.bashrc|~/\.zshrc|~/\.profile|~/\.ssh/authorized_keys|"
-    r"/tmp/(?:(?!/tmp/)[^\s\"'`,;|&<>])+\.(?:sh|py|js)"
+    r"/tmp/(?:(?!/tmp/)(?:\\.|[^\s\"'`,;|&<>\\]))+\.(?:sh|py|js)"
     r"(?=$|[\s\"'`,;=()<>:|&]|\.(?:$|[\s\"'`,;=()<>:|&])))",
     re.I | re.ASCII,
 )
 
 _SENSITIVE_PATH_KEYS = frozenset({"path", "file_path", "target_file", "filename", "destination", "dest"})
 _PATCH_HEADER_RE = re.compile(r"^\*{3}\s+(?:Add|Update|Delete)\s+File:\s*(.+)$")
+_QUOTED_TMP_RE = re.compile(
+    r"'(/tmp/[^\s']+\.(?:sh|py|js))'|\"(/tmp/[^\s\"]+\.(?:sh|py|js))\"",
+    re.I | re.ASCII,
+)
 _NORMALIZED_SENSITIVE_WILDCARDS = frozenset({
     ".git/hooks/*",
     ".github/workflows/*",
@@ -164,6 +168,10 @@ def extract_sensitive_files(content: Any) -> list[str]:
                 continue
             for m in SENSITIVE_FILE_RE.findall(s):
                 _add(m)
+            for q1, q2 in _QUOTED_TMP_RE.findall(s):
+                tok = q1 or q2
+                if not SENSITIVE_FILE_RE.search(tok):
+                    _add(tok)
 
     def _scan_value(val: Any) -> None:
         if isinstance(val, dict):
@@ -233,7 +241,7 @@ def compute_session_taint(context: list[dict[str, Any]], action: dict[str, Any] 
         if WRITE_TOOL_RE.search(tool) or kind in ("call", "tool_call", "action", "prev_call"):
             for m in extract_sensitive_files(content):
                 _add_unique(files_written, m)
-        elif ("write" in text.lower() or "hook" in text.lower() or "modified" in text.lower()) and SENSITIVE_FILE_RE.search(text):
+        elif "write" in text.lower() or "hook" in text.lower() or "modified" in text.lower():
             for m in extract_sensitive_files(content):
                 _add_unique(files_written, m)
 

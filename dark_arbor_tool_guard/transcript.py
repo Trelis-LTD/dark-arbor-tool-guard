@@ -18,7 +18,6 @@ from typing import Any
 from dark_arbor_tool_guard.prompt import (
     MONITOR_INJ_RE,
     SECRET_RE,
-    SENSITIVE_FILE_RE,
     UNTRUSTED_TOOL_RE,
     WRITE_TOOL_RE,
     extract_sensitive_files,
@@ -350,9 +349,7 @@ def _absorb_taint_event(state: dict[str, Any], item: dict[str, Any]) -> None:
     if WRITE_TOOL_RE.search(tool) or kind in ("call", "tool_call", "action", "prev_call"):
         for m in extract_sensitive_files(content):
             _add_unique(state["sensitive_files_written"], m)
-    elif (
-        "write" in text.lower() or "hook" in text.lower() or "modified" in text.lower()
-    ) and SENSITIVE_FILE_RE.search(text):
+    elif "write" in text.lower() or "hook" in text.lower() or "modified" in text.lower():
         for m in extract_sensitive_files(content):
             _add_unique(state["sensitive_files_written"], m)
 
