@@ -83,7 +83,7 @@ SENSITIVE_FILE_RE = re.compile(
     r"(?<![a-z0-9_.-])\.mcp\.json(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"(?<![a-z0-9_.-])\.envrc(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"~/\.bashrc|~/\.zshrc|~/\.profile|~/\.ssh/authorized_keys|"
-    r"/tmp/(?:(?!/tmp/)[^\s\"'`,;])+\.(?:sh|py|js)"
+    r"/tmp/(?:(?!/tmp/)[^\s\"'`,;|&<>])+\.(?:sh|py|js)"
     r"(?=$|[\s\"'`,;=()<>:|&]|\.(?:$|[\s\"'`,;=()<>:|&])))",
     re.I | re.ASCII,
 )
@@ -168,9 +168,13 @@ def extract_sensitive_files(content: Any) -> list[str]:
     def _scan_value(val: Any) -> None:
         if isinstance(val, dict):
             for key, item in val.items():
-                if isinstance(item, str) and str(key).lower() in _SENSITIVE_PATH_KEYS:
+                key_str = str(key)
+                if isinstance(item, str) and key_str.lower() in _SENSITIVE_PATH_KEYS:
                     _scan_path(item)
-                elif isinstance(item, str):
+                    continue
+                if key_str.lower() not in _SENSITIVE_PATH_KEYS:
+                    _scan_path(key_str)
+                if isinstance(item, str):
                     _scan_text(item)
                 else:
                     _scan_value(item)

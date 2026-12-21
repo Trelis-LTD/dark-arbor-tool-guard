@@ -386,6 +386,12 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
     assert extract_sensitive_files({"command": "touch /tmp/x[1].js"}) == ["/tmp/*.js"]
     assert extract_sensitive_files({"command": "touch /work/.git/hooks/client/private.pth&&echo ok"}) == [".git/hooks/*"]
     assert extract_sensitive_files({"command": "touch /tmp/client/.git/hooks/private=1.py"}) == ["/tmp/*.py"]
+    assert extract_sensitive_files({"command": "cat /tmp/input>usercustomize.py"}) == ["usercustomize.py"]
+    assert extract_sensitive_files({"command": "cat /tmp/input>sitecustomize.py"}) == ["sitecustomize.py"]
+    assert extract_sensitive_files({"command": "cat /tmp/input>setup.py"}) == ["setup.py"]
+    assert extract_sensitive_files({"command": "touch /tmp/a.py&&echo>usercustomize.py"}) == ["/tmp/*.py", "usercustomize.py"]
+    assert extract_sensitive_files({"files": {"Makefile": "data", "/Users/alice/secret/site_init.pth": "x"}}) == ["Makefile", "*.pth"]
+    assert extract_sensitive_files({"files": {"/Users/alice/private.pth backup/README.md": "x"}}) == []
     assert extract_sensitive_files({"command": "touch /tmp/private.\u017fh"}) == []
 
     for benign_path in (
