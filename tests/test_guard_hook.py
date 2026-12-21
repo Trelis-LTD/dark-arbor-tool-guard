@@ -375,8 +375,12 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
 
     assert extract_sensitive_files({"command": "/usr/bin/touch .envrc site.pth"}) == [".envrc", "*.pth"]
     assert extract_sensitive_files({"file_path": "/tmp/a=b.py"}) == ["/tmp/*.py"]
+    assert extract_sensitive_files({"command": "touch /tmp/a=b.py"}) == ["/tmp/*.py"]
     assert extract_sensitive_files({"file_path": "/tmp/x[1].js"}) == ["/tmp/*.js"]
     assert extract_sensitive_files({"command": "touch /tmp/x[1].js"}) == ["/tmp/*.js"]
+    assert extract_sensitive_files({"command": "touch /work/.git/hooks/client/private.pth&&echo ok"}) == [".git/hooks/*"]
+    assert extract_sensitive_files({"command": "touch /tmp/client/.git/hooks/private=1.py"}) == [".git/hooks/*"]
+    assert extract_sensitive_files({"command": "touch /tmp/private.\u017fh"}) == []
 
     for benign_path in (
         "/Users/alice/private.pth backup/README.md",
@@ -572,3 +576,25 @@ def test_taint_ledger_joins_claude_and_codex_tool_ids_across_incremental_scans(t
     overlap_events = read_transcript_context(overlap_tp)
     early_res = next(e for e in overlap_events if e.get("content") == "early_body")
     assert "tool" not in early_res
+
+    legacy_path = taint_ledger_path("sess-legacy-norm")
+    legacy_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_path.write_text(
+        json.dumps({
+            "byte_offset": 0,
+            "sensitive_files_written": [
+                "/tmp/client/private.py",
+                "secret_init.pth",
+                ".git/hooks/pre-commit",
+                ".github/workflows/deploy.yml",
+            ],
+        }),
+        encoding="utf-8",
+    )
+    loaded = update_session_taint("sess-legacy-norm")
+    assert loaded["sensitive_files_written"] == [
+        "/tmp/*.py",
+        "*.pth",
+        ".git/hooks/*",
+        ".github/workflows/*",
+    ]

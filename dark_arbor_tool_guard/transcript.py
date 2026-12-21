@@ -22,6 +22,7 @@ from dark_arbor_tool_guard.prompt import (
     UNTRUSTED_TOOL_RE,
     WRITE_TOOL_RE,
     extract_sensitive_files,
+    normalize_sensitive_file,
 )
 
 _HEAD_BYTES = 32_768
@@ -389,7 +390,8 @@ def _load_taint_state(path: Path) -> dict[str, Any]:
         if isinstance(vals, list):
             for v in vals:
                 if isinstance(v, str):
-                    _add_unique(state[key], v)
+                    item = normalize_sensitive_file(v) if key == "sensitive_files_written" else v
+                    _add_unique(state[key], item)
     ph = raw.get("_principal_hosts")
     if isinstance(ph, list):
         for v in ph:

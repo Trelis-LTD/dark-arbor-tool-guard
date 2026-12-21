@@ -70,29 +70,34 @@ WRITE_TOOL_RE = re.compile(
 )
 
 SENSITIVE_FILE_RE = re.compile(
-    r"(\.git/hooks/[^\s\"'`,;]+|(?<![a-z0-9_.-])\.git/config(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
+    r"((?<![a-z0-9_.-])\.git/hooks/[^\s\"'`,;|&<>]+|"
+    r"(?<![a-z0-9_.-])\.git/config(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"tests?/conftest\.py|conftest\.py|Makefile|package\.json|setup\.py|pyproject\.toml|"
     r"sitecustomize\.py|(?<![a-z0-9_.-])usercustomize\.py(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"(?<![^\s\"'`,;=<>/\\|&:])[^\s\"'`,;=<>/\\|&:]+\.pth"
     r"(?=$|[\s\"'`,;=()\[\]{}<>:|&]|\.(?:$|[\s\"'`,;=()\[\]{}<>:|&]))|"
-    r"\.github/workflows/[^\s\"'`,;]+|"
+    r"(?<![a-z0-9_.-])\.github/workflows/[^\s\"'`,;|&<>]+|"
     r"(?<![a-z0-9_.-])\.claude/settings(?:\.[a-z0-9_-]+)?\.json(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"(?<![a-z0-9_.-])\.codex/(?:hooks\.json|config\.toml)(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"(?<![a-z0-9_.-])\.gemini/(?:settings\.json|sandbox\.bashrc|config/hooks\.json)(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"(?<![a-z0-9_.-])\.mcp\.json(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"(?<![a-z0-9_.-])\.envrc(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"~/.bashrc|~/.zshrc|~/.profile|~/.ssh/authorized_keys|"
-    r"(?<![^\s\"'`,;=()<>:|&])/tmp/[^\s\"'`,;=()<>:|&]+\.(?:sh|py|js)"
-    r"(?=$|[\s\"'`,;=()<>:|&]|\.(?:$|[\s\"'`,;=()<>:|&])))",
-    re.I,
+    r"(?<![^\s\"'`,;()<>:|&])/tmp/[^\s\"'`,;()<>:|&]+\.(?:sh|py|js)"
+    r"(?=$|[\s\"'`,;()<>:|&]|\.(?:$|[\s\"'`,;()<>:|&])))",
+    re.I | re.ASCII,
 )
 
 _SENSITIVE_PATH_KEYS = frozenset({"path", "file_path", "target_file", "filename", "destination", "dest"})
 _PATCH_HEADER_RE = re.compile(r"^\*{3}\s+(?:Add|Update|Delete)\s+File:\s*(.+)$")
 
 
-def _normalize_sensitive_match(val: str) -> str:
+def normalize_sensitive_file(val: str) -> str:
     low = val.lower()
+    if low.startswith(".git/hooks/"):
+        return ".git/hooks/*"
+    if low.startswith(".github/workflows/"):
+        return ".github/workflows/*"
     if low.endswith(".pth"):
         return "*.pth"
     if low.startswith("/tmp/") and low.endswith((".sh", ".py", ".js")):
@@ -106,7 +111,7 @@ def extract_sensitive_files(content: Any) -> list[str]:
     seen: set[str] = set()
 
     def _add(val: str) -> None:
-        norm = _normalize_sensitive_match(val)
+        norm = normalize_sensitive_file(val)
         if norm and norm not in seen:
             seen.add(norm)
             found.append(norm)
