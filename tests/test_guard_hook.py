@@ -353,12 +353,21 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
         'sh -c "touch site.pth README.md"',
         'sh -c \'touch "/tmp/client/private.py;backup.pth"\'',
         'sh -c \'touch -c "/tmp/client/private.py;backup.pth"\'',
+        "timeout 5 sh -c 'touch site.pth README.md'",
+        'timeout 5 sh -c "touch site.pth README.md"',
+        '"/bin/sh" -c "touch site.pth README.md"',
+        "sudo -u alice bash -c 'touch site.pth README.md'",
+        'python script.py -c "/tmp/client/private.py;backup.pth"',
         'echo "`touch site.pth`"',
         'echo "$(touch site.pth)"',
+        'echo "$(touch \'/tmp/client/private.py;backup.pth\')"',
+        'echo "$(touch \'/tmp/client/private.py - backup.pth\')"',
+        'echo "$(touch \'/tmp/client/private.py (backup).pth\')"',
         'python3 -c \'open("site_init.pth", "w").write("x")\'',
     ):
         assert extract_sensitive_files({"command": cmd}) == ["*.pth"], cmd
     assert extract_sensitive_files({"command": 'touch -c "/tmp/client/private.pth backup/README.md"'}) == []
+    assert extract_sensitive_files({"command": 'echo "$(touch \'/tmp/client/private.pth backup/README.md\')"'}) == []
     assert extract_sensitive_files({"command": "/usr/bin/touch .envrc site.pth"}) == [".envrc", "*.pth"]
     assert extract_sensitive_files({"file_path": "/tmp/a=b.py"}) == ["/tmp/a=b.py"]
     assert extract_sensitive_files({"file_path": "/tmp/x[1].js"}) == ["/tmp/x[1].js"]
@@ -401,6 +410,7 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
         "/tmp/" * 4000,
         "=/tmp/" * 4000,
         "/" + (" " * 8000) + "a",
+        '"' + ("$(" * 4000) + '"',
         many_hooks,
     ):
         t0 = time.monotonic()

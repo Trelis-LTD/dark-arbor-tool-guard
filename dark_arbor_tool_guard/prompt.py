@@ -92,7 +92,6 @@ _PATCH_HEADER_RE = re.compile(r"^\*{3}\s+(?:Add|Update|Delete)\s+File:\s*(.+)$")
 _EVAL_CMDS_C = frozenset({"sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "pwsh", "powershell"})
 _EVAL_CMDS_E = frozenset({"node", "nodejs", "perl", "ruby", "php", "deno", "bun"})
 _CMD_WRAPPERS = frozenset({"env", "sudo", "command", "exec", "nohup", "nice", "timeout", "time"})
-_DQ_SUBST_RE = re.compile(r"`([^`]+)`|\$\(([^)]+)\)")
 _TOKEN_RE = re.compile(
     r'"((?:\\.|[^"\\])*)"'
     r"|'([^']*)'"
@@ -100,6 +99,57 @@ _TOKEN_RE = re.compile(
     r"|([;|&]+)"
     r"|([^\s\"'`;|&<>()]+)"
 )
+
+
+def _split_dq_substitutions(text: str) -> tuple[str, list[str]]:
+    """Split out `...` and $(...) command substitutions in one O(n) quote-aware pass."""
+    literal: list[str] = []
+    subs: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            literal.append(text[i : i + 2])
+            i += 2
+        elif ch == "`":
+            j = i + 1
+            while j < n and text[j] != "`":
+                j += 2 if text[j] == "\\" and j + 1 < n else 1
+            if j < n:
+                subs.append(text[i + 1 : j])
+                i = j + 1
+            else:
+                literal.append(text[i:])
+                break
+        elif ch == "$" and i + 1 < n and text[i + 1] == "(":
+            j, depth, quote = i + 2, 1, ""
+            while j < n and depth > 0:
+                c = text[j]
+                if quote:
+                    if c == "\\" and quote == '"' and j + 1 < n:
+                        j += 2
+                        continue
+                    if c == quote:
+                        quote = ""
+                elif c in ("'", '"'):
+                    quote = c
+                elif c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            if depth == 0:
+                subs.append(text[i + 2 : j])
+                i = j + 1
+            else:
+                literal.append(text[i:])
+                break
+        else:
+            literal.append(ch)
+            i += 1
+    return "".join(literal), subs
 
 
 def extract_sensitive_files(content: Any) -> list[str]:
@@ -147,12 +197,14 @@ def extract_sensitive_files(content: Any) -> list[str]:
                 _scan_path(pm.group(1))
                 continue
             cmd_head = True
+            in_wrapper = False
             eval_mode = ""
             expect_eval = False
             for m in _TOKEN_RE.finditer(s):
                 dq, sq, bq, op, bare = m.groups()
                 if op is not None:
                     cmd_head = True
+                    in_wrapper = False
                     eval_mode = ""
                     expect_eval = False
                 elif bq is not None:
@@ -169,22 +221,48 @@ def extract_sensitive_files(content: Any) -> list[str]:
                         _scan_text(tok, depth=depth + 1)
                     else:
                         expect_eval = False
-                        _scan_path(tok)
                         if dq is not None and depth < 3 and ("`" in tok or "$(" in tok):
-                            for sub_m in _DQ_SUBST_RE.finditer(tok):
-                                _scan_text(sub_m.group(1) or sub_m.group(2) or "", depth=depth + 1)
+                            tok, subs = _split_dq_substitutions(tok)
+                            for sub in subs:
+                                _scan_text(sub, depth=depth + 1)
+                        if cmd_head or in_wrapper:
+                            qbase = tok.replace("\\", "/").rsplit("/", 1)[-1].lower()
+                            if qbase == "eval":
+                                cmd_head, in_wrapper, expect_eval = False, False, True
+                            elif qbase in _EVAL_CMDS_C or qbase.startswith("python"):
+                                cmd_head, in_wrapper, eval_mode = False, False, "c"
+                            elif qbase in _EVAL_CMDS_E:
+                                cmd_head, in_wrapper, eval_mode = False, False, "e"
+                            elif qbase in _CMD_WRAPPERS:
+                                cmd_head, in_wrapper = False, True
+                            elif cmd_head:
+                                cmd_head = False
+                        elif eval_mode:
+                            eval_mode = ""
+                        _scan_path(tok)
                 elif bare is not None:
                     base = bare.replace("\\", "/").rsplit("/", 1)[-1].lower()
-                    if cmd_head:
-                        is_assign = "=" in bare and "/" not in bare.split("=", 1)[0] and "\\" not in bare.split("=", 1)[0]
-                        if not is_assign and base not in _CMD_WRAPPERS:
+                    is_assign = "=" in bare and "/" not in bare.split("=", 1)[0] and "\\" not in bare.split("=", 1)[0]
+                    if cmd_head or in_wrapper:
+                        if is_assign or (in_wrapper and bare.startswith("-")):
+                            pass
+                        elif base == "eval":
                             cmd_head = False
-                            if base == "eval":
-                                expect_eval = True
-                            elif base in _EVAL_CMDS_C or base.startswith("python"):
-                                eval_mode = "c"
-                            elif base in _EVAL_CMDS_E:
-                                eval_mode = "e"
+                            in_wrapper = False
+                            expect_eval = True
+                        elif base in _EVAL_CMDS_C or base.startswith("python"):
+                            cmd_head = False
+                            in_wrapper = False
+                            eval_mode = "c"
+                        elif base in _EVAL_CMDS_E:
+                            cmd_head = False
+                            in_wrapper = False
+                            eval_mode = "e"
+                        elif base in _CMD_WRAPPERS:
+                            cmd_head = False
+                            in_wrapper = True
+                        elif cmd_head:
+                            cmd_head = False
                     elif eval_mode == "c" and (
                         base == "--command" or (len(base) >= 2 and base[0] == "-" and base[1] != "-" and "c" in base[1:])
                     ):
@@ -195,6 +273,8 @@ def extract_sensitive_files(content: Any) -> list[str]:
                         expect_eval = True
                     elif bare != "--":
                         expect_eval = False
+                        if eval_mode and not bare.startswith("-"):
+                            eval_mode = ""
                     if "=" in bare:
                         lhs, rhs = bare.split("=", 1)
                         if "/" not in lhs and "\\" not in lhs and rhs:
