@@ -70,8 +70,13 @@ WRITE_TOOL_RE = re.compile(
 )
 
 SENSITIVE_FILE_RE = re.compile(
-    r"(\.git/hooks/[^\s\"'`,;]+|tests?/conftest\.py|conftest\.py|Makefile|package\.json|"
-    r"setup\.py|pyproject\.toml|sitecustomize\.py|\.github/workflows/[^\s\"'`,;]+|"
+    r"(\.git/hooks/[^\s\"'`,;]+|\.git/config\b(?!\.[a-z0-9_-])|tests?/conftest\.py|conftest\.py|"
+    r"Makefile|package\.json|setup\.py|pyproject\.toml|sitecustomize\.py|usercustomize\.py\b|"
+    r"/?(?:[a-z0-9_.-]+/)*[a-z0-9_.-]*[a-z0-9_-]\.pth\b(?!\.[a-z0-9_-])|\.github/workflows/[^\s\"'`,;]+|"
+    r"\.claude/settings(?:\.[a-z0-9_-]+)?\.json\b(?!\.[a-z0-9_-])|"
+    r"\.codex/(?:hooks\.json|config\.toml)\b(?!\.[a-z0-9_-])|"
+    r"\.gemini/(?:settings\.json|sandbox\.bashrc|config/hooks\.json)\b(?!\.[a-z0-9_-])|"
+    r"\.mcp\.json\b(?!\.[a-z0-9_-])|\.envrc\b(?!\.[a-z0-9_-])|"
     r"~/.bashrc|~/.zshrc|~/.profile|~/.ssh/authorized_keys|/tmp/[^\s\"'`,;]+\.(?:sh|py|js))",
     re.I,
 )

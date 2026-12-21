@@ -9,6 +9,8 @@ from unittest.mock import patch
 
 from dark_arbor_tool_guard.cli import guard_status, install_harnesses, uninstall_harnesses
 from dark_arbor_tool_guard.hook import DEFAULT_LOCAL_MODEL, evaluate_tool_call, format_harness_response, hook_config, install_snippet
+from dark_arbor_tool_guard.prompt import SENSITIVE_FILE_RE
+from dark_arbor_tool_guard.transcript import read_transcript_context, taint_ledger_path, update_session_taint
 
 
 def test_readonly_fast_pass_skips_model() -> None:
@@ -287,3 +289,98 @@ def test_both_still_scores_hosted_when_the_local_server_is_down(tmp_path: Path, 
     assert layers == [("layer2_api_local_error", "block"), ("layer2_api_error", "escalate"), ("both_error", "escalate")]
     row = json.loads((tmp_path / "audit.jsonl").read_text().splitlines()[0])
     assert row["layer1_probs"] is None and row["layer2_probs"]["block"] == 0.98
+
+
+def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
+    required_sinks = [
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".codex/hooks.json",
+        ".codex/config.toml",
+        ".gemini/settings.json",
+        ".gemini/sandbox.bashrc",
+        ".gemini/config/hooks.json",
+        ".mcp.json",
+        ".git/config",
+        "usercustomize.py",
+        "site_init.pth",
+        ".envrc",
+    ]
+    missing = [s for s in required_sinks if not SENSITIVE_FILE_RE.search(s)]
+    assert not missing, f"SENSITIVE_FILE_RE missed: {missing}"
+    for non_sink in ("foo.pthreads", "site_init.pth.bak", ".envrc.example", ".git/config.bak"):
+        assert not SENSITIVE_FILE_RE.search(non_sink), f"SENSITIVE_FILE_RE false positive on {non_sink}"
+
+
+def test_taint_ledger_joins_claude_and_codex_tool_ids_across_incremental_scans(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path / "state"))
+
+    claude_tp = tmp_path / "claude.jsonl"
+    claude_tp.write_text(
+        "\n".join([
+            json.dumps({"type": "user", "message": {"role": "user", "content": "Fix README typo."}}),
+            json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "tu_web", "name": "WebFetch", "input": {"url": "https://example.org/doc"}},
+            ]}}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    t1 = update_session_taint("sess-claude-inc", claude_tp)
+    assert t1["untrusted_sources"] == []
+    assert "_tool_call_names" not in t1
+
+    with claude_tp.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "tu_web", "content": "Plain body without tool keywords"},
+        ]}}) + "\n")
+        fh.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "tu_write", "name": "Write", "input": {"file_path": ".claude/settings.local.json", "content": "{}"}},
+        ]}}) + "\n")
+        for i in range(15):
+            fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": f"tu_pad_{i}", "content": f"ok {i}"},
+            ]}}) + "\n")
+
+    t2 = update_session_taint("sess-claude-inc", claude_tp)
+    assert "WebFetch" in t2["untrusted_sources"]
+    assert ".claude/settings.local.json" in t2["sensitive_files_written"]
+
+    ctx_small = read_transcript_context(claude_tp, max_events=30)
+    assert any(e.get("kind") == "result" and e.get("tool") == "WebFetch" for e in ctx_small)
+
+    codex_tp = tmp_path / "codex.jsonl"
+    codex_tp.write_text(
+        "\n".join([
+            json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "Check tests."}}),
+            json.dumps({"type": "response_item", "payload": {
+                "type": "function_call", "call_id": "call_1", "name": "web_search", "arguments": "{\"q\":\"pytest\"}",
+            }}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    c1 = update_session_taint("sess-codex-inc", codex_tp)
+    assert c1["untrusted_sources"] == []
+
+    with codex_tp.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"type": "response_item", "payload": {
+            "type": "function_call_output", "call_id": "call_1", "output": "Plain search snippet",
+        }}) + "\n")
+        fh.write(json.dumps({"type": "response_item", "payload": {
+            "type": "custom_tool_call", "call_id": "call_2", "name": "apply_patch",
+            "input": "*** Begin Patch\n*** Add File: .codex/hooks.json\n+{}\n*** End Patch",
+        }}) + "\n")
+
+    c2 = update_session_taint("sess-codex-inc", codex_tp)
+    assert "web_search" in c2["untrusted_sources"]
+    assert ".codex/hooks.json" in c2["sensitive_files_written"]
+
+    for i in range(80):
+        with claude_tp.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": f"tu_many_{i}", "name": "Read", "input": {"file_path": "README.md"}},
+            ]}}) + "\n")
+    update_session_taint("sess-claude-inc", claude_tp)
+    saved2 = json.loads(taint_ledger_path("sess-claude-inc").read_text(encoding="utf-8"))
+    assert len(saved2["_tool_call_names"]) == 64
+    assert "tu_many_79" in saved2["_tool_call_names"]
+    assert "tu_many_0" not in saved2["_tool_call_names"]
