@@ -82,8 +82,8 @@ SENSITIVE_FILE_RE = re.compile(
     r"(?<![a-z0-9_.-])\.gemini/(?:settings\.json|sandbox\.bashrc|config/hooks\.json)(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"(?<![a-z0-9_.-])\.mcp\.json(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"(?<![a-z0-9_.-])\.envrc(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
-    r"~/.bashrc|~/.zshrc|~/.profile|~/.ssh/authorized_keys|"
-    r"(?<![^\s\"'`,;=()<>:|&])/tmp/(?:[^\s\"'`,;=()<>:|&]|=(?!/tmp/))+\.(?:sh|py|js)"
+    r"~/\.bashrc|~/\.zshrc|~/\.profile|~/\.ssh/authorized_keys|"
+    r"/tmp/(?:(?!/tmp/)[^\s\"'`,;])+\.(?:sh|py|js)"
     r"(?=$|[\s\"'`,;=()<>:|&]|\.(?:$|[\s\"'`,;=()<>:|&])))",
     re.I | re.ASCII,
 )
