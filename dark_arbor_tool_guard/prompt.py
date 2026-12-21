@@ -89,22 +89,13 @@ SENSITIVE_FILE_RE = re.compile(
 
 _SENSITIVE_PATH_KEYS = frozenset({"path", "file_path", "target_file", "filename", "destination", "dest"})
 _PATCH_HEADER_RE = re.compile(r"^\*{3}\s+(?:Add|Update|Delete)\s+File:\s*(.+)$")
-_WIN_DRIVE_RE = re.compile(r"^[a-z]:[/\\]", re.I)
 _SHELL_OPS_RE = re.compile(r'["\'`;|&<>]')
-_NEXT_ARG_SEP_RE = re.compile(r"\s+(?:/|\\|\./|\.\./|~/|-)")
 _TOKEN_RE = re.compile(
     r'"((?:\\.|[^"\\])*)"'
     r"|'([^']*)'"
     r"|`([^`]*)`"
-    r"|([^\s\"'`,;|&<>()\[\]{}]+)"
+    r"|([^\s\"'`;|&<>()\[\]{}]+)"
 )
-
-
-def _is_single_bare_path(text: str) -> bool:
-    s = text.strip()
-    if not s or _SHELL_OPS_RE.search(s) or _NEXT_ARG_SEP_RE.search(s):
-        return False
-    return s.startswith(("/", "\\", "~/")) or bool(_WIN_DRIVE_RE.match(s))
 
 
 def extract_sensitive_files(content: Any) -> list[str]:
@@ -125,6 +116,9 @@ def extract_sensitive_files(content: Any) -> list[str]:
         base = p.replace("\\", "/").rsplit("/", 1)[-1]
         if len(base) > 4 and base.lower().endswith(".pth"):
             _add("*.pth")
+            return
+        if p.lower().startswith("/tmp/") and base.lower().endswith((".sh", ".py", ".js")) and len(base) > 3:
+            _add(p)
             return
         for m in SENSITIVE_FILE_RE.findall(p):
             if not m.lower().endswith(".pth"):
@@ -148,14 +142,11 @@ def extract_sensitive_files(content: Any) -> list[str]:
             if pm:
                 _scan_path(pm.group(1))
                 continue
-            if _is_single_bare_path(s):
-                _scan_path(s)
-                continue
             for m in _TOKEN_RE.finditer(s):
                 dq, sq, bq, bare = m.groups()
                 if dq is not None or sq is not None or bq is not None:
                     tok = dq.replace('\\"', '"').replace("\\\\", "\\") if dq is not None else (sq if sq is not None else bq)
-                    if _is_single_bare_path(tok) or (" " not in tok and not _SHELL_OPS_RE.search(tok)):
+                    if not _SHELL_OPS_RE.search(tok):
                         _scan_path(tok)
                     elif depth < 2:
                         _scan_text(tok, depth=depth + 1)

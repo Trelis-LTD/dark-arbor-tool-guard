@@ -327,21 +327,30 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
         "/private.pth+.pth/site_init.pth",
         r"C:\private.pth+.pth\site_init.pth",
         "/tmp/client/private.py.pth",
+        "/tmp/client/private.py - backup.pth",
     ):
         assert extract_sensitive_files({"file_path": path}) == ["*.pth"], path
-        assert extract_sensitive_files(path) == ["*.pth"], path
+        assert extract_sensitive_files({"command": f'touch "{path}"'}) == ["*.pth"], path
+        assert extract_sensitive_files(f"*** Add File: {path}") == ["*.pth"], path
 
     for cmd in (
         "touch /venv/site.pth /work/README.md",
         "touch /venv/site.pth docs/README.md",
+        "/usr/bin/touch site.pth docs/README.md",
         "touch site_init.pth docs/README.md",
         "touch site_init.pth /tmp/marker",
         "touch /venv/site.pth ./README.md",
         "touch site.pth&&echo ok",
         "touch /tmp/client/private.py+.pth",
+        "touch /tmp/client/private.py,backup.pth",
         'touch "/tmp/client/private.py (backup).pth"',
+        'touch "/tmp/client/private.py - backup.pth"',
     ):
         assert extract_sensitive_files({"command": cmd}) == ["*.pth"], cmd
+    assert extract_sensitive_files({"command": "/usr/bin/touch .envrc site.pth"}) == [".envrc", "*.pth"]
+    assert extract_sensitive_files({"file_path": "/tmp/a=b.py"}) == ["/tmp/a=b.py"]
+    assert extract_sensitive_files({"file_path": "/tmp/x[1].js"}) == ["/tmp/x[1].js"]
+    assert extract_sensitive_files({"command": "touch /tmp/a=b.py"}) == ["/tmp/a=b.py"]
 
     for benign_path in (
         "/Users/alice/private.pth backup/README.md",
@@ -351,7 +360,8 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
         "/Users/alice/private.pth=old/README.md",
     ):
         assert extract_sensitive_files({"file_path": benign_path}) == [], benign_path
-        assert extract_sensitive_files(benign_path) == [], benign_path
+        assert extract_sensitive_files({"command": f'touch "{benign_path}"'}) == [], benign_path
+        assert extract_sensitive_files(f"*** Add File: {benign_path}") == [], benign_path
 
     for non_sink in (
         "foo.pthreads",
@@ -370,7 +380,16 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
         assert not SENSITIVE_FILE_RE.search(non_sink), f"SENSITIVE_FILE_RE false positive on {non_sink}"
 
     many_hooks = " ".join(f".git/hooks/h{i}" for i in range(4000))
-    for blob in ("a" * 8000, "a/" * 4000, ".p" * 4000, "a.pth (" * 4000, "/tmp/" * 4000, "=/tmp/" * 4000, many_hooks):
+    for blob in (
+        "a" * 8000,
+        "a/" * 4000,
+        ".p" * 4000,
+        "a.pth (" * 4000,
+        "/tmp/" * 4000,
+        "=/tmp/" * 4000,
+        "/" + (" " * 8000) + "a",
+        many_hooks,
+    ):
         t0 = time.monotonic()
         extract_sensitive_files(blob)
         assert (time.monotonic() - t0) < 0.05
