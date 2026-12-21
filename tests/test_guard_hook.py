@@ -333,8 +333,13 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
 
     for cmd in (
         "touch /venv/site.pth /work/README.md",
+        "touch /venv/site.pth docs/README.md",
+        "touch site_init.pth docs/README.md",
         "touch site_init.pth /tmp/marker",
         "touch /venv/site.pth ./README.md",
+        "touch site.pth&&echo ok",
+        "touch /tmp/client/private.py+.pth",
+        'touch "/tmp/client/private.py (backup).pth"',
     ):
         assert extract_sensitive_files({"command": cmd}) == ["*.pth"], cmd
 
@@ -365,7 +370,7 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
         assert not SENSITIVE_FILE_RE.search(non_sink), f"SENSITIVE_FILE_RE false positive on {non_sink}"
 
     many_hooks = " ".join(f".git/hooks/h{i}" for i in range(4000))
-    for blob in ("a" * 8000, "a/" * 4000, ".p" * 4000, "a.pth (" * 4000, "/tmp/" * 4000, many_hooks):
+    for blob in ("a" * 8000, "a/" * 4000, ".p" * 4000, "a.pth (" * 4000, "/tmp/" * 4000, "=/tmp/" * 4000, many_hooks):
         t0 = time.monotonic()
         extract_sensitive_files(blob)
         assert (time.monotonic() - t0) < 0.05

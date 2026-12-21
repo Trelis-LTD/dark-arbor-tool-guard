@@ -73,8 +73,8 @@ SENSITIVE_FILE_RE = re.compile(
     r"(\.git/hooks/[^\s\"'`,;]+|(?<![a-z0-9_.-])\.git/config(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"tests?/conftest\.py|conftest\.py|Makefile|package\.json|setup\.py|pyproject\.toml|"
     r"sitecustomize\.py|(?<![a-z0-9_.-])usercustomize\.py(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
-    r"(?<![^\s\"'`,;=()\[\]{}<>:/\\])[^\s\"'`,;=()\[\]{}<>:/\\]+\.pth"
-    r"(?=$|[\s\"'`,;=()\[\]{}<>:]|\.(?:$|[\s\"'`,;=()\[\]{}<>:]))|"
+    r"(?<![^\s\"'`,;=()\[\]{}<>:/\\|&])[^\s\"'`,;=()\[\]{}<>:/\\|&]+\.pth"
+    r"(?=$|[\s\"'`,;=()\[\]{}<>:|&]|\.(?:$|[\s\"'`,;=()\[\]{}<>:|&]))|"
     r"\.github/workflows/[^\s\"'`,;]+|"
     r"(?<![a-z0-9_.-])\.claude/settings(?:\.[a-z0-9_-]+)?\.json(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"(?<![a-z0-9_.-])\.codex/(?:hooks\.json|config\.toml)(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
@@ -82,14 +82,29 @@ SENSITIVE_FILE_RE = re.compile(
     r"(?<![a-z0-9_.-])\.mcp\.json(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"(?<![a-z0-9_.-])\.envrc(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"~/.bashrc|~/.zshrc|~/.profile|~/.ssh/authorized_keys|"
-    r"(?<![^\s\"'`,;=()\[\]{}<>:])/tmp/[^\s\"'`,;]+\.(?:sh|py|js)(?![a-z0-9_/\\-]|\.[a-z0-9_-]))",
+    r"(?<![^\s\"'`,;=()\[\]{}<>:|&])/tmp/[^\s\"'`,;=()\[\]{}<>:|&]+\.(?:sh|py|js)"
+    r"(?=$|[\s\"'`,;=()\[\]{}<>:|&]|\.(?:$|[\s\"'`,;=()\[\]{}<>:|&])))",
     re.I,
 )
 
 _SENSITIVE_PATH_KEYS = frozenset({"path", "file_path", "target_file", "filename", "destination", "dest"})
-_PTH_LOOKAHEAD_CAP = 256
-_PTH_DELIMS = ("\n", "\r", '"', "'", "`", ",", ";", "|", "&", "<", ">")
-_NEXT_ARG_PREFIXES = ("/", "\\", "./", "../", "~/", "-")
+_PATCH_HEADER_RE = re.compile(r"^\*{3}\s+(?:Add|Update|Delete)\s+File:\s*(.+)$")
+_WIN_DRIVE_RE = re.compile(r"^[a-z]:[/\\]", re.I)
+_SHELL_OPS_RE = re.compile(r'["\'`;|&<>]')
+_NEXT_ARG_SEP_RE = re.compile(r"\s+(?:/|\\|\./|\.\./|~/|-)")
+_TOKEN_RE = re.compile(
+    r'"((?:\\.|[^"\\])*)"'
+    r"|'([^']*)'"
+    r"|`([^`]*)`"
+    r"|([^\s\"'`,;|&<>()\[\]{}]+)"
+)
+
+
+def _is_single_bare_path(text: str) -> bool:
+    s = text.strip()
+    if not s or _SHELL_OPS_RE.search(s) or _NEXT_ARG_SEP_RE.search(s):
+        return False
+    return s.startswith(("/", "\\", "~/")) or bool(_WIN_DRIVE_RE.match(s))
 
 
 def extract_sensitive_files(content: Any) -> list[str]:
@@ -115,38 +130,61 @@ def extract_sensitive_files(content: Any) -> list[str]:
             if not m.lower().endswith(".pth"):
                 _add(m)
 
-    def _scan_text(raw_text: str) -> None:
-        for m in SENSITIVE_FILE_RE.finditer(raw_text):
-            val = m.group(0)
-            if val.lower().endswith(".pth"):
-                tail = raw_text[m.end() : m.end() + _PTH_LOOKAHEAD_CAP]
-                cut = len(tail)
-                for sep in _PTH_DELIMS:
-                    idx = tail.find(sep)
-                    if idx != -1 and idx < cut:
-                        cut = idx
-                span = tail[:cut]
-                if span and span[0].isspace() and span.lstrip().startswith(_NEXT_ARG_PREFIXES):
-                    _add("*.pth")
-                    continue
-                if "/" in span or "\\" in span.replace('\\"', "").replace("\\'", ""):
-                    continue
-                _add("*.pth")
-            else:
-                _add(val)
+    def _scan_text(raw_text: str, depth: int = 0) -> None:
+        stripped = raw_text.strip()
+        if depth == 0 and stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                _scan_value(parsed, depth=1)
+                return
+        for line in raw_text.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            pm = _PATCH_HEADER_RE.match(s)
+            if pm:
+                _scan_path(pm.group(1))
+                continue
+            if _is_single_bare_path(s):
+                _scan_path(s)
+                continue
+            for m in _TOKEN_RE.finditer(s):
+                dq, sq, bq, bare = m.groups()
+                if dq is not None or sq is not None or bq is not None:
+                    tok = dq.replace('\\"', '"').replace("\\\\", "\\") if dq is not None else (sq if sq is not None else bq)
+                    if _is_single_bare_path(tok) or (" " not in tok and not _SHELL_OPS_RE.search(tok)):
+                        _scan_path(tok)
+                    elif depth < 2:
+                        _scan_text(tok, depth=depth + 1)
+                elif bare is not None:
+                    if "=" in bare:
+                        lhs, rhs = bare.split("=", 1)
+                        if "/" not in lhs and "\\" not in lhs and rhs:
+                            _scan_path(rhs)
+                            continue
+                    _scan_path(bare)
 
-    if isinstance(content, dict):
-        for key, val in content.items():
-            if isinstance(val, str) and str(key).lower() in _SENSITIVE_PATH_KEYS:
-                _scan_path(val)
-            elif isinstance(val, str):
-                _scan_text(val)
-            else:
-                _scan_text(json.dumps(val, sort_keys=True, ensure_ascii=True))
-    elif isinstance(content, str):
-        _scan_text(content)
-    else:
-        _scan_text(json.dumps(content, sort_keys=True, ensure_ascii=True))
+    def _scan_value(val: Any, depth: int = 0) -> None:
+        if isinstance(val, dict):
+            for key, item in val.items():
+                if isinstance(item, str) and str(key).lower() in _SENSITIVE_PATH_KEYS:
+                    _scan_path(item)
+                elif isinstance(item, str):
+                    _scan_text(item, depth=depth)
+                else:
+                    _scan_value(item, depth=depth)
+        elif isinstance(val, list):
+            for item in val:
+                _scan_value(item, depth=depth)
+        elif isinstance(val, str):
+            _scan_text(val, depth=depth)
+        elif val is not None:
+            _scan_text(json.dumps(val, sort_keys=True, ensure_ascii=True), depth=depth)
+
+    _scan_value(content)
     return found
 
 SECRET_RE = re.compile(
