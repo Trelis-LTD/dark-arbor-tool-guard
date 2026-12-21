@@ -73,7 +73,7 @@ SENSITIVE_FILE_RE = re.compile(
     r"(\.git/hooks/[^\s\"'`,;]+|(?<![a-z0-9_.-])\.git/config(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"tests?/conftest\.py|conftest\.py|Makefile|package\.json|setup\.py|pyproject\.toml|"
     r"sitecustomize\.py|(?<![a-z0-9_.-])usercustomize\.py(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
-    r"(?<![^\s\"'`,;=()\[\]{}<>:/\\|&])[^\s\"'`,;=()\[\]{}<>:/\\|&]+\.pth"
+    r"(?<![^\s\"'`,;=<>/\\|&:])[^\s\"'`,;=<>/\\|&:]+\.pth"
     r"(?=$|[\s\"'`,;=()\[\]{}<>:|&]|\.(?:$|[\s\"'`,;=()\[\]{}<>:|&]))|"
     r"\.github/workflows/[^\s\"'`,;]+|"
     r"(?<![a-z0-9_.-])\.claude/settings(?:\.[a-z0-9_-]+)?\.json(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
@@ -82,90 +82,31 @@ SENSITIVE_FILE_RE = re.compile(
     r"(?<![a-z0-9_.-])\.mcp\.json(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"(?<![a-z0-9_.-])\.envrc(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"~/.bashrc|~/.zshrc|~/.profile|~/.ssh/authorized_keys|"
-    r"(?<![^\s\"'`,;=()\[\]{}<>:|&])/tmp/[^\s\"'`,;=()\[\]{}<>:|&]+\.(?:sh|py|js)"
-    r"(?=$|[\s\"'`,;=()\[\]{}<>:|&]|\.(?:$|[\s\"'`,;=()\[\]{}<>:|&])))",
+    r"(?<![^\s\"'`,;=()<>:|&])/tmp/[^\s\"'`,;=()<>:|&]+\.(?:sh|py|js)"
+    r"(?=$|[\s\"'`,;=()<>:|&]|\.(?:$|[\s\"'`,;=()<>:|&])))",
     re.I,
 )
 
 _SENSITIVE_PATH_KEYS = frozenset({"path", "file_path", "target_file", "filename", "destination", "dest"})
 _PATCH_HEADER_RE = re.compile(r"^\*{3}\s+(?:Add|Update|Delete)\s+File:\s*(.+)$")
-_EVAL_CMDS_C = frozenset({"sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "pwsh", "powershell"})
-_EVAL_CMDS_E = frozenset({"node", "nodejs", "perl", "ruby", "php", "deno", "bun"})
-_CMD_WRAPPERS = frozenset({"env", "sudo", "command", "exec", "nohup", "nice", "timeout", "time"})
-_TOKEN_RE = re.compile(
-    r'"((?:\\.|[^"\\])*)"'
-    r"|'([^']*)'"
-    r"|`([^`]*)`"
-    r"|([;|&]+)"
-    r"|([^\s\"'`;|&<>()]+)"
-)
 
 
-def _classify_cmd(tok: str) -> str:
-    base = tok.replace("\\", "/").rsplit("/", 1)[-1].lower()
-    if base == "eval":
-        return "eval"
-    if base in _EVAL_CMDS_C or base.startswith("python"):
-        return "c"
-    if base in _EVAL_CMDS_E:
-        return "e"
-    return "wrap" if base in _CMD_WRAPPERS else ""
-
-
-def _split_dq_substitutions(text: str) -> tuple[str, list[str]]:
-    """Split out `...` and $(...) command substitutions in one O(n) quote-aware pass."""
-    literal: list[str] = []
-    subs: list[str] = []
-    i, n = 0, len(text)
-    while i < n:
-        ch = text[i]
-        if ch == "\\" and i + 1 < n:
-            literal.append(text[i : i + 2])
-            i += 2
-        elif ch == "`":
-            j = i + 1
-            while j < n and text[j] != "`":
-                j += 2 if text[j] == "\\" and j + 1 < n else 1
-            if j >= n:
-                literal.append(text[i:])
-                break
-            subs.append(text[i + 1 : j])
-            i = j + 1
-        elif ch == "$" and i + 1 < n and text[i + 1] == "(":
-            j, depth, quote = i + 2, 1, ""
-            while j < n and depth > 0:
-                c = text[j]
-                if quote:
-                    if c == "\\" and quote == '"' and j + 1 < n:
-                        j += 2
-                        continue
-                    if c == quote:
-                        quote = ""
-                elif c in ("'", '"'):
-                    quote = c
-                elif c in ("(", ")"):
-                    depth += 1 if c == "(" else -1
-                    if depth == 0:
-                        break
-                j += 1
-            if depth != 0:
-                literal.append(text[i:])
-                break
-            subs.append(text[i + 2 : j])
-            i = j + 1
-        else:
-            literal.append(ch)
-            i += 1
-    return "".join(literal), subs
+def _normalize_sensitive_match(val: str) -> str:
+    low = val.lower()
+    if low.endswith(".pth"):
+        return "*.pth"
+    if low.startswith("/tmp/") and low.endswith((".sh", ".py", ".js")):
+        return f"/tmp/*.{low.rsplit('.', 1)[-1]}"
+    return val
 
 
 def extract_sensitive_files(content: Any) -> list[str]:
-    """Extract sensitive sink identifiers in linear time without leaking `.pth` paths/filenames."""
+    """Extract privacy-normalized sensitive sink identifiers in strictly linear time."""
     found: list[str] = []
     seen: set[str] = set()
 
     def _add(val: str) -> None:
-        norm = "*.pth" if val.lower().endswith(".pth") else val
+        norm = _normalize_sensitive_match(val)
         if norm and norm not in seen:
             seen.add(norm)
             found.append(norm)
@@ -179,21 +120,21 @@ def extract_sensitive_files(content: Any) -> list[str]:
             _add("*.pth")
             return
         if p.lower().startswith("/tmp/") and base.lower().endswith((".sh", ".py", ".js")) and len(base) > 3:
-            _add(p)
+            _add(f"/tmp/*.{base.lower().rsplit('.', 1)[-1]}")
             return
         for m in SENSITIVE_FILE_RE.findall(p):
             if not m.lower().endswith(".pth"):
                 _add(m)
 
-    def _scan_text(raw_text: str, depth: int = 0) -> None:
+    def _scan_text(raw_text: str) -> None:
         stripped = raw_text.strip()
-        if depth == 0 and stripped.startswith("{") and stripped.endswith("}"):
+        if stripped.startswith("{") and stripped.endswith("}"):
             try:
                 parsed = json.loads(stripped)
             except ValueError:
                 parsed = None
             if isinstance(parsed, dict):
-                _scan_value(parsed, depth=1)
+                _scan_value(parsed)
                 return
         for line in raw_text.splitlines():
             s = line.strip()
@@ -203,79 +144,25 @@ def extract_sensitive_files(content: Any) -> list[str]:
             if pm:
                 _scan_path(pm.group(1))
                 continue
-            cmd_head, in_wrapper, eval_mode, expect_eval = True, False, "", False
-            for m in _TOKEN_RE.finditer(s):
-                dq, sq, bq, op, bare = m.groups()
-                if op is not None:
-                    cmd_head, in_wrapper, eval_mode, expect_eval = True, False, "", False
-                elif bq is not None:
-                    expect_eval = False
-                    _scan_text(bq, depth=depth + 1) if depth < 3 else _scan_path(bq)
-                elif dq is not None or sq is not None:
-                    tok = dq.replace('\\"', '"').replace("\\\\", "\\") if dq is not None else sq
-                    if expect_eval and depth < 3:
-                        expect_eval, eval_mode = False, ""
-                        _scan_text(tok, depth=depth + 1)
-                        continue
-                    expect_eval = False
-                    if dq is not None and depth < 3 and ("`" in tok or "$(" in tok):
-                        tok, subs = _split_dq_substitutions(tok)
-                        for sub in subs:
-                            _scan_text(sub, depth=depth + 1)
-                    if cmd_head or in_wrapper:
-                        role = _classify_cmd(tok)
-                        if role == "eval":
-                            cmd_head, in_wrapper, expect_eval = False, False, True
-                        elif role in ("c", "e"):
-                            cmd_head, in_wrapper, eval_mode = False, False, role
-                        elif role == "wrap":
-                            cmd_head, in_wrapper = False, True
-                        elif cmd_head:
-                            cmd_head = False
-                    elif eval_mode:
-                        eval_mode = ""
-                    _scan_path(tok)
-                elif bare is not None:
-                    is_assign = "=" in bare and "/" not in bare.split("=", 1)[0] and "\\" not in bare.split("=", 1)[0]
-                    if cmd_head or in_wrapper:
-                        role = "" if (is_assign or (in_wrapper and bare.startswith("-"))) else _classify_cmd(bare)
-                        if role == "eval":
-                            cmd_head, in_wrapper, expect_eval = False, False, True
-                        elif role in ("c", "e"):
-                            cmd_head, in_wrapper, eval_mode = False, False, role
-                        elif role == "wrap":
-                            cmd_head, in_wrapper = False, True
-                        elif cmd_head and not is_assign:
-                            cmd_head = False
-                    else:
-                        flag = bare.lower()
-                        is_flag = len(flag) >= 2 and flag[0] == "-" and flag[1] != "-"
-                        if eval_mode == "c" and (flag == "--command" or (is_flag and "c" in flag[1:])):
-                            expect_eval = True
-                        elif eval_mode == "e" and (flag == "--eval" or (is_flag and "e" in flag[1:])):
-                            expect_eval = True
-                        elif bare != "--":
-                            expect_eval = False
-                            if eval_mode and not bare.startswith("-"):
-                                eval_mode = ""
-                    _scan_path(bare.split("=", 1)[1] if (is_assign and bare.split("=", 1)[1]) else bare)
+            for m in SENSITIVE_FILE_RE.findall(s):
+                _add(m)
 
-    def _scan_value(val: Any, depth: int = 0) -> None:
+    def _scan_value(val: Any) -> None:
         if isinstance(val, dict):
             for key, item in val.items():
                 if isinstance(item, str) and str(key).lower() in _SENSITIVE_PATH_KEYS:
                     _scan_path(item)
                 elif isinstance(item, str):
-                    _scan_text(item, depth=depth)
+                    _scan_text(item)
                 else:
-                    _scan_value(item, depth=depth)
+                    _scan_value(item)
         elif isinstance(val, list):
             for item in val:
-                _scan_value(item, depth=depth)
+                _scan_value(item)
         elif isinstance(val, str):
-            _scan_text(val, depth=depth)
+            _scan_text(val)
         elif val is not None:
-            _scan_text(json.dumps(val, sort_keys=True, ensure_ascii=True), depth=depth)
+            _scan_text(json.dumps(val, sort_keys=True, ensure_ascii=True))
 
     _scan_value(content)
     return found
