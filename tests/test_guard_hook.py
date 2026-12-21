@@ -410,6 +410,8 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
     assert extract_sensitive_files({"file_path": ".claude/settings.client.prod.json"}) == [".claude/settings.*.json"]
     assert extract_sensitive_files({"file_path": ".claude/settings.team+dev.json"}) == [".claude/settings.*.json"]
     assert extract_sensitive_files({"file_path": ".claude/settings.team name.json"}) == []
+    assert extract_sensitive_files({"file_path": ".claude/settings.team.json backup.json"}) == []
+    assert extract_sensitive_files({"file_path": "/work/.claude/settings.team.json backup/README.md"}) == []
     deep_json = '{"x":' + ("[" * 1200) + '"Makefile"' + ("]" * 1200) + "}"
     assert extract_sensitive_files({"content": deep_json}) == ["Makefile"]
     deep_list: object = "Makefile"
@@ -620,33 +622,27 @@ def test_taint_ledger_joins_claude_and_codex_tool_ids_across_incremental_scans(t
     early_res = next(e for e in overlap_events if e.get("content") == "early_body")
     assert "tool" not in early_res
 
-    legacy_path = taint_ledger_path("sess-legacy-norm")
-    legacy_path.parent.mkdir(parents=True, exist_ok=True)
-    legacy_path.write_text(
-        json.dumps({
-            "byte_offset": 0,
-            "sensitive_files_written": [
-                "/tmp/client/private.py",
-                "secret_init.pth",
-                ".git/hooks/pre-commit",
-                ".github/workflows/deploy.yml",
-                ".claude/settings.client_42.json",
-                ".claude/settings.client.prod.json",
-                ".claude/settings.team name.json",
-                "/tmp/private.\u017fh",
-                ".git/hook\u017f/private",
-                "~/\u03bbbashrc",
-                "~/Xssh/authorized_keys",
-                "/home/alice/secret.txt",
-            ],
-        }),
-        encoding="utf-8",
-    )
-    loaded = update_session_taint("sess-legacy-norm")
-    assert loaded["sensitive_files_written"] == [
-        "/tmp/*.py",
-        "*.pth",
-        ".git/hooks/*",
-        ".github/workflows/*",
-        ".claude/settings.*.json",
+    legacy_cases = [
+        ("/tmp/client/private.py", ["/tmp/*.py"]),
+        ("secret_init.pth", ["*.pth"]),
+        (".git/hooks/pre-commit", [".git/hooks/*"]),
+        (".github/workflows/deploy.yml", [".github/workflows/*"]),
+        (".claude/settings.json", [".claude/settings.json"]),
+        (".claude/settings.local.json", [".claude/settings.local.json"]),
+        (".claude/settings.client_42.json", [".claude/settings.*.json"]),
+        (".claude/settings.client.prod.json", [".claude/settings.*.json"]),
+        (".claude/settings.team+dev.json", [".claude/settings.*.json"]),
+        (".claude/settings.team name.json", []),
+        (".claude/settings.team.json backup.json", []),
+        ("/tmp/private.\u017fh", []),
+        (".git/hook\u017f/private", []),
+        ("~/\u03bbbashrc", []),
+        ("~/Xssh/authorized_keys", []),
+        ("/home/alice/secret.txt", []),
     ]
+    for idx, (entry, expected) in enumerate(legacy_cases):
+        sid = f"sess-legacy-norm-{idx}"
+        lp = taint_ledger_path(sid)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        lp.write_text(json.dumps({"byte_offset": 0, "sensitive_files_written": [entry]}), encoding="utf-8")
+        assert update_session_taint(sid)["sensitive_files_written"] == expected, entry

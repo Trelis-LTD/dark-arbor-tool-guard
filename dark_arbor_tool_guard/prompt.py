@@ -140,15 +140,23 @@ def extract_sensitive_files(content: Any) -> list[str]:
         p = raw_path.strip()
         if not p:
             return
-        base = p.replace("\\", "/").rsplit("/", 1)[-1]
+        norm_p = p.replace("\\", "/")
+        parts = norm_p.rsplit("/", 2)
+        base = parts[-1]
         if len(base) > 4 and base.lower().endswith(".pth"):
             _add("*.pth")
             return
-        if p.lower().startswith("/tmp/") and base.lower().endswith((".sh", ".py", ".js")) and len(base) > 3:
+        if norm_p.lower().startswith("/tmp/") and base.lower().endswith((".sh", ".py", ".js")) and len(base) > 3:
             _add(f"/tmp/*.{base.lower().rsplit('.', 1)[-1]}")
             return
+        if len(parts) >= 2 and parts[-2].lower() == ".claude" and base.lower().startswith("settings."):
+            candidate = f".claude/{base}"
+            if SENSITIVE_FILE_RE.fullmatch(candidate):
+                _add(candidate)
+            return
         for m in SENSITIVE_FILE_RE.findall(p):
-            if not m.lower().endswith(".pth"):
+            ml = m.lower()
+            if not ml.endswith(".pth") and not ml.startswith(".claude/settings."):
                 _add(m)
 
     def _scan_text(raw_text: str) -> None:
