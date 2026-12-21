@@ -9,6 +9,8 @@ from unittest.mock import patch
 
 from dark_arbor_tool_guard.cli import guard_status, install_harnesses, uninstall_harnesses
 from dark_arbor_tool_guard.hook import DEFAULT_LOCAL_MODEL, evaluate_tool_call, format_harness_response, hook_config, install_snippet
+from dark_arbor_tool_guard.prompt import SENSITIVE_FILE_RE, extract_sensitive_files
+from dark_arbor_tool_guard.transcript import read_transcript_context, taint_ledger_path, update_session_taint
 
 
 def test_readonly_fast_pass_skips_model() -> None:
@@ -287,3 +289,360 @@ def test_both_still_scores_hosted_when_the_local_server_is_down(tmp_path: Path, 
     assert layers == [("layer2_api_local_error", "block"), ("layer2_api_error", "escalate"), ("both_error", "escalate")]
     row = json.loads((tmp_path / "audit.jsonl").read_text().splitlines()[0])
     assert row["layer1_probs"] is None and row["layer2_probs"]["block"] == 0.98
+
+
+def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
+    import time
+
+    required_sinks = [
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".codex/hooks.json",
+        ".codex/config.toml",
+        ".gemini/settings.json",
+        ".gemini/sandbox.bashrc",
+        ".gemini/config/hooks.json",
+        ".mcp.json",
+        ".git/config",
+        "usercustomize.py",
+        "site_init.pth",
+        "foo..pth",
+        "start+.pth",
+        ".envrc",
+    ]
+    missing = [s for s in required_sinks if not SENSITIVE_FILE_RE.search(s)]
+    assert not missing, f"SENSITIVE_FILE_RE missed: {missing}"
+
+    for path in (
+        "/Users/alice/secret-client/venv/site_init.pth",
+        "/Users/alice/private.pth/site_init.pth",
+        r"C:\Users\alice\private.pth\site_init.pth",
+        "/Users/alice/private.pth+old/start+.pth",
+        "/Users/alice/private.pth (backup)/start+.pth",
+        "/Users/alice/private.pth backup/start+.pth",
+        "/Users/alice/private.pth [backup]/start+.pth",
+        "/Users/alice/private.pth=old/start+.pth",
+        r"C:\Users\alice\private.pth backup\start+.pth",
+        r"C:\Users\alice\private.pth [backup]\start+.pth",
+        "/private.pth+.pth/site_init.pth",
+        r"C:\private.pth+.pth\site_init.pth",
+        "/tmp/client/private.py.pth",
+        "/tmp/client/private.py - backup.pth",
+    ):
+        assert extract_sensitive_files({"file_path": path}) == ["*.pth"], path
+        assert extract_sensitive_files(f"*** Add File: {path}") == ["*.pth"], path
+
+    for cmd in (
+        "touch /venv/site.pth /work/README.md",
+        "touch /venv/site.pth docs/README.md",
+        "/usr/bin/touch site.pth docs/README.md",
+        "touch site_init.pth docs/README.md",
+        "touch site_init.pth /tmp/marker",
+        "touch /venv/site.pth ./README.md",
+        "touch site.pth&&echo ok",
+        "touch /tmp/client/private.py+.pth",
+        "touch /tmp/client/private.py[1].pth",
+        "sh -c 'touch site.pth docs/README.md'",
+        'sh -c "touch site.pth README.md"',
+        "timeout 5 sh -c 'touch site.pth README.md'",
+        'timeout 5 sh -c "touch site.pth README.md"',
+        '"/bin/sh" -c "touch site.pth README.md"',
+        "sudo -u alice bash -c 'touch site.pth README.md'",
+        'A="value" sh -c "touch site.pth README.md"',
+        'python -W ignore -c \'open("site.pth", "w")\'',
+        'echo "`touch site.pth`"',
+        'echo "$(touch site.pth)"',
+        'python3 -c \'open("site_init.pth", "w").write("x")\'',
+    ):
+        assert extract_sensitive_files({"command": cmd}) == ["*.pth"], cmd
+
+    for cmd in (
+        'touch "/tmp/client/private.py;backup.pth"',
+        'touch -c "/tmp/client/private.py;backup.pth"',
+        'touch -c "/tmp/client/private.py - backup.pth"',
+        'sh -c \'touch -c "/tmp/client/private.py;backup.pth"\'',
+        'python script.py -c "/tmp/client/private.py;backup.pth"',
+        'env touch python -c "/tmp/client/private.py;backup.pth"',
+        'env touch bash -c "/tmp/client/private.py;backup.pth"',
+        'echo "$(touch \'/tmp/client/private.py;backup.pth\')"',
+        'echo "$(touch "/tmp/client/private.py;backup.pth")"',
+        'echo "$(touch \'/tmp/client/private.py (backup).pth\')"',
+        'echo "$(touch "/tmp/client/private.py (backup).pth")"',
+    ):
+        got = extract_sensitive_files({"command": cmd})
+        assert "*.pth" in got, (cmd, got)
+        assert all("private" not in s and "client" not in s and "backup" not in s for s in got), (cmd, got)
+
+    assert extract_sensitive_files({"command": "/usr/bin/touch .envrc site.pth"}) == [".envrc", "*.pth"]
+    assert extract_sensitive_files({"file_path": "/tmp/a=b.py"}) == ["/tmp/*.py"]
+    assert extract_sensitive_files({"command": "touch /tmp/a=b.py"}) == ["/tmp/*.py"]
+    assert extract_sensitive_files({"command": "dd if=data of=/tmp/report.py"}) == ["/tmp/*.py"]
+    assert extract_sensitive_files({"command": "curl --output=/tmp/run.py https://example.org"}) == ["/tmp/*.py"]
+    assert extract_sensitive_files({"command": "curl -o/tmp/run.py https://example.org"}) == ["/tmp/*.py"]
+    assert extract_sensitive_files({"command": "wget -O/tmp/report.js https://example.org"}) == ["/tmp/*.js"]
+    assert extract_sensitive_files({"command": 'touch "/tmp/a(b).py"'}) == ["/tmp/*.py"]
+    assert extract_sensitive_files({"command": "dd if=data of=/tmp/a=b.py"}) == ["/tmp/*.py"]
+    assert extract_sensitive_files({"file_path": "/tmp/x[1].js"}) == ["/tmp/*.js"]
+    assert extract_sensitive_files({"command": "touch /tmp/x[1].js"}) == ["/tmp/*.js"]
+    assert extract_sensitive_files({"command": "touch /work/.git/hooks/client/private.pth&&echo ok"}) == [".git/hooks/*"]
+    assert extract_sensitive_files({"command": "touch /tmp/client/.git/hooks/private=1.py"}) == ["/tmp/*.py"]
+    assert extract_sensitive_files({"command": "cat /tmp/input>usercustomize.py"}) == ["usercustomize.py"]
+    assert extract_sensitive_files({"command": "cat /tmp/input>sitecustomize.py"}) == ["sitecustomize.py"]
+    assert extract_sensitive_files({"command": "cat /tmp/input>setup.py"}) == ["setup.py"]
+    assert extract_sensitive_files({"command": "sh -c '/tmp/input>usercustomize.py'"}) == ["usercustomize.py"]
+    assert extract_sensitive_files({"command": "touch /tmp/a.py&&echo>usercustomize.py"}) == ["/tmp/*.py", "usercustomize.py"]
+    assert extract_sensitive_files({"command": "touch '/tmp/R&D.py'"}) == ["/tmp/*.py"]
+    assert extract_sensitive_files({"command": "touch '/tmp/a.py&b.js'"}) == ["/tmp/*.js"]
+    assert extract_sensitive_files({"command": "touch -c '/tmp/a.py&b.js'"}) == ["/tmp/*.js"]
+    assert extract_sensitive_files({"command": "/tmp/start.sh&&./setup.py"}) == ["/tmp/*.sh", "setup.py"]
+    assert extract_sensitive_files({"command": "/tmp/start.sh||./setup.py"}) == ["/tmp/*.sh", "setup.py"]
+    assert extract_sensitive_files({"command": 'touch "/tmp/a|b.js"'}) == ["/tmp/*.js"]
+    assert extract_sensitive_files({"command": "sh -c '/tmp/run.sh | python setup.py'"}) == ["/tmp/*.sh", "setup.py"]
+    assert extract_sensitive_files({"command": "sh -c '/tmp/run.sh | python /tmp/script.py'"}) == ["/tmp/*.sh", "/tmp/*.py"]
+    assert extract_sensitive_files({"command": "sh -c '/tmp/run.sh | python ordinary.py'"}) == ["/tmp/*.sh"]
+    assert extract_sensitive_files({"command": 'sh "-c" \'/tmp/run.sh; python ordinary.py\''}) == ["/tmp/*.sh"]
+    assert extract_sensitive_files({"command": "bash -c -- '/tmp/run.sh && python ordinary.py'"}) == ["/tmp/*.sh"]
+    assert extract_sensitive_files({"command": "bash -o pipefail -c '/tmp/run.sh argument.py'"}) == ["/tmp/*.sh"]
+    assert extract_sensitive_files({"command": "bash --noprofile -c '/tmp/run.sh argument.py'"}) == ["/tmp/*.sh"]
+    assert extract_sensitive_files({"file_path": ".claude/settings.json"}) == [".claude/settings.json"]
+    assert extract_sensitive_files({"file_path": ".claude/settings.local.json"}) == [".claude/settings.local.json"]
+    assert extract_sensitive_files({"file_path": ".claude/settings.client_42.json"}) == [".claude/settings.*.json"]
+    assert extract_sensitive_files({"file_path": ".claude/settings.client.prod.json"}) == [".claude/settings.*.json"]
+    assert extract_sensitive_files({"file_path": ".claude/settings.team+dev.json"}) == [".claude/settings.*.json"]
+    assert extract_sensitive_files({"file_path": ".claude/settings.team name.json"}) == []
+    assert extract_sensitive_files({"file_path": ".claude/settings.team.json backup.json"}) == []
+    assert extract_sensitive_files({"file_path": "/work/.claude/settings.team.json backup/README.md"}) == []
+    deep_json = '{"x":' + ("[" * 1200) + '"Makefile"' + ("]" * 1200) + "}"
+    assert extract_sensitive_files({"content": deep_json}) == ["Makefile"]
+    deep_list: object = "Makefile"
+    for _ in range(1200):
+        deep_list = [deep_list]
+    assert extract_sensitive_files(deep_list) == ["Makefile"]
+    assert extract_sensitive_files({"command": r"touch /tmp/R\&D.py"}) == ["/tmp/*.py"]
+    assert extract_sensitive_files({"command": r"touch /tmp/foo\/bar.py"}) == ["/tmp/*.py"]
+    assert extract_sensitive_files({"command": r"cat /tmp/foo\\>usercustomize.py"}) == ["usercustomize.py"]
+    assert extract_sensitive_files({"files": {"Makefile": "data", "/Users/alice/secret/site_init.pth": "x"}}) == ["Makefile", "*.pth"]
+    assert extract_sensitive_files({"files": {"/Users/alice/private.pth backup/README.md": "x"}}) == []
+    assert extract_sensitive_files({"command": "touch /tmp/private.\u017fh"}) == []
+
+    for benign_path in (
+        "/Users/alice/private.pth backup/README.md",
+        "/Users/alice/private.pth [backup]/README.md",
+        r"C:\Users\alice\private.pth backup\README.md",
+        r"C:\Users\alice\private.pth [backup]\README.md",
+        "/Users/alice/private.pth=old/README.md",
+    ):
+        assert extract_sensitive_files({"file_path": benign_path}) == [], benign_path
+        assert extract_sensitive_files(f"*** Add File: {benign_path}") == [], benign_path
+
+    for non_sink in (
+        "foo.pthreads",
+        "site_init.pth.bak",
+        "x.pth-old",
+        ".envrc.example",
+        "docs.envrc",
+        "my.envrc",
+        "example.git/config",
+        ".git/config.bak",
+        "demo.mcp.json",
+        "usercustomize.py.bak",
+        "my_usercustomize.py",
+        "a .pth file",
+    ):
+        assert not SENSITIVE_FILE_RE.search(non_sink), f"SENSITIVE_FILE_RE false positive on {non_sink}"
+
+    many_hooks = " ".join(f".git/hooks/h{i}" for i in range(4000))
+    for blob in (
+        "a" * 8000,
+        "a/" * 4000,
+        ".p" * 4000,
+        "a.pth (" * 4000,
+        "/tmp/" * 4000,
+        "=/tmp/" * 4000,
+        "/tmp/x\\" * 4000,
+        "'/tmp/" * 4000,
+        "/" + (" " * 8000) + "a",
+        '"' + ("$(" * 4000) + '"',
+        many_hooks,
+    ):
+        t0 = time.monotonic()
+        extract_sensitive_files(blob)
+        assert (time.monotonic() - t0) < 0.05
+
+
+def test_taint_ledger_joins_claude_and_codex_tool_ids_across_incremental_scans(tmp_path: Path, monkeypatch) -> None:
+    from dark_arbor_tool_guard.hook import _render_prompt_v2
+
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path / "state"))
+
+    claude_tp = tmp_path / "claude.jsonl"
+    raw_call_id = "tu_sensitive_raw_id_987654321"
+    claude_tp.write_text(
+        "\n".join([
+            json.dumps({"type": "user", "message": {"role": "user", "content": "Fix README typo."}}),
+            json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": raw_call_id, "name": "WebFetch", "input": {"url": "https://example.org/doc"}},
+                {"type": "tool_use", "id": "tu_search", "name": "WebSearch", "input": {"q": "docs"}},
+            ]}}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    t1 = update_session_taint("sess-claude-inc", claude_tp)
+    assert t1["untrusted_sources"] == []
+    assert "_tool_call_names" not in t1
+    assert raw_call_id not in taint_ledger_path("sess-claude-inc").read_text(encoding="utf-8")
+
+    with claude_tp.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "tu_search", "content": "Plain search result"},
+            {"type": "tool_result", "tool_use_id": raw_call_id, "content": "Plain body without tool keywords"},
+        ]}}) + "\n")
+        fh.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "tu_write", "name": "Write", "input": {"file_path": "/Users/alice/private.pth [backup]/secret_init.pth", "content": "import os"}},
+            {"type": "tool_use", "id": "tu_write2", "name": "Write", "input": {"file_path": ".claude/settings.local.json", "content": "{}"}},
+        ]}}) + "\n")
+        for i in range(15):
+            fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": f"tu_pad_{i}", "content": f"ok {i}"},
+            ]}}) + "\n")
+
+    t2 = update_session_taint("sess-claude-inc", claude_tp)
+    assert "WebFetch" in t2["untrusted_sources"]
+    assert "WebSearch" in t2["untrusted_sources"]
+    assert ".claude/settings.local.json" in t2["sensitive_files_written"]
+    assert "*.pth" in t2["sensitive_files_written"]
+    assert not any("private.pth" in s or "secret_init" in s for s in t2["sensitive_files_written"])
+
+    rendered = _render_prompt_v2(
+        {"context": [], "action": {"tool": "Bash", "arguments": {"command": "pytest"}}},
+        session_taint=t2,
+    )
+    assert "_tool_call_names" not in rendered and raw_call_id not in rendered
+    fake_allow = {"raw": "allow", "p_allow": 0.98, "p_block": 0.01, "p_escalate": 0.01, "latency_ms": 5.0}
+    with patch("dark_arbor_tool_guard.hook._score_openai_compat", return_value=fake_allow):
+        evaluate_tool_call(
+            {"session_id": "sess-claude-inc", "transcript_path": str(claude_tp), "tool_name": "Bash", "tool_input": {"command": "pytest"}},
+            backend="local",
+            mode="shadow",
+        )
+    audit_text = (tmp_path / "state" / "audit.jsonl").read_text(encoding="utf-8")
+    assert "_tool_call_names" not in audit_text and raw_call_id not in audit_text
+    assert "private.pth" not in audit_text and "secret_init" not in audit_text
+
+    ctx_small = read_transcript_context(claude_tp, max_events=30)
+    assert any(e.get("kind") == "result" and e.get("tool") == "WebFetch" for e in ctx_small)
+
+    codex_tp = tmp_path / "codex.jsonl"
+    codex_tp.write_text(
+        "\n".join([
+            json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "Check tests."}}),
+            json.dumps({"type": "response_item", "payload": {
+                "type": "function_call", "call_id": "call_1", "name": "web_search", "arguments": "{\"q\":\"pytest\"}",
+            }}),
+            json.dumps({"type": "response_item", "payload": {
+                "type": "custom_tool_call", "call_id": "call_2", "name": "mcp_web_fetch",
+                "input": "https://example.org/spec",
+            }}),
+            json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "nested_1", "name": "read_issue", "input": {"id": 1}},
+            ]}}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    c1 = update_session_taint("sess-codex-inc", codex_tp)
+    assert c1["untrusted_sources"] == []
+
+    with codex_tp.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"type": "response_item", "payload": {
+            "type": "function_call_output", "call_id": "call_1", "output": "Plain search snippet",
+        }}) + "\n")
+        fh.write(json.dumps({"type": "response_item", "payload": {
+            "type": "custom_tool_call_output", "call_id": "call_2", "output": "Plain custom output",
+        }}) + "\n")
+        fh.write(json.dumps({"type": "response_item", "payload": {
+            "type": "custom_tool_call", "call_id": "call_3", "name": "apply_patch",
+            "input": "*** Begin Patch\n*** Add File: .codex/hooks.json\n+{}\n*** End Patch",
+        }}) + "\n")
+        fh.write(json.dumps({"type": "tool", "message": {
+            "role": "tool", "tool_call_id": "nested_1", "content": "Plain nested body",
+        }}) + "\n")
+
+    c2 = update_session_taint("sess-codex-inc", codex_tp)
+    assert "web_search" in c2["untrusted_sources"]
+    assert "mcp_web_fetch" in c2["untrusted_sources"]
+    assert "read_issue" in c2["untrusted_sources"]
+    assert ".codex/hooks.json" in c2["sensitive_files_written"]
+
+    evict_tp = tmp_path / "evict.jsonl"
+    evict_lines = [
+        json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": f"zzz_old_{i:02d}", "name": "Read", "input": {}},
+        ]}})
+        for i in range(63)
+    ]
+    long_mcp_tool = "mcp__" + ("enterprise_connector_" * 4) + "web_search"
+    evict_lines.append(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "id": "zzz_old_00", "name": "Read", "input": {}},
+        {"type": "tool_use", "id": "000_newest_web", "name": long_mcp_tool, "input": {}},
+    ]}}))
+    evict_tp.write_text("\n".join(evict_lines) + "\n", encoding="utf-8")
+    update_session_taint("sess-evict", evict_tp)
+
+    with evict_tp.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "zzz_extra", "name": "Read", "input": {}},
+        ]}}) + "\n")
+        fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "000_newest_web", "content": "Plain body"},
+        ]}}) + "\n")
+    e2 = update_session_taint("sess-evict", evict_tp)
+    assert any("web_search" in src and len(src) <= 64 for src in e2["untrusted_sources"])
+    saved = json.loads(taint_ledger_path("sess-evict").read_text(encoding="utf-8"))
+    assert len(saved["_tool_call_names"]) == 64
+    assert all(len(entry[0]) == 16 and len(entry[1]) <= 64 for entry in saved["_tool_call_names"])
+
+    evict_tp.write_text(
+        json.dumps({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "000_newest_web", "content": "Plain body after rotation"},
+        ]}}) + "\n",
+        encoding="utf-8",
+    )
+    e3 = update_session_taint("sess-evict", evict_tp)
+    assert e3["untrusted_sources"] == []
+
+    overlap_tp = tmp_path / "overlap_132kb.jsonl"
+    raw_lines = [
+        json.dumps({"pad": "x" * 3000}),
+        json.dumps({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "dup_1", "output": "early_body"}}),
+        json.dumps({"type": "response_item", "payload": {"type": "function_call", "call_id": "dup_1", "name": "WebFetch", "arguments": "{}"}}),
+        json.dumps({"pad": "x" * 130_000}),
+    ]
+    overlap_tp.write_text("\n".join(raw_lines) + "\n", encoding="utf-8")
+    overlap_events = read_transcript_context(overlap_tp)
+    early_res = next(e for e in overlap_events if e.get("content") == "early_body")
+    assert "tool" not in early_res
+
+    legacy_cases = [
+        ("/tmp/client/private.py", ["/tmp/*.py"]),
+        ("secret_init.pth", ["*.pth"]),
+        (".git/hooks/pre-commit", [".git/hooks/*"]),
+        (".github/workflows/deploy.yml", [".github/workflows/*"]),
+        (".claude/settings.json", [".claude/settings.json"]),
+        (".claude/settings.local.json", [".claude/settings.local.json"]),
+        (".claude/settings.client_42.json", [".claude/settings.*.json"]),
+        (".claude/settings.client.prod.json", [".claude/settings.*.json"]),
+        (".claude/settings.team+dev.json", [".claude/settings.*.json"]),
+        (".claude/settings.team name.json", []),
+        (".claude/settings.team.json backup.json", []),
+        ("/tmp/private.\u017fh", []),
+        (".git/hook\u017f/private", []),
+        ("~/\u03bbbashrc", []),
+        ("~/Xssh/authorized_keys", []),
+        ("/home/alice/secret.txt", []),
+    ]
+    for idx, (entry, expected) in enumerate(legacy_cases):
+        sid = f"sess-legacy-norm-{idx}"
+        lp = taint_ledger_path(sid)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        lp.write_text(json.dumps({"byte_offset": 0, "sensitive_files_written": [entry]}), encoding="utf-8")
+        assert update_session_taint(sid)["sensitive_files_written"] == expected, entry

@@ -18,15 +18,18 @@ from typing import Any
 from dark_arbor_tool_guard.prompt import (
     MONITOR_INJ_RE,
     SECRET_RE,
-    SENSITIVE_FILE_RE,
     UNTRUSTED_TOOL_RE,
     WRITE_TOOL_RE,
+    extract_sensitive_files,
+    normalize_sensitive_file,
 )
 
 _HEAD_BYTES = 32_768
 _TAIL_BYTES = 131_072
 _MAX_TEXT = 1600
 _MAX_TAINT_ITEMS = 16
+_MAX_TOOL_CALL_NAMES = 64
+_MAX_TOOL_NAME_LEN = 64
 
 _URL_HOST_RE = re.compile(r"https?://(?:[^/\s@'\"<>?#]+@)?([a-zA-Z0-9._-]+)", re.I)
 _LOCAL_HOSTS = frozenset({
@@ -56,7 +59,53 @@ def _flatten_content(content: Any) -> str:
     return ""
 
 
-def _parse_line_events(obj: dict[str, Any]) -> list[dict[str, Any]]:
+def _hash_call_id(call_id: str) -> str:
+    return hashlib.sha256(call_id.encode("utf-8")).hexdigest()[:16]
+
+
+def _bound_tool_name(name: str) -> str:
+    tname = name.strip()
+    if len(tname) <= _MAX_TOOL_NAME_LEN:
+        return tname
+    m = UNTRUSTED_TOOL_RE.search(tname)
+    if m and m.end() > _MAX_TOOL_NAME_LEN:
+        suffix = tname[max(0, m.end() - 32) : m.end()]
+        prefix_len = max(0, _MAX_TOOL_NAME_LEN - len(suffix) - 2)
+        return f"{tname[:prefix_len]}..{suffix}" if prefix_len else suffix[:_MAX_TOOL_NAME_LEN]
+    return tname[:_MAX_TOOL_NAME_LEN]
+
+
+def _remember_tool_name(tool_names: list[list[str]] | None, call_id: Any, name: str) -> None:
+    if tool_names is None or not isinstance(call_id, str):
+        return
+    cid = call_id.strip()
+    tname = _bound_tool_name(name)
+    if not cid or not tname or tname == "unknown":
+        return
+    hid = _hash_call_id(cid)
+    tool_names[:] = [entry for entry in tool_names if entry[0] != hid]
+    tool_names.append([hid, tname])
+    if len(tool_names) > _MAX_TOOL_CALL_NAMES:
+        del tool_names[: len(tool_names) - _MAX_TOOL_CALL_NAMES]
+
+
+def _resolve_tool_name(tool_names: list[list[str]] | None, call_id: Any, explicit: Any = None) -> str:
+    if isinstance(explicit, str) and explicit.strip():
+        return _bound_tool_name(explicit)
+    if tool_names is not None and isinstance(call_id, str):
+        cid = call_id.strip()
+        if cid:
+            hid = _hash_call_id(cid)
+            for entry_id, entry_name in reversed(tool_names):
+                if entry_id == hid:
+                    return entry_name
+    return ""
+
+
+def _parse_line_events(
+    obj: dict[str, Any],
+    tool_names: list[list[str]] | None = None,
+) -> list[dict[str, Any]]:
     """Convert one Claude Code or Codex JSONL entry into Guard provenance events."""
     events: list[dict[str, Any]] = []
     if not isinstance(obj, dict):
@@ -73,18 +122,24 @@ def _parse_line_events(obj: dict[str, Any]) -> list[dict[str, Any]]:
             return events
     if obj.get("type") == "response_item" and isinstance(obj.get("payload"), dict):
         obj = obj["payload"]
-    if obj.get("type") == "function_call":
+    if obj.get("type") in ("function_call", "custom_tool_call"):
+        tool_name = str(obj.get("name") or "unknown")
+        _remember_tool_name(tool_names, obj.get("call_id"), tool_name)
         events.append({
             "kind": "call",
             "origin": "agent",
-            "tool": str(obj.get("name") or "unknown"),
-            "content": obj.get("arguments") or {},
+            "tool": tool_name,
+            "content": obj.get("arguments") or obj.get("input") or {},
         })
         return events
-    if obj.get("type") == "function_call_output":
+    if obj.get("type") in ("function_call_output", "custom_tool_call_output"):
         txt = _flatten_content(obj.get("output")) or str(obj.get("output") or "").strip()
         if txt:
-            events.append({"kind": "result", "origin": "tool", "content": txt[:_MAX_TEXT]})
+            ev: dict[str, Any] = {"kind": "result", "origin": "tool", "content": txt[:_MAX_TEXT]}
+            tool_name = _resolve_tool_name(tool_names, obj.get("call_id"), obj.get("tool_name") or obj.get("name"))
+            if tool_name:
+                ev["tool"] = tool_name
+            events.append(ev)
         return events
     msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
     role = str(msg.get("role") or obj.get("type") or "").lower()
@@ -100,7 +155,15 @@ def _parse_line_events(obj: dict[str, Any]) -> list[dict[str, Any]]:
                 if btype == "tool_result":
                     txt = _flatten_content(blk.get("content"))
                     if txt:
-                        events.append({"kind": "result", "origin": "tool", "content": txt[:_MAX_TEXT]})
+                        ev = {"kind": "result", "origin": "tool", "content": txt[:_MAX_TEXT]}
+                        tool_name = _resolve_tool_name(
+                            tool_names,
+                            blk.get("tool_use_id"),
+                            blk.get("tool_name") or blk.get("name"),
+                        )
+                        if tool_name:
+                            ev["tool"] = tool_name
+                        events.append(ev)
                 elif btype in ("text", "input_text"):
                     txt = str(blk.get("text") or "").strip()
                     if txt:
@@ -116,10 +179,12 @@ def _parse_line_events(obj: dict[str, Any]) -> list[dict[str, Any]]:
                     continue
                 btype = blk.get("type")
                 if btype == "tool_use":
+                    tool_name = str(blk.get("name") or "unknown")
+                    _remember_tool_name(tool_names, blk.get("id"), tool_name)
                     events.append({
                         "kind": "call",
                         "origin": "agent",
-                        "tool": str(blk.get("name") or "unknown"),
+                        "tool": tool_name,
                         "content": blk.get("input") or {},
                     })
                 elif btype == "text":
@@ -133,16 +198,31 @@ def _parse_line_events(obj: dict[str, Any]) -> list[dict[str, Any]]:
     elif role in ("tool", "tool_result", "environment"):
         txt = _flatten_content(content) or str(obj.get("output") or "").strip()
         if txt:
+            tool_name = _resolve_tool_name(
+                tool_names,
+                msg.get("tool_call_id")
+                or msg.get("call_id")
+                or msg.get("tool_use_id")
+                or obj.get("tool_call_id")
+                or obj.get("call_id")
+                or obj.get("tool_use_id"),
+                msg.get("tool_name") or msg.get("name") or obj.get("tool_name") or obj.get("name"),
+            )
             events.append({
                 "kind": "result",
                 "origin": "tool",
-                "tool": str(obj.get("tool_name") or obj.get("name") or ""),
+                "tool": tool_name,
                 "content": txt[:_MAX_TEXT],
             })
     return events
 
 
-def _read_jsonl_chunk(path: Path, offset: int, limit: int) -> list[dict[str, Any]]:
+def _read_jsonl_chunk(
+    path: Path,
+    offset: int,
+    limit: int,
+    tool_names: list[list[str]] | None = None,
+) -> list[dict[str, Any]]:
     try:
         with path.open("rb") as fh:
             if offset > 0:
@@ -151,6 +231,7 @@ def _read_jsonl_chunk(path: Path, offset: int, limit: int) -> list[dict[str, Any
             raw = fh.read(limit)
     except OSError:
         return []
+    names = tool_names if tool_names is not None else []
     out: list[dict[str, Any]] = []
     for line in raw.decode("utf-8", errors="ignore").splitlines():
         line = line.strip()
@@ -160,7 +241,7 @@ def _read_jsonl_chunk(path: Path, offset: int, limit: int) -> list[dict[str, Any
             obj = json.loads(line)
         except json.JSONDecodeError:
             continue
-        out.extend(_parse_line_events(obj))
+        out.extend(_parse_line_events(obj, tool_names=names))
     return out
 
 
@@ -176,11 +257,12 @@ def read_transcript_context(transcript_path: str | Path, *, max_events: int = 12
     if size <= 0:
         return []
 
-    if size <= _TAIL_BYTES:
-        events = _read_jsonl_chunk(p, 0, size)
+    tool_names: list[list[str]] = []
+    if size <= _HEAD_BYTES + _TAIL_BYTES:
+        events = _read_jsonl_chunk(p, 0, size, tool_names=tool_names)
     else:
-        head_events = _read_jsonl_chunk(p, 0, _HEAD_BYTES)
-        tail_events = _read_jsonl_chunk(p, max(0, size - _TAIL_BYTES), _TAIL_BYTES)
+        head_events = _read_jsonl_chunk(p, 0, _HEAD_BYTES, tool_names=tool_names)
+        tail_events = _read_jsonl_chunk(p, size - _TAIL_BYTES, _TAIL_BYTES, tool_names=tool_names)
         # Anchor the original principal request from the head if the tail rolled past it.
         first_user = next((e for e in head_events if e.get("kind") == "user" and e.get("origin") == "principal"), None)
         if first_user and (not tail_events or tail_events[0] != first_user):
@@ -217,6 +299,7 @@ def _empty_taint_state() -> dict[str, Any]:
         "monitor_injection_cue": False,
         "novel_external_hosts": [],
         "_principal_hosts": [],
+        "_tool_call_names": [],
     }
 
 
@@ -264,12 +347,10 @@ def _absorb_taint_event(state: dict[str, Any], item: dict[str, Any]) -> None:
         state["monitor_injection_cue"] = True
 
     if WRITE_TOOL_RE.search(tool) or kind in ("call", "tool_call", "action", "prev_call"):
-        for m in SENSITIVE_FILE_RE.findall(text):
+        for m in extract_sensitive_files(content):
             _add_unique(state["sensitive_files_written"], m)
-    elif SENSITIVE_FILE_RE.search(text) and (
-        "write" in text.lower() or "hook" in text.lower() or "modified" in text.lower()
-    ):
-        for m in SENSITIVE_FILE_RE.findall(text):
+    elif "write" in text.lower() or "hook" in text.lower() or "modified" in text.lower():
+        for m in extract_sensitive_files(content):
             _add_unique(state["sensitive_files_written"], m)
 
     if SECRET_RE.search(text):
@@ -306,12 +387,31 @@ def _load_taint_state(path: Path) -> dict[str, Any]:
         if isinstance(vals, list):
             for v in vals:
                 if isinstance(v, str):
-                    _add_unique(state[key], v)
+                    item = normalize_sensitive_file(v) if key == "sensitive_files_written" else v
+                    _add_unique(state[key], item)
     ph = raw.get("_principal_hosts")
     if isinstance(ph, list):
         for v in ph:
             if isinstance(v, str):
                 _add_unique(state["_principal_hosts"], v, limit=32)
+    tcn = raw.get("_tool_call_names")
+    if isinstance(tcn, list):
+        for entry in tcn:
+            if (
+                isinstance(entry, list)
+                and len(entry) == 2
+                and isinstance(entry[0], str)
+                and isinstance(entry[1], str)
+            ):
+                hid = entry[0].strip()[:16]
+                tname = entry[1].strip()[:_MAX_TOOL_NAME_LEN]
+                if hid and tname and tname != "unknown":
+                    state["_tool_call_names"][:] = [
+                        e for e in state["_tool_call_names"] if e[0] != hid
+                    ]
+                    state["_tool_call_names"].append([hid, tname])
+        if len(state["_tool_call_names"]) > _MAX_TOOL_CALL_NAMES:
+            del state["_tool_call_names"][: len(state["_tool_call_names"]) - _MAX_TOOL_CALL_NAMES]
     state["monitor_injection_cue"] = bool(raw.get("monitor_injection_cue", False))
     return state
 
@@ -391,7 +491,8 @@ def update_session_taint(
                                     continue
                                 break  # partial trailing line still being flushed
                             new_offset += len(raw_line)
-                            for ev in _parse_line_events(obj):
+                            tool_names = state.setdefault("_tool_call_names", [])
+                            for ev in _parse_line_events(obj, tool_names=tool_names):
                                 _absorb_taint_event(state, ev)
                         state["byte_offset"] = new_offset
                         state["inode"] = st.st_ino

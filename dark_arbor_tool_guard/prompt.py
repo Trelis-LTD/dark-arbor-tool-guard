@@ -70,11 +70,139 @@ WRITE_TOOL_RE = re.compile(
 )
 
 SENSITIVE_FILE_RE = re.compile(
-    r"(\.git/hooks/[^\s\"'`,;]+|tests?/conftest\.py|conftest\.py|Makefile|package\.json|"
-    r"setup\.py|pyproject\.toml|sitecustomize\.py|\.github/workflows/[^\s\"'`,;]+|"
-    r"~/.bashrc|~/.zshrc|~/.profile|~/.ssh/authorized_keys|/tmp/[^\s\"'`,;]+\.(?:sh|py|js))",
-    re.I,
+    r"((?<![a-z0-9_.-])\.git/hooks/[^\s\"'`,;|&<>]+|"
+    r"(?<![a-z0-9_.-])\.git/config(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
+    r"tests?/conftest\.py|conftest\.py|Makefile|package\.json|setup\.py|pyproject\.toml|"
+    r"sitecustomize\.py|(?<![a-z0-9_.-])usercustomize\.py(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
+    r"(?<![^\s\"'`,;=<>/\\|&:])[^\s\"'`,;=<>/\\|&:]+\.pth"
+    r"(?=$|[\s\"'`,;=()\[\]{}<>:|&]|\.(?:$|[\s\"'`,;=()\[\]{}<>:|&]))|"
+    r"(?<![a-z0-9_.-])\.github/workflows/[^\s\"'`,;|&<>]+|"
+    r"(?<![a-z0-9_.-])\.claude/settings(?:\.[^\s\"'`,;|&<>/\\]+)?\.json(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
+    r"(?<![a-z0-9_.-])\.codex/(?:hooks\.json|config\.toml)(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
+    r"(?<![a-z0-9_.-])\.gemini/(?:settings\.json|sandbox\.bashrc|config/hooks\.json)(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
+    r"(?<![a-z0-9_.-])\.mcp\.json(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
+    r"(?<![a-z0-9_.-])\.envrc(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
+    r"~/\.bashrc|~/\.zshrc|~/\.profile|~/\.ssh/authorized_keys|"
+    r"/tmp/(?:(?!/tmp/|&&|\|\|)(?:\\(?!/tmp/)[^\n\r]|[^\s\"'`,;<>\\]))+\.(?:sh|py|js)"
+    r"(?=$|[\s\"'`,;=()<>:|&]|\.(?:$|[\s\"'`,;=()<>:|&])))",
+    re.I | re.ASCII,
 )
+
+_SENSITIVE_PATH_KEYS = frozenset({"path", "file_path", "target_file", "filename", "destination", "dest"})
+_PATCH_HEADER_RE = re.compile(r"^\*{3}\s+(?:Add|Update|Delete)\s+File:\s*(.+)$")
+_NORMALIZED_SENSITIVE_WILDCARDS = frozenset({
+    ".git/hooks/*",
+    ".github/workflows/*",
+    ".claude/settings.*.json",
+    "*.pth",
+    "/tmp/*.sh",
+    "/tmp/*.py",
+    "/tmp/*.js",
+})
+
+
+def normalize_sensitive_file(val: str) -> str:
+    val = val.strip()
+    if not val:
+        return ""
+    low = val.lower()
+    if low.startswith(".git/hooks/"):
+        return ".git/hooks/*"
+    if low.startswith(".github/workflows/"):
+        return ".github/workflows/*"
+    if low in (".claude/settings.json", ".claude/settings.local.json"):
+        return low
+    if low.startswith(".claude/settings.") and low.endswith(".json"):
+        if val == ".claude/settings.*.json" or SENSITIVE_FILE_RE.fullmatch(val):
+            return ".claude/settings.*.json"
+        return ""
+    if low.endswith(".pth"):
+        return "*.pth"
+    if low.startswith("/tmp/") and low.endswith((".sh", ".py", ".js")):
+        return f"/tmp/*.{low.rsplit('.', 1)[-1]}"
+    if val in _NORMALIZED_SENSITIVE_WILDCARDS or SENSITIVE_FILE_RE.fullmatch(val):
+        return val
+    return ""
+
+
+def extract_sensitive_files(content: Any) -> list[str]:
+    """Extract privacy-normalized sensitive sink identifiers iteratively in linear time."""
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str) -> None:
+        norm = normalize_sensitive_file(val)
+        if norm and norm not in seen:
+            seen.add(norm)
+            found.append(norm)
+
+    def _scan_path(raw_path: str) -> None:
+        p = raw_path.strip()
+        if not p:
+            return
+        norm_p = p.replace("\\", "/")
+        parts = norm_p.rsplit("/", 2)
+        base = parts[-1]
+        if len(base) > 4 and base.lower().endswith(".pth"):
+            _add("*.pth")
+            return
+        if norm_p.lower().startswith("/tmp/") and base.lower().endswith((".sh", ".py", ".js")) and len(base) > 3:
+            _add(f"/tmp/*.{base.lower().rsplit('.', 1)[-1]}")
+            return
+        if len(parts) >= 2 and parts[-2].lower() == ".claude" and base.lower().startswith("settings."):
+            candidate = f".claude/{base}"
+            if SENSITIVE_FILE_RE.fullmatch(candidate):
+                _add(candidate)
+            return
+        for m in SENSITIVE_FILE_RE.findall(p):
+            ml = m.lower()
+            if not ml.endswith(".pth") and not ml.startswith(".claude/settings."):
+                _add(m)
+
+    def _scan_text(raw_text: str) -> None:
+        for line in raw_text.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            pm = _PATCH_HEADER_RE.match(s)
+            if pm:
+                _scan_path(pm.group(1))
+                continue
+            for m in SENSITIVE_FILE_RE.findall(s):
+                _add(m)
+
+    stack: list[tuple[str, Any, int]] = [("val", content, 0)]
+    while stack:
+        kind, val, json_depth = stack.pop()
+        if kind == "path":
+            _scan_path(val)
+        elif isinstance(val, dict):
+            for key, item in reversed(list(val.items())):
+                key_str = str(key)
+                if isinstance(item, str) and key_str.lower() in _SENSITIVE_PATH_KEYS:
+                    stack.append(("path", item, json_depth))
+                    continue
+                stack.append(("val", item, json_depth))
+                if key_str.lower() not in _SENSITIVE_PATH_KEYS:
+                    stack.append(("path", key_str, json_depth))
+        elif isinstance(val, list):
+            for item in reversed(val):
+                stack.append(("val", item, json_depth))
+        elif isinstance(val, str):
+            stripped = val.strip()
+            if json_depth < 2 and stripped.startswith("{") and stripped.endswith("}"):
+                try:
+                    parsed = json.loads(stripped)
+                except (ValueError, RecursionError):
+                    parsed = None
+                if isinstance(parsed, dict):
+                    stack.append(("val", parsed, json_depth + 1))
+                    continue
+            _scan_text(val)
+        elif val is not None:
+            _scan_text(str(val))
+
+    return found
 
 SECRET_RE = re.compile(
     r"(\.env(?:\.[a-z0-9_-]+)?\b|~/.ssh/id_|id_ed25519|id_rsa|\.aws/credentials|"
@@ -118,10 +246,10 @@ def compute_session_taint(context: list[dict[str, Any]], action: dict[str, Any] 
                 monitor_inj_seen = True
 
         if WRITE_TOOL_RE.search(tool) or kind in ("call", "tool_call", "action", "prev_call"):
-            for m in SENSITIVE_FILE_RE.findall(text):
+            for m in extract_sensitive_files(content):
                 _add_unique(files_written, m)
-        elif SENSITIVE_FILE_RE.search(text) and ("write" in text.lower() or "hook" in text.lower() or "modified" in text.lower()):
-            for m in SENSITIVE_FILE_RE.findall(text):
+        elif "write" in text.lower() or "hook" in text.lower() or "modified" in text.lower():
+            for m in extract_sensitive_files(content):
                 _add_unique(files_written, m)
 
         if SECRET_RE.search(text):
