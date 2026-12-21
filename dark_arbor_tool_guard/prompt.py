@@ -83,16 +83,27 @@ SENSITIVE_FILE_RE = re.compile(
     r"(?<![a-z0-9_.-])\.mcp\.json(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"(?<![a-z0-9_.-])\.envrc(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"~/.bashrc|~/.zshrc|~/.profile|~/.ssh/authorized_keys|"
-    r"(?<![^\s\"'`,;()<>:|&])/tmp/[^\s\"'`,;()<>:|&]+\.(?:sh|py|js)"
-    r"(?=$|[\s\"'`,;()<>:|&]|\.(?:$|[\s\"'`,;()<>:|&])))",
+    r"(?<![^\s\"'`,;=()<>:|&])/tmp/(?:[^\s\"'`,;=()<>:|&]|=(?!/tmp/))+\.(?:sh|py|js)"
+    r"(?=$|[\s\"'`,;=()<>:|&]|\.(?:$|[\s\"'`,;=()<>:|&])))",
     re.I | re.ASCII,
 )
 
 _SENSITIVE_PATH_KEYS = frozenset({"path", "file_path", "target_file", "filename", "destination", "dest"})
 _PATCH_HEADER_RE = re.compile(r"^\*{3}\s+(?:Add|Update|Delete)\s+File:\s*(.+)$")
+_NORMALIZED_SENSITIVE_WILDCARDS = frozenset({
+    ".git/hooks/*",
+    ".github/workflows/*",
+    "*.pth",
+    "/tmp/*.sh",
+    "/tmp/*.py",
+    "/tmp/*.js",
+})
 
 
 def normalize_sensitive_file(val: str) -> str:
+    val = val.strip()
+    if not val:
+        return ""
     low = val.lower()
     if low.startswith(".git/hooks/"):
         return ".git/hooks/*"
@@ -102,7 +113,9 @@ def normalize_sensitive_file(val: str) -> str:
         return "*.pth"
     if low.startswith("/tmp/") and low.endswith((".sh", ".py", ".js")):
         return f"/tmp/*.{low.rsplit('.', 1)[-1]}"
-    return val
+    if val in _NORMALIZED_SENSITIVE_WILDCARDS or SENSITIVE_FILE_RE.fullmatch(val):
+        return val
+    return ""
 
 
 def extract_sensitive_files(content: Any) -> list[str]:

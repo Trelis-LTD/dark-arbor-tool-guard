@@ -376,6 +376,9 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
     assert extract_sensitive_files({"command": "/usr/bin/touch .envrc site.pth"}) == [".envrc", "*.pth"]
     assert extract_sensitive_files({"file_path": "/tmp/a=b.py"}) == ["/tmp/*.py"]
     assert extract_sensitive_files({"command": "touch /tmp/a=b.py"}) == ["/tmp/*.py"]
+    assert extract_sensitive_files({"command": "dd if=data of=/tmp/report.py"}) == ["/tmp/*.py"]
+    assert extract_sensitive_files({"command": "curl --output=/tmp/run.py https://example.org"}) == ["/tmp/*.py"]
+    assert extract_sensitive_files({"command": "dd if=data of=/tmp/a=b.py"}) == ["/tmp/*.py"]
     assert extract_sensitive_files({"file_path": "/tmp/x[1].js"}) == ["/tmp/*.js"]
     assert extract_sensitive_files({"command": "touch /tmp/x[1].js"}) == ["/tmp/*.js"]
     assert extract_sensitive_files({"command": "touch /work/.git/hooks/client/private.pth&&echo ok"}) == [".git/hooks/*"]
@@ -587,6 +590,9 @@ def test_taint_ledger_joins_claude_and_codex_tool_ids_across_incremental_scans(t
                 "secret_init.pth",
                 ".git/hooks/pre-commit",
                 ".github/workflows/deploy.yml",
+                "/tmp/private.\u017fh",
+                ".git/hook\u017f/private",
+                "/home/alice/secret.txt",
             ],
         }),
         encoding="utf-8",
