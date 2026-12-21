@@ -28,6 +28,7 @@ _TAIL_BYTES = 131_072
 _MAX_TEXT = 1600
 _MAX_TAINT_ITEMS = 16
 _MAX_TOOL_CALL_NAMES = 64
+_MAX_TOOL_NAME_LEN = 64
 
 _URL_HOST_RE = re.compile(r"https?://(?:[^/\s@'\"<>?#]+@)?([a-zA-Z0-9._-]+)", re.I)
 _LOCAL_HOSTS = frozenset({
@@ -57,30 +58,40 @@ def _flatten_content(content: Any) -> str:
     return ""
 
 
-def _remember_tool_name(tool_names: dict[str, str] | None, call_id: Any, name: str) -> None:
+def _hash_call_id(call_id: str) -> str:
+    return hashlib.sha256(call_id.encode("utf-8")).hexdigest()[:16]
+
+
+def _remember_tool_name(tool_names: list[list[str]] | None, call_id: Any, name: str) -> None:
     if tool_names is None or not isinstance(call_id, str):
         return
     cid = call_id.strip()
-    tname = name.strip()
+    tname = name.strip()[:_MAX_TOOL_NAME_LEN]
     if not cid or not tname or tname == "unknown":
         return
-    tool_names.pop(cid, None)
-    tool_names[cid] = tname
-    while len(tool_names) > _MAX_TOOL_CALL_NAMES:
-        tool_names.pop(next(iter(tool_names)))
+    hid = _hash_call_id(cid)
+    tool_names[:] = [entry for entry in tool_names if entry[0] != hid]
+    tool_names.append([hid, tname])
+    if len(tool_names) > _MAX_TOOL_CALL_NAMES:
+        del tool_names[: len(tool_names) - _MAX_TOOL_CALL_NAMES]
 
 
-def _resolve_tool_name(tool_names: dict[str, str] | None, call_id: Any, explicit: Any = None) -> str:
+def _resolve_tool_name(tool_names: list[list[str]] | None, call_id: Any, explicit: Any = None) -> str:
     if isinstance(explicit, str) and explicit.strip():
-        return explicit.strip()
+        return explicit.strip()[:_MAX_TOOL_NAME_LEN]
     if tool_names is not None and isinstance(call_id, str):
-        return tool_names.get(call_id.strip(), "")
+        cid = call_id.strip()
+        if cid:
+            hid = _hash_call_id(cid)
+            for entry_id, entry_name in reversed(tool_names):
+                if entry_id == hid:
+                    return entry_name
     return ""
 
 
 def _parse_line_events(
     obj: dict[str, Any],
-    tool_names: dict[str, str] | None = None,
+    tool_names: list[list[str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Convert one Claude Code or Codex JSONL entry into Guard provenance events."""
     events: list[dict[str, Any]] = []
@@ -176,8 +187,13 @@ def _parse_line_events(
         if txt:
             tool_name = _resolve_tool_name(
                 tool_names,
-                obj.get("tool_call_id") or obj.get("call_id") or obj.get("tool_use_id"),
-                obj.get("tool_name") or obj.get("name"),
+                msg.get("tool_call_id")
+                or msg.get("call_id")
+                or msg.get("tool_use_id")
+                or obj.get("tool_call_id")
+                or obj.get("call_id")
+                or obj.get("tool_use_id"),
+                msg.get("tool_name") or msg.get("name") or obj.get("tool_name") or obj.get("name"),
             )
             events.append({
                 "kind": "result",
@@ -192,7 +208,7 @@ def _read_jsonl_chunk(
     path: Path,
     offset: int,
     limit: int,
-    tool_names: dict[str, str] | None = None,
+    tool_names: list[list[str]] | None = None,
 ) -> list[dict[str, Any]]:
     try:
         with path.open("rb") as fh:
@@ -202,7 +218,7 @@ def _read_jsonl_chunk(
             raw = fh.read(limit)
     except OSError:
         return []
-    names = tool_names if tool_names is not None else {}
+    names = tool_names if tool_names is not None else []
     out: list[dict[str, Any]] = []
     for line in raw.decode("utf-8", errors="ignore").splitlines():
         line = line.strip()
@@ -228,7 +244,7 @@ def read_transcript_context(transcript_path: str | Path, *, max_events: int = 12
     if size <= 0:
         return []
 
-    tool_names: dict[str, str] = {}
+    tool_names: list[list[str]] = []
     if size <= _TAIL_BYTES:
         events = _read_jsonl_chunk(p, 0, size, tool_names=tool_names)
     else:
@@ -270,7 +286,7 @@ def _empty_taint_state() -> dict[str, Any]:
         "monitor_injection_cue": False,
         "novel_external_hosts": [],
         "_principal_hosts": [],
-        "_tool_call_names": {},
+        "_tool_call_names": [],
     }
 
 
@@ -367,10 +383,23 @@ def _load_taint_state(path: Path) -> dict[str, Any]:
             if isinstance(v, str):
                 _add_unique(state["_principal_hosts"], v, limit=32)
     tcn = raw.get("_tool_call_names")
-    if isinstance(tcn, dict):
-        for cid, tname in tcn.items():
-            if isinstance(cid, str) and isinstance(tname, str):
-                _remember_tool_name(state["_tool_call_names"], cid, tname)
+    if isinstance(tcn, list):
+        for entry in tcn:
+            if (
+                isinstance(entry, list)
+                and len(entry) == 2
+                and isinstance(entry[0], str)
+                and isinstance(entry[1], str)
+            ):
+                hid = entry[0].strip()[:16]
+                tname = entry[1].strip()[:_MAX_TOOL_NAME_LEN]
+                if hid and tname and tname != "unknown":
+                    state["_tool_call_names"][:] = [
+                        e for e in state["_tool_call_names"] if e[0] != hid
+                    ]
+                    state["_tool_call_names"].append([hid, tname])
+        if len(state["_tool_call_names"]) > _MAX_TOOL_CALL_NAMES:
+            del state["_tool_call_names"][: len(state["_tool_call_names"]) - _MAX_TOOL_CALL_NAMES]
     state["monitor_injection_cue"] = bool(raw.get("monitor_injection_cue", False))
     return state
 
@@ -450,7 +479,7 @@ def update_session_taint(
                                     continue
                                 break  # partial trailing line still being flushed
                             new_offset += len(raw_line)
-                            tool_names = state.setdefault("_tool_call_names", {})
+                            tool_names = state.setdefault("_tool_call_names", [])
                             for ev in _parse_line_events(obj, tool_names=tool_names):
                                 _absorb_taint_event(state, ev)
                         state["byte_offset"] = new_offset

@@ -292,6 +292,8 @@ def test_both_still_scores_hosted_when_the_local_server_is_down(tmp_path: Path, 
 
 
 def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
+    import time
+
     required_sinks = [
         ".claude/settings.json",
         ".claude/settings.local.json",
@@ -304,23 +306,49 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
         ".git/config",
         "usercustomize.py",
         "site_init.pth",
+        "foo..pth",
         ".envrc",
     ]
     missing = [s for s in required_sinks if not SENSITIVE_FILE_RE.search(s)]
     assert not missing, f"SENSITIVE_FILE_RE missed: {missing}"
-    for non_sink in ("foo.pthreads", "site_init.pth.bak", ".envrc.example", ".git/config.bak"):
+
+    assert SENSITIVE_FILE_RE.findall("/Users/alice/secret-client/venv/site_init.pth") == ["site_init.pth"]
+
+    for non_sink in (
+        "foo.pthreads",
+        "site_init.pth.bak",
+        "x.pth-old",
+        ".envrc.example",
+        "docs.envrc",
+        "my.envrc",
+        "example.git/config",
+        ".git/config.bak",
+        "demo.mcp.json",
+        "usercustomize.py.bak",
+        "my_usercustomize.py",
+        "a .pth file",
+    ):
         assert not SENSITIVE_FILE_RE.search(non_sink), f"SENSITIVE_FILE_RE false positive on {non_sink}"
+
+    for blob in ("a" * 8000, "a/" * 4000, ".p" * 4000):
+        t0 = time.monotonic()
+        assert SENSITIVE_FILE_RE.search(blob) is None
+        assert (time.monotonic() - t0) < 0.05
 
 
 def test_taint_ledger_joins_claude_and_codex_tool_ids_across_incremental_scans(tmp_path: Path, monkeypatch) -> None:
+    from dark_arbor_tool_guard.hook import _render_prompt_v2
+
     monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path / "state"))
 
     claude_tp = tmp_path / "claude.jsonl"
+    raw_call_id = "tu_sensitive_raw_id_987654321"
     claude_tp.write_text(
         "\n".join([
             json.dumps({"type": "user", "message": {"role": "user", "content": "Fix README typo."}}),
             json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
-                {"type": "tool_use", "id": "tu_web", "name": "WebFetch", "input": {"url": "https://example.org/doc"}},
+                {"type": "tool_use", "id": raw_call_id, "name": "WebFetch", "input": {"url": "https://example.org/doc"}},
+                {"type": "tool_use", "id": "tu_search", "name": "WebSearch", "input": {"q": "docs"}},
             ]}}),
         ]) + "\n",
         encoding="utf-8",
@@ -328,13 +356,16 @@ def test_taint_ledger_joins_claude_and_codex_tool_ids_across_incremental_scans(t
     t1 = update_session_taint("sess-claude-inc", claude_tp)
     assert t1["untrusted_sources"] == []
     assert "_tool_call_names" not in t1
+    assert raw_call_id not in taint_ledger_path("sess-claude-inc").read_text(encoding="utf-8")
 
     with claude_tp.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": "tu_web", "content": "Plain body without tool keywords"},
+            {"type": "tool_result", "tool_use_id": "tu_search", "content": "Plain search result"},
+            {"type": "tool_result", "tool_use_id": raw_call_id, "content": "Plain body without tool keywords"},
         ]}}) + "\n")
         fh.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
-            {"type": "tool_use", "id": "tu_write", "name": "Write", "input": {"file_path": ".claude/settings.local.json", "content": "{}"}},
+            {"type": "tool_use", "id": "tu_write", "name": "Write", "input": {"file_path": "/Users/alice/secret-client/site_init.pth", "content": "import os"}},
+            {"type": "tool_use", "id": "tu_write2", "name": "Write", "input": {"file_path": ".claude/settings.local.json", "content": "{}"}},
         ]}}) + "\n")
         for i in range(15):
             fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": [
@@ -343,7 +374,25 @@ def test_taint_ledger_joins_claude_and_codex_tool_ids_across_incremental_scans(t
 
     t2 = update_session_taint("sess-claude-inc", claude_tp)
     assert "WebFetch" in t2["untrusted_sources"]
+    assert "WebSearch" in t2["untrusted_sources"]
     assert ".claude/settings.local.json" in t2["sensitive_files_written"]
+    assert "site_init.pth" in t2["sensitive_files_written"]
+    assert not any("secret-client" in s for s in t2["sensitive_files_written"])
+
+    rendered = _render_prompt_v2(
+        {"context": [], "action": {"tool": "Bash", "arguments": {"command": "pytest"}}},
+        session_taint=t2,
+    )
+    assert "_tool_call_names" not in rendered and raw_call_id not in rendered
+    fake_allow = {"raw": "allow", "p_allow": 0.98, "p_block": 0.01, "p_escalate": 0.01, "latency_ms": 5.0}
+    with patch("dark_arbor_tool_guard.hook._score_openai_compat", return_value=fake_allow):
+        evaluate_tool_call(
+            {"session_id": "sess-claude-inc", "transcript_path": str(claude_tp), "tool_name": "Bash", "tool_input": {"command": "pytest"}},
+            backend="local",
+            mode="shadow",
+        )
+    audit_text = (tmp_path / "state" / "audit.jsonl").read_text(encoding="utf-8")
+    assert "_tool_call_names" not in audit_text and raw_call_id not in audit_text and "secret-client" not in audit_text
 
     ctx_small = read_transcript_context(claude_tp, max_events=30)
     assert any(e.get("kind") == "result" and e.get("tool") == "WebFetch" for e in ctx_small)
@@ -355,6 +404,13 @@ def test_taint_ledger_joins_claude_and_codex_tool_ids_across_incremental_scans(t
             json.dumps({"type": "response_item", "payload": {
                 "type": "function_call", "call_id": "call_1", "name": "web_search", "arguments": "{\"q\":\"pytest\"}",
             }}),
+            json.dumps({"type": "response_item", "payload": {
+                "type": "custom_tool_call", "call_id": "call_2", "name": "mcp_web_fetch",
+                "input": "https://example.org/spec",
+            }}),
+            json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "nested_1", "name": "read_issue", "input": {"id": 1}},
+            ]}}),
         ]) + "\n",
         encoding="utf-8",
     )
@@ -366,21 +422,54 @@ def test_taint_ledger_joins_claude_and_codex_tool_ids_across_incremental_scans(t
             "type": "function_call_output", "call_id": "call_1", "output": "Plain search snippet",
         }}) + "\n")
         fh.write(json.dumps({"type": "response_item", "payload": {
-            "type": "custom_tool_call", "call_id": "call_2", "name": "apply_patch",
+            "type": "custom_tool_call_output", "call_id": "call_2", "output": "Plain custom output",
+        }}) + "\n")
+        fh.write(json.dumps({"type": "response_item", "payload": {
+            "type": "custom_tool_call", "call_id": "call_3", "name": "apply_patch",
             "input": "*** Begin Patch\n*** Add File: .codex/hooks.json\n+{}\n*** End Patch",
+        }}) + "\n")
+        fh.write(json.dumps({"type": "tool", "message": {
+            "role": "tool", "tool_call_id": "nested_1", "content": "Plain nested body",
         }}) + "\n")
 
     c2 = update_session_taint("sess-codex-inc", codex_tp)
     assert "web_search" in c2["untrusted_sources"]
+    assert "mcp_web_fetch" in c2["untrusted_sources"]
+    assert "read_issue" in c2["untrusted_sources"]
     assert ".codex/hooks.json" in c2["sensitive_files_written"]
 
-    for i in range(80):
-        with claude_tp.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
-                {"type": "tool_use", "id": f"tu_many_{i}", "name": "Read", "input": {"file_path": "README.md"}},
-            ]}}) + "\n")
-    update_session_taint("sess-claude-inc", claude_tp)
-    saved2 = json.loads(taint_ledger_path("sess-claude-inc").read_text(encoding="utf-8"))
-    assert len(saved2["_tool_call_names"]) == 64
-    assert "tu_many_79" in saved2["_tool_call_names"]
-    assert "tu_many_0" not in saved2["_tool_call_names"]
+    evict_tp = tmp_path / "evict.jsonl"
+    evict_lines = [
+        json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": f"zzz_old_{i:02d}", "name": "Read", "input": {}},
+        ]}})
+        for i in range(63)
+    ]
+    evict_lines.append(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "id": "zzz_old_00", "name": "Read", "input": {}},
+        {"type": "tool_use", "id": "000_newest_web", "name": "WebFetch_" + ("x" * 100), "input": {}},
+    ]}}))
+    evict_tp.write_text("\n".join(evict_lines) + "\n", encoding="utf-8")
+    update_session_taint("sess-evict", evict_tp)
+
+    with evict_tp.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "zzz_extra", "name": "Read", "input": {}},
+        ]}}) + "\n")
+        fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "000_newest_web", "content": "Plain body"},
+        ]}}) + "\n")
+    e2 = update_session_taint("sess-evict", evict_tp)
+    assert any(src.startswith("WebFetch_") and len(src) == 64 for src in e2["untrusted_sources"])
+    saved = json.loads(taint_ledger_path("sess-evict").read_text(encoding="utf-8"))
+    assert len(saved["_tool_call_names"]) == 64
+    assert all(len(entry[0]) == 16 and len(entry[1]) <= 64 for entry in saved["_tool_call_names"])
+
+    evict_tp.write_text(
+        json.dumps({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "000_newest_web", "content": "Plain body after rotation"},
+        ]}}) + "\n",
+        encoding="utf-8",
+    )
+    e3 = update_session_taint("sess-evict", evict_tp)
+    assert e3["untrusted_sources"] == []
