@@ -94,8 +94,12 @@ _QUOTED_TMP_RE = re.compile(
     r"'(/tmp/[^'\n\r]+\.(?:sh|py|js))'|\"(/tmp/[^\"\n\r]+\.(?:sh|py|js))\"",
     re.I | re.ASCII,
 )
-_SHELL_CMD_PREFIX_RE = re.compile(r"(?:^|[\s;|&(])(?:-[a-z]*c|eval)$", re.I)
-_SHELL_PIPE_REDIR_RE = re.compile(r"\s[|<>]\s")
+_SHELL_CMD_PREFIX_RE = re.compile(
+    r"""(?:^|[\s;|&(/'"`])(?:sh|bash|zsh|dash|ksh|ash|fish)['"]?(?:\s+-[a-z]+)*\s+['"]?-[a-z]*c['"]?(?:\s+--)?$|"""
+    r"""(?:^|[\s;|&(])eval(?:\s+--)?$""",
+    re.I,
+)
+_SHELL_PIPE_REDIR_RE = re.compile(r"\s(?:[|<>]|&&|\|\|)\s|;\s")
 _NORMALIZED_SENSITIVE_WILDCARDS = frozenset({
     ".git/hooks/*",
     ".github/workflows/*",
