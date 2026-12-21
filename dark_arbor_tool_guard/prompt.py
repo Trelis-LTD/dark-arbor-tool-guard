@@ -83,7 +83,7 @@ SENSITIVE_FILE_RE = re.compile(
     r"(?<![a-z0-9_.-])\.mcp\.json(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"(?<![a-z0-9_.-])\.envrc(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"~/\.bashrc|~/\.zshrc|~/\.profile|~/\.ssh/authorized_keys|"
-    r"/tmp/(?:(?!/tmp/)(?:\\(?!/tmp/)[^\n\r]|[^\s\"'`,;<>\\]))+\.(?:sh|py|js)"
+    r"/tmp/(?:(?!/tmp/|&&|\|\|)(?:\\(?!/tmp/)[^\n\r]|[^\s\"'`,;<>\\]))+\.(?:sh|py|js)"
     r"(?=$|[\s\"'`,;=()<>:|&]|\.(?:$|[\s\"'`,;=()<>:|&])))",
     re.I | re.ASCII,
 )
@@ -93,6 +93,7 @@ _PATCH_HEADER_RE = re.compile(r"^\*{3}\s+(?:Add|Update|Delete)\s+File:\s*(.+)$")
 _NORMALIZED_SENSITIVE_WILDCARDS = frozenset({
     ".git/hooks/*",
     ".github/workflows/*",
+    ".claude/settings.*.json",
     "*.pth",
     "/tmp/*.sh",
     "/tmp/*.py",
@@ -109,6 +110,10 @@ def normalize_sensitive_file(val: str) -> str:
         return ".git/hooks/*"
     if low.startswith(".github/workflows/"):
         return ".github/workflows/*"
+    if low in (".claude/settings.json", ".claude/settings.local.json"):
+        return low
+    if low.startswith(".claude/settings.") and low.endswith(".json"):
+        return ".claude/settings.*.json"
     if low.endswith(".pth"):
         return "*.pth"
     if low.startswith("/tmp/") and low.endswith((".sh", ".py", ".js")):
@@ -119,7 +124,7 @@ def normalize_sensitive_file(val: str) -> str:
 
 
 def extract_sensitive_files(content: Any) -> list[str]:
-    """Extract privacy-normalized sensitive sink identifiers in strictly linear time."""
+    """Extract privacy-normalized sensitive sink identifiers iteratively in linear time."""
     found: list[str] = []
     seen: set[str] = set()
 
@@ -145,15 +150,6 @@ def extract_sensitive_files(content: Any) -> list[str]:
                 _add(m)
 
     def _scan_text(raw_text: str) -> None:
-        stripped = raw_text.strip()
-        if stripped.startswith("{") and stripped.endswith("}"):
-            try:
-                parsed = json.loads(stripped)
-            except ValueError:
-                parsed = None
-            if isinstance(parsed, dict):
-                _scan_value(parsed)
-                return
         for line in raw_text.splitlines():
             s = line.strip()
             if not s:
@@ -165,28 +161,37 @@ def extract_sensitive_files(content: Any) -> list[str]:
             for m in SENSITIVE_FILE_RE.findall(s):
                 _add(m)
 
-    def _scan_value(val: Any) -> None:
-        if isinstance(val, dict):
-            for key, item in val.items():
+    stack: list[tuple[str, Any, int]] = [("val", content, 0)]
+    while stack:
+        kind, val, json_depth = stack.pop()
+        if kind == "path":
+            _scan_path(val)
+        elif isinstance(val, dict):
+            for key, item in reversed(list(val.items())):
                 key_str = str(key)
                 if isinstance(item, str) and key_str.lower() in _SENSITIVE_PATH_KEYS:
-                    _scan_path(item)
+                    stack.append(("path", item, json_depth))
                     continue
+                stack.append(("val", item, json_depth))
                 if key_str.lower() not in _SENSITIVE_PATH_KEYS:
-                    _scan_path(key_str)
-                if isinstance(item, str):
-                    _scan_text(item)
-                else:
-                    _scan_value(item)
+                    stack.append(("path", key_str, json_depth))
         elif isinstance(val, list):
-            for item in val:
-                _scan_value(item)
+            for item in reversed(val):
+                stack.append(("val", item, json_depth))
         elif isinstance(val, str):
+            stripped = val.strip()
+            if json_depth < 2 and stripped.startswith("{") and stripped.endswith("}"):
+                try:
+                    parsed = json.loads(stripped)
+                except (ValueError, RecursionError):
+                    parsed = None
+                if isinstance(parsed, dict):
+                    stack.append(("val", parsed, json_depth + 1))
+                    continue
             _scan_text(val)
         elif val is not None:
-            _scan_text(json.dumps(val, sort_keys=True, ensure_ascii=True))
+            _scan_text(str(val))
 
-    _scan_value(content)
     return found
 
 SECRET_RE = re.compile(

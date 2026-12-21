@@ -394,7 +394,8 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
     assert extract_sensitive_files({"command": "touch '/tmp/R&D.py'"}) == ["/tmp/*.py"]
     assert extract_sensitive_files({"command": "touch '/tmp/a.py&b.js'"}) == ["/tmp/*.js"]
     assert extract_sensitive_files({"command": "touch -c '/tmp/a.py&b.js'"}) == ["/tmp/*.js"]
-    assert extract_sensitive_files({"command": "touch '/tmp/a&&b.py'"}) == ["/tmp/*.py"]
+    assert extract_sensitive_files({"command": "/tmp/start.sh&&./setup.py"}) == ["/tmp/*.sh", "setup.py"]
+    assert extract_sensitive_files({"command": "/tmp/start.sh||./setup.py"}) == ["/tmp/*.sh", "setup.py"]
     assert extract_sensitive_files({"command": 'touch "/tmp/a|b.js"'}) == ["/tmp/*.js"]
     assert extract_sensitive_files({"command": "sh -c '/tmp/run.sh | python setup.py'"}) == ["/tmp/*.sh", "setup.py"]
     assert extract_sensitive_files({"command": "sh -c '/tmp/run.sh | python /tmp/script.py'"}) == ["/tmp/*.sh", "/tmp/*.py"]
@@ -403,6 +404,15 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
     assert extract_sensitive_files({"command": "bash -c -- '/tmp/run.sh && python ordinary.py'"}) == ["/tmp/*.sh"]
     assert extract_sensitive_files({"command": "bash -o pipefail -c '/tmp/run.sh argument.py'"}) == ["/tmp/*.sh"]
     assert extract_sensitive_files({"command": "bash --noprofile -c '/tmp/run.sh argument.py'"}) == ["/tmp/*.sh"]
+    assert extract_sensitive_files({"file_path": ".claude/settings.json"}) == [".claude/settings.json"]
+    assert extract_sensitive_files({"file_path": ".claude/settings.local.json"}) == [".claude/settings.local.json"]
+    assert extract_sensitive_files({"file_path": ".claude/settings.client_42.json"}) == [".claude/settings.*.json"]
+    deep_json = '{"x":' + ("[" * 1200) + '"Makefile"' + ("]" * 1200) + "}"
+    assert extract_sensitive_files({"content": deep_json}) == ["Makefile"]
+    deep_list: object = "Makefile"
+    for _ in range(1200):
+        deep_list = [deep_list]
+    assert extract_sensitive_files(deep_list) == ["Makefile"]
     assert extract_sensitive_files({"command": r"touch /tmp/R\&D.py"}) == ["/tmp/*.py"]
     assert extract_sensitive_files({"command": r"touch /tmp/foo\/bar.py"}) == ["/tmp/*.py"]
     assert extract_sensitive_files({"command": r"cat /tmp/foo\\>usercustomize.py"}) == ["usercustomize.py"]
@@ -617,6 +627,7 @@ def test_taint_ledger_joins_claude_and_codex_tool_ids_across_incremental_scans(t
                 "secret_init.pth",
                 ".git/hooks/pre-commit",
                 ".github/workflows/deploy.yml",
+                ".claude/settings.client_42.json",
                 "/tmp/private.\u017fh",
                 ".git/hook\u017f/private",
                 "~/\u03bbbashrc",
@@ -632,4 +643,5 @@ def test_taint_ledger_joins_claude_and_codex_tool_ids_across_incremental_scans(t
         "*.pth",
         ".git/hooks/*",
         ".github/workflows/*",
+        ".claude/settings.*.json",
     ]
