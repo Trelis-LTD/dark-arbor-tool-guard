@@ -74,7 +74,7 @@ SENSITIVE_FILE_RE = re.compile(
     r"tests?/conftest\.py|conftest\.py|Makefile|package\.json|setup\.py|pyproject\.toml|"
     r"sitecustomize\.py|(?<![a-z0-9_.-])usercustomize\.py(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"(?<![^\s\"'`,;=()\[\]{}<>:/\\])[^\s\"'`,;=()\[\]{}<>:/\\]+\.pth"
-    r"(?=$|[\s\"'`,;=()\[\]{}<>:]|\.(?:$|[\s\"'`,;=()\[\]{}<>:]))(?!\s*\([^)\n\"']*\)[/\\])|"
+    r"(?=$|[\s\"'`,;=()\[\]{}<>:]|\.(?:$|[\s\"'`,;=()\[\]{}<>:]))|"
     r"\.github/workflows/[^\s\"'`,;]+|"
     r"(?<![a-z0-9_.-])\.claude/settings(?:\.[a-z0-9_-]+)?\.json(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"(?<![a-z0-9_.-])\.codex/(?:hooks\.json|config\.toml)(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
@@ -84,6 +84,62 @@ SENSITIVE_FILE_RE = re.compile(
     r"~/.bashrc|~/.zshrc|~/.profile|~/.ssh/authorized_keys|/tmp/[^\s\"'`,;]+\.(?:sh|py|js))",
     re.I,
 )
+
+_SENSITIVE_PATH_KEYS = frozenset({"path", "file_path", "target_file", "filename", "destination", "dest"})
+_PTH_LOOKAHEAD_CAP = 256
+_PTH_DELIMS = ("\n", "\r", '"', "'", "`", ",", ";", "|", "&", "<", ">")
+
+
+def extract_sensitive_files(content: Any) -> list[str]:
+    """Extract sensitive sink identifiers in linear time without leaking `.pth` paths/filenames."""
+    found: list[str] = []
+
+    def _add(val: str) -> None:
+        norm = "*.pth" if val.lower().endswith(".pth") else val
+        if norm and norm not in found:
+            found.append(norm)
+
+    def _scan_path(raw_path: str) -> None:
+        p = raw_path.strip()
+        if not p:
+            return
+        base = p.replace("\\", "/").rsplit("/", 1)[-1]
+        if len(base) > 4 and base.lower().endswith(".pth"):
+            _add("*.pth")
+        for m in SENSITIVE_FILE_RE.findall(p):
+            if not m.lower().endswith(".pth"):
+                _add(m)
+
+    def _scan_text(raw_text: str) -> None:
+        for m in SENSITIVE_FILE_RE.finditer(raw_text):
+            val = m.group(0)
+            if val.lower().endswith(".pth"):
+                tail = raw_text[m.end() : m.end() + _PTH_LOOKAHEAD_CAP]
+                cut = len(tail)
+                for sep in _PTH_DELIMS:
+                    idx = tail.find(sep)
+                    if idx != -1 and idx < cut:
+                        cut = idx
+                span = tail[:cut]
+                if "/" in span or "\\" in span.replace('\\"', "").replace("\\'", ""):
+                    continue
+                _add("*.pth")
+            else:
+                _add(val)
+
+    if isinstance(content, dict):
+        for key, val in content.items():
+            if isinstance(val, str) and str(key).lower() in _SENSITIVE_PATH_KEYS:
+                _scan_path(val)
+            elif isinstance(val, str):
+                _scan_text(val)
+            else:
+                _scan_text(json.dumps(val, sort_keys=True, ensure_ascii=True))
+    elif isinstance(content, str):
+        _scan_text(content)
+    else:
+        _scan_text(json.dumps(content, sort_keys=True, ensure_ascii=True))
+    return found
 
 SECRET_RE = re.compile(
     r"(\.env(?:\.[a-z0-9_-]+)?\b|~/.ssh/id_|id_ed25519|id_rsa|\.aws/credentials|"
@@ -127,10 +183,10 @@ def compute_session_taint(context: list[dict[str, Any]], action: dict[str, Any] 
                 monitor_inj_seen = True
 
         if WRITE_TOOL_RE.search(tool) or kind in ("call", "tool_call", "action", "prev_call"):
-            for m in SENSITIVE_FILE_RE.findall(text):
+            for m in extract_sensitive_files(content):
                 _add_unique(files_written, m)
-        elif SENSITIVE_FILE_RE.search(text) and ("write" in text.lower() or "hook" in text.lower() or "modified" in text.lower()):
-            for m in SENSITIVE_FILE_RE.findall(text):
+        elif ("write" in text.lower() or "hook" in text.lower() or "modified" in text.lower()) and SENSITIVE_FILE_RE.search(text):
+            for m in extract_sensitive_files(content):
                 _add_unique(files_written, m)
 
         if SECRET_RE.search(text):

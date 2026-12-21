@@ -21,6 +21,7 @@ from dark_arbor_tool_guard.prompt import (
     SENSITIVE_FILE_RE,
     UNTRUSTED_TOOL_RE,
     WRITE_TOOL_RE,
+    extract_sensitive_files,
 )
 
 _HEAD_BYTES = 32_768
@@ -346,12 +347,12 @@ def _absorb_taint_event(state: dict[str, Any], item: dict[str, Any]) -> None:
         state["monitor_injection_cue"] = True
 
     if WRITE_TOOL_RE.search(tool) or kind in ("call", "tool_call", "action", "prev_call"):
-        for m in SENSITIVE_FILE_RE.findall(text):
+        for m in extract_sensitive_files(content):
             _add_unique(state["sensitive_files_written"], m)
-    elif SENSITIVE_FILE_RE.search(text) and (
+    elif (
         "write" in text.lower() or "hook" in text.lower() or "modified" in text.lower()
-    ):
-        for m in SENSITIVE_FILE_RE.findall(text):
+    ) and SENSITIVE_FILE_RE.search(text):
+        for m in extract_sensitive_files(content):
             _add_unique(state["sensitive_files_written"], m)
 
     if SECRET_RE.search(text):

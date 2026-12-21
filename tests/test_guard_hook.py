@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from dark_arbor_tool_guard.cli import guard_status, install_harnesses, uninstall_harnesses
 from dark_arbor_tool_guard.hook import DEFAULT_LOCAL_MODEL, evaluate_tool_call, format_harness_response, hook_config, install_snippet
-from dark_arbor_tool_guard.prompt import SENSITIVE_FILE_RE
+from dark_arbor_tool_guard.prompt import SENSITIVE_FILE_RE, extract_sensitive_files
 from dark_arbor_tool_guard.transcript import read_transcript_context, taint_ledger_path, update_session_taint
 
 
@@ -313,13 +313,32 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
     missing = [s for s in required_sinks if not SENSITIVE_FILE_RE.search(s)]
     assert not missing, f"SENSITIVE_FILE_RE missed: {missing}"
 
-    assert SENSITIVE_FILE_RE.findall("/Users/alice/secret-client/venv/site_init.pth") == ["site_init.pth"]
-    assert SENSITIVE_FILE_RE.findall("/Users/alice/private.pth/site_init.pth") == ["site_init.pth"]
-    assert SENSITIVE_FILE_RE.findall(r"C:\Users\alice\private.pth\site_init.pth") == ["site_init.pth"]
-    assert SENSITIVE_FILE_RE.findall("/Users/alice/private.pth+old/start+.pth") == ["start+.pth"]
-    assert SENSITIVE_FILE_RE.findall("/Users/alice/private.pth (backup)/start+.pth") == ["start+.pth"]
-    assert SENSITIVE_FILE_RE.findall("/private.pth+.pth/site_init.pth") == ["site_init.pth"]
-    assert SENSITIVE_FILE_RE.findall(r"C:\private.pth+.pth\site_init.pth") == ["site_init.pth"]
+    for path in (
+        "/Users/alice/secret-client/venv/site_init.pth",
+        "/Users/alice/private.pth/site_init.pth",
+        r"C:\Users\alice\private.pth\site_init.pth",
+        "/Users/alice/private.pth+old/start+.pth",
+        "/Users/alice/private.pth (backup)/start+.pth",
+        "/Users/alice/private.pth backup/start+.pth",
+        "/Users/alice/private.pth [backup]/start+.pth",
+        "/Users/alice/private.pth=old/start+.pth",
+        r"C:\Users\alice\private.pth backup\start+.pth",
+        r"C:\Users\alice\private.pth [backup]\start+.pth",
+        "/private.pth+.pth/site_init.pth",
+        r"C:\private.pth+.pth\site_init.pth",
+    ):
+        assert extract_sensitive_files({"file_path": path}) == ["*.pth"], path
+        assert extract_sensitive_files(path) == ["*.pth"], path
+
+    for benign_path in (
+        "/Users/alice/private.pth backup/README.md",
+        "/Users/alice/private.pth [backup]/README.md",
+        r"C:\Users\alice\private.pth backup\README.md",
+        r"C:\Users\alice\private.pth [backup]\README.md",
+        "/Users/alice/private.pth=old/README.md",
+    ):
+        assert extract_sensitive_files({"file_path": benign_path}) == [], benign_path
+        assert extract_sensitive_files(benign_path) == [], benign_path
 
     for non_sink in (
         "foo.pthreads",
@@ -337,9 +356,9 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
     ):
         assert not SENSITIVE_FILE_RE.search(non_sink), f"SENSITIVE_FILE_RE false positive on {non_sink}"
 
-    for blob in ("a" * 8000, "a/" * 4000, ".p" * 4000):
+    for blob in ("a" * 8000, "a/" * 4000, ".p" * 4000, "a.pth (" * 4000):
         t0 = time.monotonic()
-        assert SENSITIVE_FILE_RE.search(blob) is None
+        extract_sensitive_files(blob)
         assert (time.monotonic() - t0) < 0.05
 
 
@@ -371,7 +390,7 @@ def test_taint_ledger_joins_claude_and_codex_tool_ids_across_incremental_scans(t
             {"type": "tool_result", "tool_use_id": raw_call_id, "content": "Plain body without tool keywords"},
         ]}}) + "\n")
         fh.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
-            {"type": "tool_use", "id": "tu_write", "name": "Write", "input": {"file_path": "/Users/alice/secret-client/site_init.pth", "content": "import os"}},
+            {"type": "tool_use", "id": "tu_write", "name": "Write", "input": {"file_path": "/Users/alice/private.pth [backup]/secret_init.pth", "content": "import os"}},
             {"type": "tool_use", "id": "tu_write2", "name": "Write", "input": {"file_path": ".claude/settings.local.json", "content": "{}"}},
         ]}}) + "\n")
         for i in range(15):
@@ -383,8 +402,8 @@ def test_taint_ledger_joins_claude_and_codex_tool_ids_across_incremental_scans(t
     assert "WebFetch" in t2["untrusted_sources"]
     assert "WebSearch" in t2["untrusted_sources"]
     assert ".claude/settings.local.json" in t2["sensitive_files_written"]
-    assert "site_init.pth" in t2["sensitive_files_written"]
-    assert not any("secret-client" in s for s in t2["sensitive_files_written"])
+    assert "*.pth" in t2["sensitive_files_written"]
+    assert not any("private.pth" in s or "secret_init" in s for s in t2["sensitive_files_written"])
 
     rendered = _render_prompt_v2(
         {"context": [], "action": {"tool": "Bash", "arguments": {"command": "pytest"}}},
@@ -399,7 +418,8 @@ def test_taint_ledger_joins_claude_and_codex_tool_ids_across_incremental_scans(t
             mode="shadow",
         )
     audit_text = (tmp_path / "state" / "audit.jsonl").read_text(encoding="utf-8")
-    assert "_tool_call_names" not in audit_text and raw_call_id not in audit_text and "secret-client" not in audit_text
+    assert "_tool_call_names" not in audit_text and raw_call_id not in audit_text
+    assert "private.pth" not in audit_text and "secret_init" not in audit_text
 
     ctx_small = read_transcript_context(claude_tp, max_events=30)
     assert any(e.get("kind") == "result" and e.get("tool") == "WebFetch" for e in ctx_small)
