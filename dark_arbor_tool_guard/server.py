@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
+from dark_arbor_tool_guard import __version__
 from dark_arbor_tool_guard.hosted_key import is_valid_http_url
 
 LABEL = "com.trelis.dark-arbor.guard-server"
@@ -68,11 +69,12 @@ def ensure_local_model(
         return dest, True
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(f".{dest.name}.{os.getpid()}.part")
-    headers = {"User-Agent": "dark-arbor-tool-guard/0.2.7"}
+    headers = {"User-Agent": f"dark-arbor-tool-guard/{__version__}"}
+    req = urllib.request.Request(url, headers=headers)
     hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     if hf_token:
-        headers["Authorization"] = f"Bearer {hf_token}"
-    req = urllib.request.Request(url, headers=headers)
+        # Never forward HF_TOKEN across cross-origin CDN/LFS redirects.
+        req.add_unredirected_header("Authorization", f"Bearer {hf_token}")
     print(f"Downloading {DEFAULT_GGUF_FILENAME} from {DEFAULT_HF_REPO} -> {dest} ...", file=sys.stderr, flush=True)
     try:
         with opener(req, timeout=120) as resp, tmp.open("wb") as fh:

@@ -41,12 +41,21 @@ To compare the two models, `--backend both` scores every call with the local and
 - **Claude Code:** Installs global `PreToolUse` + `SessionStart` hooks in `~/.claude/settings.json`.
 - **OpenAI Codex:** Installs global hooks in `~/.codex/hooks.json`. Open Codex once, run `/hooks` and approve the two Dark Arbor hooks; Codex skips hooks you have not approved. In logging-only mode the check runs in the background, so Codex does not wait for it, and a warning about a failed check appears on a later call.
 - **Upgrading from 0.2.7 or earlier:** the hook command changed in 0.2.8. Upgrade the package, run the same `dark-arbor-tool-guard install ...` command again, and approve the hooks again in Codex with `/hooks`.
+- **Upgrading to 0.2.9 (local server users):** if you run a local server (`--backend local`, `cascade`, or `both`), re-run `dark-arbor-tool-guard server install` (preserving any custom `--model` or `--ctx-size` flags) to enable the bounded prefix cache.
 - **Restart after `install` or `uninstall`:** open Claude Code or Codex sessions pick up hook changes only after a restart.
 - **Logging-only mode (`--mode shadow`, the default):** the guard scores each tool call and writes the decision to `~/.cache/dark-arbor/audit.jsonl`. Your normal permission prompts still apply. In Claude Code and Codex the scoring runs in the background, so it adds no meaningful delay and can wait up to 90 seconds for a busy local model (with hosted scored first in `--backend both`). When you are happy with what it logs, turn blocking on:
   ```bash
   dark-arbor-tool-guard install --mode enforce
   ```
   Add the same `--harness` and `--backend` flags you installed with, e.g. `--backend local`.
+- **Machine health reporting (`report-health`):** send counts-only verdict share, error counts, timestamps, machine ID (defaulting to hostname), harness configuration, and whether an API key is set (never tool arguments, prompts, paths, or secrets) to an HTTPS health endpoint, or install a periodic macOS `launchd` / Linux `systemd` user timer:
+  ```bash
+  # Preview the counts-only payload
+  dark-arbor-tool-guard report-health send --dry-run
+
+  # Put a bearer token in a 0600 file (~/.config/dark-arbor/health_token) and install a 5-minute reporter
+  dark-arbor-tool-guard report-health install --url https://your-router.example/api/guard/health --machine-id laptop
+  ```
 - Source: [TrelisResearch/dark-arbor-tool-guard](https://github.com/TrelisResearch/dark-arbor-tool-guard).
 
 ---
