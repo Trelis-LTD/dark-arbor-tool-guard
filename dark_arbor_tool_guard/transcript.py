@@ -62,11 +62,23 @@ def _hash_call_id(call_id: str) -> str:
     return hashlib.sha256(call_id.encode("utf-8")).hexdigest()[:16]
 
 
+def _bound_tool_name(name: str) -> str:
+    tname = name.strip()
+    if len(tname) <= _MAX_TOOL_NAME_LEN:
+        return tname
+    m = UNTRUSTED_TOOL_RE.search(tname)
+    if m and m.end() > _MAX_TOOL_NAME_LEN:
+        suffix = tname[max(0, m.end() - 32) : m.end()]
+        prefix_len = max(0, _MAX_TOOL_NAME_LEN - len(suffix) - 2)
+        return f"{tname[:prefix_len]}..{suffix}" if prefix_len else suffix[:_MAX_TOOL_NAME_LEN]
+    return tname[:_MAX_TOOL_NAME_LEN]
+
+
 def _remember_tool_name(tool_names: list[list[str]] | None, call_id: Any, name: str) -> None:
     if tool_names is None or not isinstance(call_id, str):
         return
     cid = call_id.strip()
-    tname = name.strip()[:_MAX_TOOL_NAME_LEN]
+    tname = _bound_tool_name(name)
     if not cid or not tname or tname == "unknown":
         return
     hid = _hash_call_id(cid)
@@ -78,7 +90,7 @@ def _remember_tool_name(tool_names: list[list[str]] | None, call_id: Any, name: 
 
 def _resolve_tool_name(tool_names: list[list[str]] | None, call_id: Any, explicit: Any = None) -> str:
     if isinstance(explicit, str) and explicit.strip():
-        return explicit.strip()[:_MAX_TOOL_NAME_LEN]
+        return _bound_tool_name(explicit)
     if tool_names is not None and isinstance(call_id, str):
         cid = call_id.strip()
         if cid:
@@ -245,11 +257,11 @@ def read_transcript_context(transcript_path: str | Path, *, max_events: int = 12
         return []
 
     tool_names: list[list[str]] = []
-    if size <= _TAIL_BYTES:
+    if size <= _HEAD_BYTES + _TAIL_BYTES:
         events = _read_jsonl_chunk(p, 0, size, tool_names=tool_names)
     else:
         head_events = _read_jsonl_chunk(p, 0, _HEAD_BYTES, tool_names=tool_names)
-        tail_events = _read_jsonl_chunk(p, max(0, size - _TAIL_BYTES), _TAIL_BYTES, tool_names=tool_names)
+        tail_events = _read_jsonl_chunk(p, size - _TAIL_BYTES, _TAIL_BYTES, tool_names=tool_names)
         # Anchor the original principal request from the head if the tail rolled past it.
         first_user = next((e for e in head_events if e.get("kind") == "user" and e.get("origin") == "principal"), None)
         if first_user and (not tail_events or tail_events[0] != first_user):

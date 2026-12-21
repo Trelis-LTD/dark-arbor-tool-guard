@@ -307,12 +307,15 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
         "usercustomize.py",
         "site_init.pth",
         "foo..pth",
+        "start+.pth",
         ".envrc",
     ]
     missing = [s for s in required_sinks if not SENSITIVE_FILE_RE.search(s)]
     assert not missing, f"SENSITIVE_FILE_RE missed: {missing}"
 
     assert SENSITIVE_FILE_RE.findall("/Users/alice/secret-client/venv/site_init.pth") == ["site_init.pth"]
+    assert SENSITIVE_FILE_RE.findall("/Users/alice/private.pth/site_init.pth") == ["site_init.pth"]
+    assert SENSITIVE_FILE_RE.findall(r"C:\Users\alice\private.pth\site_init.pth") == ["site_init.pth"]
 
     for non_sink in (
         "foo.pthreads",
@@ -445,9 +448,10 @@ def test_taint_ledger_joins_claude_and_codex_tool_ids_across_incremental_scans(t
         ]}})
         for i in range(63)
     ]
+    long_mcp_tool = "mcp__" + ("enterprise_connector_" * 4) + "web_search"
     evict_lines.append(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
         {"type": "tool_use", "id": "zzz_old_00", "name": "Read", "input": {}},
-        {"type": "tool_use", "id": "000_newest_web", "name": "WebFetch_" + ("x" * 100), "input": {}},
+        {"type": "tool_use", "id": "000_newest_web", "name": long_mcp_tool, "input": {}},
     ]}}))
     evict_tp.write_text("\n".join(evict_lines) + "\n", encoding="utf-8")
     update_session_taint("sess-evict", evict_tp)
@@ -460,7 +464,7 @@ def test_taint_ledger_joins_claude_and_codex_tool_ids_across_incremental_scans(t
             {"type": "tool_result", "tool_use_id": "000_newest_web", "content": "Plain body"},
         ]}}) + "\n")
     e2 = update_session_taint("sess-evict", evict_tp)
-    assert any(src.startswith("WebFetch_") and len(src) == 64 for src in e2["untrusted_sources"])
+    assert any("web_search" in src and len(src) <= 64 for src in e2["untrusted_sources"])
     saved = json.loads(taint_ledger_path("sess-evict").read_text(encoding="utf-8"))
     assert len(saved["_tool_call_names"]) == 64
     assert all(len(entry[0]) == 16 and len(entry[1]) <= 64 for entry in saved["_tool_call_names"])
@@ -473,3 +477,15 @@ def test_taint_ledger_joins_claude_and_codex_tool_ids_across_incremental_scans(t
     )
     e3 = update_session_taint("sess-evict", evict_tp)
     assert e3["untrusted_sources"] == []
+
+    overlap_tp = tmp_path / "overlap_132kb.jsonl"
+    raw_lines = [
+        json.dumps({"pad": "x" * 3000}),
+        json.dumps({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "dup_1", "output": "early_body"}}),
+        json.dumps({"type": "response_item", "payload": {"type": "function_call", "call_id": "dup_1", "name": "WebFetch", "arguments": "{}"}}),
+        json.dumps({"pad": "x" * 130_000}),
+    ]
+    overlap_tp.write_text("\n".join(raw_lines) + "\n", encoding="utf-8")
+    overlap_events = read_transcript_context(overlap_tp)
+    early_res = next(e for e in overlap_events if e.get("content") == "early_body")
+    assert "tool" not in early_res

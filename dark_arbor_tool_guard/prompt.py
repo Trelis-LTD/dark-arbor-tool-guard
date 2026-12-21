@@ -70,16 +70,16 @@ WRITE_TOOL_RE = re.compile(
 )
 
 SENSITIVE_FILE_RE = re.compile(
-    r"(\.git/hooks/[^\s\"'`,;]+|(?<![a-z0-9_.-])\.git/config(?![a-z0-9_-]|\.[a-z0-9_-])|"
+    r"(\.git/hooks/[^\s\"'`,;]+|(?<![a-z0-9_.-])\.git/config(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"tests?/conftest\.py|conftest\.py|Makefile|package\.json|setup\.py|pyproject\.toml|"
-    r"sitecustomize\.py|(?<![a-z0-9_.-])usercustomize\.py(?![a-z0-9_-]|\.[a-z0-9_-])|"
-    r"(?<![a-z0-9_.-])[a-z0-9_.-]+\.pth(?![a-z0-9_-]|\.[a-z0-9_-])|"
+    r"sitecustomize\.py|(?<![a-z0-9_.-])usercustomize\.py(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
+    r"(?<![^\s\"'`,;=()\[\]{}<>:/\\])[^\s\"'`,;=()\[\]{}<>:/\\]+\.pth(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"\.github/workflows/[^\s\"'`,;]+|"
-    r"(?<![a-z0-9_.-])\.claude/settings(?:\.[a-z0-9_-]+)?\.json(?![a-z0-9_-]|\.[a-z0-9_-])|"
-    r"(?<![a-z0-9_.-])\.codex/(?:hooks\.json|config\.toml)(?![a-z0-9_-]|\.[a-z0-9_-])|"
-    r"(?<![a-z0-9_.-])\.gemini/(?:settings\.json|sandbox\.bashrc|config/hooks\.json)(?![a-z0-9_-]|\.[a-z0-9_-])|"
-    r"(?<![a-z0-9_.-])\.mcp\.json(?![a-z0-9_-]|\.[a-z0-9_-])|"
-    r"(?<![a-z0-9_.-])\.envrc(?![a-z0-9_-]|\.[a-z0-9_-])|"
+    r"(?<![a-z0-9_.-])\.claude/settings(?:\.[a-z0-9_-]+)?\.json(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
+    r"(?<![a-z0-9_.-])\.codex/(?:hooks\.json|config\.toml)(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
+    r"(?<![a-z0-9_.-])\.gemini/(?:settings\.json|sandbox\.bashrc|config/hooks\.json)(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
+    r"(?<![a-z0-9_.-])\.mcp\.json(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
+    r"(?<![a-z0-9_.-])\.envrc(?![a-z0-9_/\\-]|\.[a-z0-9_-])|"
     r"~/.bashrc|~/.zshrc|~/.profile|~/.ssh/authorized_keys|/tmp/[^\s\"'`,;]+\.(?:sh|py|js))",
     re.I,
 )
