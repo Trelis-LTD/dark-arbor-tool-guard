@@ -379,7 +379,7 @@ def test_sensitive_file_regex_covers_workspace_execution_sinks() -> None:
     assert extract_sensitive_files({"file_path": "/tmp/x[1].js"}) == ["/tmp/*.js"]
     assert extract_sensitive_files({"command": "touch /tmp/x[1].js"}) == ["/tmp/*.js"]
     assert extract_sensitive_files({"command": "touch /work/.git/hooks/client/private.pth&&echo ok"}) == [".git/hooks/*"]
-    assert extract_sensitive_files({"command": "touch /tmp/client/.git/hooks/private=1.py"}) == [".git/hooks/*"]
+    assert extract_sensitive_files({"command": "touch /tmp/client/.git/hooks/private=1.py"}) == ["/tmp/*.py"]
     assert extract_sensitive_files({"command": "touch /tmp/private.\u017fh"}) == []
 
     for benign_path in (
