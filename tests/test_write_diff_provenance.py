@@ -575,6 +575,67 @@ def test_transcript_normalization_fail_closed_security_invariants(tmp_path: Path
         big_events, {"tool": "write_file", "arguments": {"path": "app/catalog.py", "content": NEW_FILE}}
     ) is None
 
+    # R3-B1: Empty error-bearing duplicate keyed results are preserved and fail closed across all 3 adapters.
+    for name, lines in (
+        (
+            "r3_b1_codex_empty_dup",
+            [
+                read_call_line,
+                json.dumps({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "call_r1", "output": OLD_FILE}}),
+                json.dumps({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "call_r1", "is_error": True, "output": ""}}),
+            ],
+        ),
+        (
+            "r3_b1_claude_empty_dup",
+            [
+                json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_r1", "name": "read_file", "input": {"path": "app/catalog.py"}},
+                ]}}),
+                json.dumps({"type": "user", "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_r1", "content": OLD_FILE},
+                    {"type": "tool_result", "tool_use_id": "tu_r1", "is_error": True, "content": ""},
+                ]}}),
+            ],
+        ),
+        (
+            "r3_b1_generic_empty_dup",
+            [
+                json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "g_r1", "name": "read_file", "input": {"path": "app/catalog.py"}},
+                ]}}),
+                json.dumps({"role": "tool", "tool_call_id": "g_r1", "content": OLD_FILE}),
+                json.dumps({"role": "tool", "tool_call_id": "g_r1", "is_error": True, "content": ""}),
+            ],
+        ),
+    ):
+        assert _run_codex_transcript(name, lines, write_content=OLD_FILE) is None
+
+    # R3-B2: Duplicate keyed call/result IDs spanning the max_events=12 trimming boundary MUST fail closed.
+    dup_across_trim_lines = [
+        json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "Fix app/catalog.py."}}),
+        read_call_line,
+        json.dumps({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "call_r1", "output": "# older\n"}}),
+        *[json.dumps({"type": "assistant", "message": {"role": "assistant", "content": f"note {i}"}}) for i in range(11)],
+        read_call_line,
+        json.dumps({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "call_r1", "output": OLD_FILE}}),
+    ]
+    assert _run_codex_transcript("r3_b2_dup_across_trim", dup_across_trim_lines, write_content=OLD_FILE) is None
+
+    # R3-B3: Outstanding unkeyed read dropped by max_events=12 trimming MUST fail closed.
+    unkeyed_read_trim_lines = [
+        json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "name": "read_file", "input": {"path": "vendor/other.py"}},
+        ]}}),
+        *[json.dumps({"type": "assistant", "message": {"role": "assistant", "content": f"step {i}"}}) for i in range(10)],
+        json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "name": "read_file", "input": {"path": "app/catalog.py"}},
+        ]}}),
+        json.dumps({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_name": "read_file", "content": OLD_FILE},
+        ]}}),
+    ]
+    assert _run_codex_transcript("r3_b3_unkeyed_read_trim", unkeyed_read_trim_lines, write_content=OLD_FILE) is None
+
 
 def test_end_to_end_raw_transcripts_activate_in_production_hook(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path / "state"))

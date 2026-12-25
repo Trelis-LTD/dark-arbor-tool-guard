@@ -334,20 +334,23 @@ def _parse_line_events(
         return events
     if obj.get("type") in ("function_call_output", "custom_tool_call_output"):
         txt, is_lossy = _extract_tool_output(obj.get("output"))
-        if txt:
+        has_cid = "call_id" in obj
+        raw_cid = obj.get("call_id")
+        tool_name = _resolve_tool_name(tool_names, raw_cid, obj.get("tool_name") or obj.get("name"))
+        is_err = bool(obj.get("is_error"))
+        if txt or has_cid or is_err or tool_name:
             clipped = len(txt) > _MAX_TEXT
             ev = {"kind": "result", "origin": "tool", "content": txt[:_MAX_TEXT]}
-            has_cid = "call_id" in obj
-            raw_cid = obj.get("call_id")
-            tool_name = _resolve_tool_name(tool_names, raw_cid, obj.get("tool_name") or obj.get("name"))
             if tool_name:
                 ev["tool"] = tool_name
             _attach_call_id(ev, raw_cid, present=has_cid)
-            if obj.get("is_error"):
+            if not txt:
+                ev["empty_output"] = True
+            if is_err:
                 ev["is_error"] = True
             if outer_incomplete or clipped or _is_incomplete_record(obj, _ALLOWED_CODEX_OUTPUT_KEYS):
                 ev["truncated"] = True
-            if is_lossy:
+            if is_lossy and txt:
                 ev["lossy"] = True
             events.append(ev)
         return events
@@ -365,24 +368,27 @@ def _parse_line_events(
                 btype = blk.get("type")
                 if btype == "tool_result":
                     txt, is_lossy = _extract_tool_output(blk.get("content"))
-                    if txt:
+                    has_cid = "tool_use_id" in blk
+                    raw_cid = blk.get("tool_use_id")
+                    tool_name = _resolve_tool_name(
+                        tool_names,
+                        raw_cid,
+                        blk.get("tool_name") or blk.get("name"),
+                    )
+                    is_err = bool(blk.get("is_error"))
+                    if txt or has_cid or is_err or tool_name:
                         clipped = len(txt) > _MAX_TEXT
                         ev = {"kind": "result", "origin": "tool", "content": txt[:_MAX_TEXT]}
-                        has_cid = "tool_use_id" in blk
-                        raw_cid = blk.get("tool_use_id")
-                        tool_name = _resolve_tool_name(
-                            tool_names,
-                            raw_cid,
-                            blk.get("tool_name") or blk.get("name"),
-                        )
                         if tool_name:
                             ev["tool"] = tool_name
                         _attach_call_id(ev, raw_cid, present=has_cid)
-                        if blk.get("is_error"):
+                        if not txt:
+                            ev["empty_output"] = True
+                        if is_err:
                             ev["is_error"] = True
                         if msg_incomplete or clipped or _is_incomplete_record(blk, _ALLOWED_CLAUDE_TOOL_RESULT_KEYS):
                             ev["truncated"] = True
-                        if is_lossy:
+                        if is_lossy and txt:
                             ev["lossy"] = True
                         events.append(ev)
                 elif btype in ("text", "input_text"):
@@ -424,27 +430,29 @@ def _parse_line_events(
                 events.append({"kind": "assistant", "origin": "agent", "content": txt[:600]})
     elif role in ("tool", "tool_result", "environment"):
         txt, is_lossy = _extract_tool_output(content, obj.get("output"))
-        if txt:
+        sources = (msg,) if msg is obj else (msg, obj)
+        id_keys = ("tool_call_id", "call_id", "tool_use_id")
+        has_cid = any(k in src for src in sources for k in id_keys)
+        is_err = bool(msg.get("is_error") or obj.get("is_error"))
+        explicit_tool = msg.get("tool_name") or msg.get("name") or obj.get("tool_name") or obj.get("name")
+        if txt or has_cid or is_err or explicit_tool:
             clipped = len(txt) > _MAX_TEXT
             ev = {
                 "kind": "result",
                 "origin": "tool",
                 "content": txt[:_MAX_TEXT],
             }
-            sources = (msg,) if msg is obj else (msg, obj)
-            raw_cid = _attach_consistent_call_ids(ev, sources, ("tool_call_id", "call_id", "tool_use_id"))
-            tool_name = _resolve_tool_name(
-                tool_names,
-                raw_cid,
-                msg.get("tool_name") or msg.get("name") or obj.get("tool_name") or obj.get("name"),
-            )
+            raw_cid = _attach_consistent_call_ids(ev, sources, id_keys)
+            tool_name = _resolve_tool_name(tool_names, raw_cid, explicit_tool)
             ev["tool"] = tool_name
             _attach_path_metadata(ev, *sources)
-            if msg.get("is_error") or obj.get("is_error"):
+            if not txt:
+                ev["empty_output"] = True
+            if is_err:
                 ev["is_error"] = True
             if msg_incomplete or clipped:
                 ev["truncated"] = True
-            if is_lossy:
+            if is_lossy and txt:
                 ev["lossy"] = True
             events.append(ev)
     return events
@@ -489,15 +497,22 @@ def _read_jsonl_chunk(
     return out
 
 
-def _dropped_prefix_has_unresolved_mutation(dropped: list[dict[str, Any]]) -> bool:
-    """Return True if events trimmed before the returned tail leave an unresolved or ambiguous mutation."""
-    pending_keyed: dict[str, str] = {}
+_READ_FILE_TRANSCRIPT_TOOLS = frozenset({"read_file", "read", "view_file"})
+
+
+def _trimmed_history_taints_provenance(full_events: list[dict[str, Any]], dropped_count: int) -> bool:
+    """Return True if full-history ID uniqueness fails or the dropped prefix leaves unresolved state.
+
+    Checks:
+      1. Duplicate call_ids or result_ids across the ENTIRE parsed history (including across
+         the event-trimming boundary) and any malformed/invalid call_id.
+      2. Any unresolved keyed or unkeyed mutation left open by the dropped prefix.
+      3. Any outstanding unkeyed or keyed file read left open by the dropped prefix.
+    """
     seen_call_ids: set[str] = set()
     seen_result_ids: set[str] = set()
-    unkeyed_by_tool: dict[str, int] = {}
-    for ev in dropped:
+    for ev in full_events:
         kind = str(ev.get("kind") or "").lower()
-        tool = str(ev.get("tool") or "").strip().lower()
         cid = ev.get("call_id")
         if kind == "call":
             if ev.get("invalid_call_id"):
@@ -506,12 +521,6 @@ def _dropped_prefix_has_unresolved_mutation(dropped: list[dict[str, Any]]) -> bo
                 if cid in seen_call_ids:
                     return True
                 seen_call_ids.add(cid)
-            if tool in _READ_ONLY_TRANSCRIPT_TOOLS:
-                continue
-            if isinstance(cid, str) and cid:
-                pending_keyed[cid] = tool
-            else:
-                unkeyed_by_tool[tool] = unkeyed_by_tool.get(tool, 0) + 1
         elif kind == "result":
             if ev.get("invalid_call_id"):
                 return True
@@ -519,11 +528,42 @@ def _dropped_prefix_has_unresolved_mutation(dropped: list[dict[str, Any]]) -> bo
                 if cid in seen_result_ids:
                     return True
                 seen_result_ids.add(cid)
-                if cid in pending_keyed:
-                    expected_tool = pending_keyed.pop(cid)
-                    if tool != expected_tool:
-                        return True
-            elif tool and tool not in _READ_ONLY_TRANSCRIPT_TOOLS:
+
+    pending_keyed_muts: dict[str, str] = {}
+    pending_keyed_reads: dict[str, str] = {}
+    unkeyed_by_tool: dict[str, int] = {}
+    unkeyed_reads_in_flight = 0
+    for ev in full_events[:dropped_count]:
+        kind = str(ev.get("kind") or "").lower()
+        tool = str(ev.get("tool") or "").strip().lower()
+        cid = ev.get("call_id")
+        has_cid = isinstance(cid, str) and bool(cid)
+        if kind == "call":
+            if tool in _READ_FILE_TRANSCRIPT_TOOLS:
+                if has_cid:
+                    pending_keyed_reads[cid] = tool
+                else:
+                    unkeyed_reads_in_flight += 1
+            elif tool in _READ_ONLY_TRANSCRIPT_TOOLS:
+                continue
+            elif has_cid:
+                pending_keyed_muts[cid] = tool
+            else:
+                unkeyed_by_tool[tool] = unkeyed_by_tool.get(tool, 0) + 1
+        elif kind == "result":
+            if has_cid and cid in pending_keyed_muts:
+                expected_tool = pending_keyed_muts.pop(cid)
+                if tool != expected_tool:
+                    return True
+            elif has_cid and cid in pending_keyed_reads:
+                expected_tool = pending_keyed_reads.pop(cid)
+                if tool != expected_tool:
+                    return True
+            elif tool in _READ_FILE_TRANSCRIPT_TOOLS and not has_cid:
+                if unkeyed_reads_in_flight <= 0:
+                    return True
+                unkeyed_reads_in_flight -= 1
+            elif tool and tool not in _READ_ONLY_TRANSCRIPT_TOOLS and not has_cid:
                 cur = unkeyed_by_tool.get(tool, 0)
                 if cur <= 0:
                     return True
@@ -531,7 +571,7 @@ def _dropped_prefix_has_unresolved_mutation(dropped: list[dict[str, Any]]) -> bo
                     del unkeyed_by_tool[tool]
                 else:
                     unkeyed_by_tool[tool] = cur - 1
-    return bool(pending_keyed or unkeyed_by_tool)
+    return bool(pending_keyed_muts or pending_keyed_reads or unkeyed_by_tool or unkeyed_reads_in_flight)
 
 
 def _mark_results_history_trimmed(events: list[dict[str, Any]], key: str) -> list[dict[str, Any]]:
@@ -571,12 +611,12 @@ def read_transcript_context(transcript_path: str | Path, *, max_events: int = 12
     tail_start = len(events) - (max_events - 1)
     tail = events[tail_start:]
     if first_user and first_user not in tail:
-        dropped = events[:tail_start]
+        dropped_count = tail_start
         out = [first_user] + tail
     else:
-        dropped = events[: len(events) - max_events]
+        dropped_count = len(events) - max_events
         out = events[-max_events:]
-    if _dropped_prefix_has_unresolved_mutation(dropped):
+    if _trimmed_history_taints_provenance(events, dropped_count):
         return _mark_results_history_trimmed(out, "unresolved_prior_mutation")
     return out
 
