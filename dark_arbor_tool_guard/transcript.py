@@ -374,8 +374,9 @@ def _parse_line_events(
         events.append(ev)
         return events
     if obj.get("type") in ("function_call_output", "custom_tool_call_output"):
-        txt, is_lossy = _extract_tool_output(obj.get("output"))
         name_sources = tuple(reversed(enclosing))
+        extra_codex_outputs = [v for src in name_sources[1:] for v in (src.get("content"), src.get("output"))]
+        txt, is_lossy = _extract_tool_output(obj.get("output"), *extra_codex_outputs)
         id_keys = ("call_id", "tool_call_id", "tool_use_id")
         has_cid = any(k in src for src in name_sources for k in id_keys)
         temp_ev: dict[str, Any] = {}
@@ -389,6 +390,7 @@ def _parse_line_events(
                 ev["tool"] = tool_name
             if tool_ambiguous:
                 ev["ambiguous_tool"] = True
+            _attach_path_metadata(ev, *name_sources)
             if not txt:
                 ev["empty_output"] = True
             if is_err:
@@ -413,19 +415,27 @@ def _parse_line_events(
                     continue
                 btype = blk.get("type")
                 if btype == "tool_result":
-                    txt, is_lossy = _extract_tool_output(blk.get("content"))
-                    has_cid = "tool_use_id" in blk
-                    raw_cid = blk.get("tool_use_id")
-                    tool_name, tool_ambiguous = _resolve_consistent_tool_name(tool_names, raw_cid, blk, *msg_sources)
-                    is_err = bool(blk.get("is_error"))
+                    blk_sources = (blk, *msg_sources)
+                    extra_blk_outputs: list[Any] = [blk.get("output")]
+                    for src in msg_sources:
+                        extra_blk_outputs.append(src.get("output"))
+                        if src is not msg:
+                            extra_blk_outputs.append(src.get("content"))
+                    txt, is_lossy = _extract_tool_output(blk.get("content"), *extra_blk_outputs)
+                    id_keys = ("tool_use_id", "call_id", "tool_call_id")
+                    has_cid = any(k in src for src in blk_sources for k in id_keys)
+                    temp_ev = {}
+                    raw_cid = _attach_consistent_call_ids(temp_ev, blk_sources, id_keys)
+                    tool_name, tool_ambiguous = _resolve_consistent_tool_name(tool_names, raw_cid, *blk_sources)
+                    is_err = any(bool(src.get("is_error")) for src in blk_sources)
                     if txt or has_cid or is_err or tool_name or tool_ambiguous:
                         clipped = len(txt) > _MAX_TEXT
-                        ev = {"kind": "result", "origin": "tool", "content": txt[:_MAX_TEXT]}
+                        ev = {"kind": "result", "origin": "tool", "content": txt[:_MAX_TEXT], **temp_ev}
                         if tool_name:
                             ev["tool"] = tool_name
-                        _attach_call_id(ev, raw_cid, present=has_cid)
                         if tool_ambiguous:
                             ev["ambiguous_tool"] = True
+                        _attach_path_metadata(ev, *blk_sources)
                         if not txt:
                             ev["empty_output"] = True
                         if is_err:
@@ -450,18 +460,34 @@ def _parse_line_events(
                     continue
                 btype = blk.get("type")
                 if btype == "tool_use":
-                    resolved_name, tool_ambiguous = _resolve_consistent_tool_name(None, None, blk, *msg_sources)
+                    blk_sources = (blk, *msg_sources)
+                    resolved_name, tool_ambiguous = _resolve_consistent_tool_name(None, None, *blk_sources)
                     tool_name = resolved_name or str(blk.get("name") or "unknown")
-                    has_cid = "id" in blk
-                    raw_cid = blk.get("id")
-                    _remember_tool_name(tool_names, raw_cid, tool_name)
                     ev = {
                         "kind": "call",
                         "origin": "agent",
                         "tool": tool_name,
                         "content": blk.get("input") or {},
                     }
-                    _attach_call_id(ev, raw_cid, present=has_cid)
+                    # Collect blk["id"] alongside any tool-call ID aliases across enclosing layers
+                    # (ignoring enclosing message["id"] such as Claude's "msg_...").
+                    id_alias_vals = [(blk, ("id", "tool_use_id", "call_id", "tool_call_id"))] + [
+                        (src, ("tool_use_id", "call_id", "tool_call_id")) for src in msg_sources
+                    ]
+                    present_ids = [src[k] for src, ks in id_alias_vals for k in ks if k in src]
+                    raw_cid = present_ids[0] if present_ids else None
+                    if present_ids:
+                        canon_id: str | None = None
+                        for val in present_ids:
+                            tok = _canonical_call_id_token(val)
+                            if tok is None or (canon_id is not None and canon_id != tok):
+                                ev["invalid_call_id"] = True
+                                break
+                            canon_id = tok
+                        else:
+                            assert canon_id is not None
+                            ev["call_id"] = _hash_call_id(canon_id)
+                    _remember_tool_name(tool_names, raw_cid, tool_name)
                     if tool_ambiguous:
                         ev["ambiguous_tool"] = True
                     if msg_incomplete or _is_incomplete_record(blk, _ALLOWED_CLAUDE_TOOL_USE_KEYS):
