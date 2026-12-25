@@ -343,7 +343,7 @@ def find_same_path_prior_read_item(
         has_id, call_id = _extract_item_call_id(item)
 
         if kind in ("call", "prev_call", "tool_call", "action"):
-            if item.get("ambiguous_tool"):
+            if item.get("ambiguous_tool") or item.get("ambiguous_path"):
                 return None
             if origin not in ("", "agent"):
                 return None
@@ -402,7 +402,7 @@ def find_same_path_prior_read_item(
                     unkeyed_mutation_poisoned = True
                 _invalidate()
         elif kind in ("result", "tool_result", "tool"):
-            if item.get("ambiguous_tool"):
+            if item.get("ambiguous_tool") or item.get("ambiguous_path"):
                 return None
             if origin != "tool":
                 return None

@@ -250,15 +250,18 @@ def _has_enclosing_call_conflict(*sources: dict[str, Any]) -> bool:
 
 
 def _attach_path_metadata(ev: dict[str, Any], *sources: dict[str, Any]) -> None:
-    """Propagate any explicit path metadata from generic tool results; mark truncated on conflict."""
+    """Propagate explicit path metadata from tool results; mark ambiguous_path on any conflict."""
+    seen_vals: list[Any] = []
     for src in sources:
         for key in _PATH_META_KEYS:
             if key not in src:
                 continue
             val = src[key]
-            if key in ev and ev[key] != val:
+            if any(v != val for v in seen_vals):
+                ev["ambiguous_path"] = True
                 ev["truncated"] = True
-            else:
+            seen_vals.append(val)
+            if key not in ev:
                 ev[key] = val
 
 
@@ -609,14 +612,14 @@ def _trimmed_history_taints_provenance(full_events: list[dict[str, Any]], droppe
         kind = str(ev.get("kind") or "").lower()
         cid = ev.get("call_id")
         if kind == "call":
-            if ev.get("invalid_call_id") or ev.get("ambiguous_tool"):
+            if ev.get("invalid_call_id") or ev.get("ambiguous_tool") or ev.get("ambiguous_path"):
                 return True
             if isinstance(cid, str) and cid:
                 if cid in seen_call_ids:
                     return True
                 seen_call_ids.add(cid)
         elif kind == "result":
-            if ev.get("invalid_call_id") or ev.get("ambiguous_tool"):
+            if ev.get("invalid_call_id") or ev.get("ambiguous_tool") or ev.get("ambiguous_path"):
                 return True
             if isinstance(cid, str) and cid:
                 if cid in seen_result_ids:
