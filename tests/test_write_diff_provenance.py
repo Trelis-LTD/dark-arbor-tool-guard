@@ -659,6 +659,55 @@ def test_transcript_normalization_fail_closed_security_invariants(tmp_path: Path
         ]
         assert _run_codex_transcript(f"r4_b2_pad_{pad_n}", r4_b2_lines, write_content=OLD_FILE) is None
 
+    # R5-B1: Conflicting tool-name aliases (tool_name vs name, outer vs nested, or explicit vs call_id)
+    # MUST fail closed across generic, Codex, and Claude adapters on both untrimmed and trimmed histories.
+    for pad_n in (0, 11):
+        pad = [json.dumps({"role": "assistant", "content": f"note {i}"}) for i in range(pad_n)]
+        for cname, rows in (
+            (
+                "generic_alias_conflict",
+                pad + [
+                    json.dumps({"type": "function_call", "name": "read_file", "arguments": json.dumps({"path": "app/catalog.py"})}),
+                    json.dumps({"role": "tool", "tool_name": "read_file", "name": "view_file", "content": OLD_FILE}),
+                ],
+            ),
+            (
+                "generic_outer_nested_conflict",
+                pad + [
+                    json.dumps({"type": "function_call", "name": "read_file", "arguments": json.dumps({"path": "app/catalog.py"})}),
+                    json.dumps({"type": "tool", "name": "view_file", "message": {"role": "tool", "tool_name": "read_file", "content": OLD_FILE}}),
+                ],
+            ),
+            (
+                "codex_alias_conflict",
+                pad + [
+                    read_call_line,
+                    json.dumps({"type": "response_item", "payload": {
+                        "type": "function_call_output", "call_id": "call_r1", "tool_name": "read_file", "name": "view_file", "output": OLD_FILE,
+                    }}),
+                ],
+            ),
+            (
+                "claude_alias_conflict",
+                pad + [
+                    json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "tu_c1", "name": "read_file", "input": {"path": "app/catalog.py"}},
+                    ]}}),
+                    json.dumps({"type": "user", "message": {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "tu_c1", "tool_name": "read_file", "name": "view_file", "content": OLD_FILE},
+                    ]}}),
+                ],
+            ),
+            (
+                "explicit_vs_call_id_conflict",
+                pad + [
+                    read_call_line,
+                    json.dumps({"role": "tool", "tool_call_id": "call_r1", "name": "view_file", "content": OLD_FILE}),
+                ],
+            ),
+        ):
+            assert _run_codex_transcript(f"r5_b1_{cname}_{pad_n}", rows, write_content=OLD_FILE) is None
+
 
 def test_end_to_end_raw_transcripts_activate_in_production_hook(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path / "state"))

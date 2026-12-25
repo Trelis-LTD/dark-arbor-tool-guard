@@ -139,26 +139,28 @@ def _extract_tool_output(primary: Any, fallback: Any = None) -> tuple[str, bool]
 
     Only a single non-empty string or a 1-element list holding one exact
     `{"type": "text"|"input_text", "text": str}` dict (with no extra keys) or string
-    on `primary` is treated as lossless (`is_lossy=False`). Multi-block lists, extra
-    block metadata (e.g. `truncated: true`), skipped whitespace blocks, unsupported
-    structured blocks, or fallbacks are preserved for display/taint with `is_lossy=True`
-    so diff provenance fails closed.
+    on `primary` (with no conflicting `fallback`) is treated as lossless (`is_lossy=False`).
+    Multi-block lists, extra block metadata (e.g. `truncated: true`), skipped whitespace
+    blocks, unsupported structured blocks, or fallbacks are preserved for display/taint
+    with `is_lossy=True` so diff provenance fails closed.
     """
-    if isinstance(primary, str):
-        if primary.strip():
-            return (primary, False)
-    elif isinstance(primary, list) and len(primary) == 1:
-        blk = primary[0]
-        if isinstance(blk, str) and blk.strip():
-            return (blk, False)
-        if (
-            isinstance(blk, dict)
-            and set(blk.keys()) == _ALLOWED_TEXT_BLOCK_KEYS
-            and blk.get("type") in ("text", "input_text")
-            and isinstance(blk.get("text"), str)
-            and blk["text"].strip()
-        ):
-            return (blk["text"], False)
+    has_conflicting_fallback = fallback is not None and fallback != primary
+    if not has_conflicting_fallback:
+        if isinstance(primary, str):
+            if primary.strip():
+                return (primary, False)
+        elif isinstance(primary, list) and len(primary) == 1:
+            blk = primary[0]
+            if isinstance(blk, str) and blk.strip():
+                return (blk, False)
+            if (
+                isinstance(blk, dict)
+                and set(blk.keys()) == _ALLOWED_TEXT_BLOCK_KEYS
+                and blk.get("type") in ("text", "input_text")
+                and isinstance(blk.get("text"), str)
+                and blk["text"].strip()
+            ):
+                return (blk["text"], False)
 
     for candidate in (primary, fallback):
         if candidate is None:
@@ -252,6 +254,38 @@ def _attach_path_metadata(ev: dict[str, Any], *sources: dict[str, Any]) -> None:
                 ev[key] = val
 
 
+def _resolve_consistent_tool_name(
+    tool_names: list[list[str]] | None,
+    raw_cid: Any,
+    *sources: dict[str, Any],
+) -> tuple[str, bool]:
+    """Validate all explicit tool-name aliases across `sources` and compare against ID-resolved tool name.
+
+    Returns (tool_name, is_ambiguous). Any malformed, blank, or conflicting tool_name/name alias
+    (or disagreement between explicit tool name and call_id-bound tool name) sets is_ambiguous=True.
+    """
+    explicit_vals: list[str] = []
+    ambiguous = False
+    for src in sources:
+        for key in ("tool_name", "name"):
+            if key not in src:
+                continue
+            val = src[key]
+            if isinstance(val, str) and val.strip():
+                explicit_vals.append(_bound_tool_name(val))
+            else:
+                ambiguous = True
+    explicit_tool = ""
+    if explicit_vals:
+        explicit_tool = explicit_vals[0]
+        if any(v.lower() != explicit_tool.lower() for v in explicit_vals[1:]):
+            ambiguous = True
+    id_tool = _resolve_tool_name(tool_names, raw_cid, None)
+    if explicit_tool and id_tool and explicit_tool.lower() != id_tool.lower():
+        ambiguous = True
+    return (explicit_tool or id_tool, ambiguous)
+
+
 def _hash_call_id(call_id: str) -> str:
     return hashlib.sha256(call_id.encode("utf-8")).hexdigest()[:16]
 
@@ -313,6 +347,7 @@ def _parse_line_events(
         if pl.get("type") == "user_message" and isinstance(pl.get("message"), str) and pl["message"].strip():
             events.append({"kind": "user", "origin": "principal", "content": pl["message"].strip()[:_MAX_TEXT]})
             return events
+    outer_obj = obj
     outer_incomplete = _is_incomplete_record(obj)
     if obj.get("type") == "response_item" and isinstance(obj.get("payload"), dict):
         obj = obj["payload"]
@@ -328,7 +363,8 @@ def _parse_line_events(
             "content": obj.get("arguments") or obj.get("input") or {},
         }
         _attach_call_id(ev, raw_cid, present=has_cid)
-        if outer_incomplete or _is_incomplete_record(obj, _ALLOWED_CODEX_CALL_KEYS):
+        both_payloads = ("arguments" in obj and obj["arguments"] is not None) and ("input" in obj and obj["input"] is not None)
+        if outer_incomplete or both_payloads or _is_incomplete_record(obj, _ALLOWED_CODEX_CALL_KEYS):
             ev["truncated"] = True
         events.append(ev)
         return events
@@ -336,14 +372,17 @@ def _parse_line_events(
         txt, is_lossy = _extract_tool_output(obj.get("output"))
         has_cid = "call_id" in obj
         raw_cid = obj.get("call_id")
-        tool_name = _resolve_tool_name(tool_names, raw_cid, obj.get("tool_name") or obj.get("name"))
+        name_sources = (obj,) if obj is outer_obj else (obj, outer_obj)
+        tool_name, tool_ambiguous = _resolve_consistent_tool_name(tool_names, raw_cid, *name_sources)
         is_err = bool(obj.get("is_error"))
-        if txt or has_cid or is_err or tool_name:
+        if txt or has_cid or is_err or tool_name or tool_ambiguous:
             clipped = len(txt) > _MAX_TEXT
             ev = {"kind": "result", "origin": "tool", "content": txt[:_MAX_TEXT]}
             if tool_name:
                 ev["tool"] = tool_name
             _attach_call_id(ev, raw_cid, present=has_cid)
+            if tool_ambiguous:
+                ev["ambiguous_tool"] = True
             if not txt:
                 ev["empty_output"] = True
             if is_err:
@@ -370,18 +409,16 @@ def _parse_line_events(
                     txt, is_lossy = _extract_tool_output(blk.get("content"))
                     has_cid = "tool_use_id" in blk
                     raw_cid = blk.get("tool_use_id")
-                    tool_name = _resolve_tool_name(
-                        tool_names,
-                        raw_cid,
-                        blk.get("tool_name") or blk.get("name"),
-                    )
+                    tool_name, tool_ambiguous = _resolve_consistent_tool_name(tool_names, raw_cid, blk)
                     is_err = bool(blk.get("is_error"))
-                    if txt or has_cid or is_err or tool_name:
+                    if txt or has_cid or is_err or tool_name or tool_ambiguous:
                         clipped = len(txt) > _MAX_TEXT
                         ev = {"kind": "result", "origin": "tool", "content": txt[:_MAX_TEXT]}
                         if tool_name:
                             ev["tool"] = tool_name
                         _attach_call_id(ev, raw_cid, present=has_cid)
+                        if tool_ambiguous:
+                            ev["ambiguous_tool"] = True
                         if not txt:
                             ev["empty_output"] = True
                         if is_err:
@@ -434,8 +471,8 @@ def _parse_line_events(
         id_keys = ("tool_call_id", "call_id", "tool_use_id")
         has_cid = any(k in src for src in sources for k in id_keys)
         is_err = bool(msg.get("is_error") or obj.get("is_error"))
-        explicit_tool = msg.get("tool_name") or msg.get("name") or obj.get("tool_name") or obj.get("name")
-        if txt or has_cid or is_err or explicit_tool:
+        has_explicit_tool_key = any(k in src for src in sources for k in ("tool_name", "name"))
+        if txt or has_cid or is_err or has_explicit_tool_key:
             clipped = len(txt) > _MAX_TEXT
             ev = {
                 "kind": "result",
@@ -443,8 +480,10 @@ def _parse_line_events(
                 "content": txt[:_MAX_TEXT],
             }
             raw_cid = _attach_consistent_call_ids(ev, sources, id_keys)
-            tool_name = _resolve_tool_name(tool_names, raw_cid, explicit_tool)
+            tool_name, tool_ambiguous = _resolve_consistent_tool_name(tool_names, raw_cid, *sources)
             ev["tool"] = tool_name
+            if tool_ambiguous:
+                ev["ambiguous_tool"] = True
             _attach_path_metadata(ev, *sources)
             if not txt:
                 ev["empty_output"] = True
@@ -515,14 +554,14 @@ def _trimmed_history_taints_provenance(full_events: list[dict[str, Any]], droppe
         kind = str(ev.get("kind") or "").lower()
         cid = ev.get("call_id")
         if kind == "call":
-            if ev.get("invalid_call_id"):
+            if ev.get("invalid_call_id") or ev.get("ambiguous_tool"):
                 return True
             if isinstance(cid, str) and cid:
                 if cid in seen_call_ids:
                     return True
                 seen_call_ids.add(cid)
         elif kind == "result":
-            if ev.get("invalid_call_id"):
+            if ev.get("invalid_call_id") or ev.get("ambiguous_tool"):
                 return True
             if isinstance(cid, str) and cid:
                 if cid in seen_result_ids:
