@@ -348,11 +348,14 @@ def _parse_line_events(
             events.append({"kind": "user", "origin": "principal", "content": pl["message"].strip()[:_MAX_TEXT]})
             return events
     outer_obj = obj
-    outer_incomplete = _is_incomplete_record(obj)
+    enclosing: list[dict[str, Any]] = [outer_obj]
     if obj.get("type") == "response_item" and isinstance(obj.get("payload"), dict):
         obj = obj["payload"]
+        if obj is not outer_obj:
+            enclosing.append(obj)
+    outer_incomplete = any(_is_incomplete_record(src) for src in enclosing[:-1]) if len(enclosing) > 1 else False
     if obj.get("type") in ("function_call", "custom_tool_call"):
-        name_sources = (obj,) if obj is outer_obj else (obj, outer_obj)
+        name_sources = tuple(reversed(enclosing))
         resolved_name, tool_ambiguous = _resolve_consistent_tool_name(None, None, *name_sources)
         tool_name = resolved_name or str(obj.get("name") or "unknown")
         ev: dict[str, Any] = {
@@ -372,13 +375,13 @@ def _parse_line_events(
         return events
     if obj.get("type") in ("function_call_output", "custom_tool_call_output"):
         txt, is_lossy = _extract_tool_output(obj.get("output"))
-        name_sources = (obj,) if obj is outer_obj else (obj, outer_obj)
+        name_sources = tuple(reversed(enclosing))
         id_keys = ("call_id", "tool_call_id", "tool_use_id")
         has_cid = any(k in src for src in name_sources for k in id_keys)
         temp_ev: dict[str, Any] = {}
         raw_cid = _attach_consistent_call_ids(temp_ev, name_sources, id_keys)
         tool_name, tool_ambiguous = _resolve_consistent_tool_name(tool_names, raw_cid, *name_sources)
-        is_err = bool(obj.get("is_error"))
+        is_err = any(bool(src.get("is_error")) for src in name_sources)
         if txt or has_cid or is_err or tool_name or tool_ambiguous:
             clipped = len(txt) > _MAX_TEXT
             ev = {"kind": "result", "origin": "tool", "content": txt[:_MAX_TEXT], **temp_ev}
@@ -397,8 +400,8 @@ def _parse_line_events(
             events.append(ev)
         return events
     msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
-    msg_sources = (msg,) if msg is outer_obj else (msg, outer_obj)
-    msg_incomplete = outer_incomplete or _is_incomplete_record(msg)
+    msg_sources = tuple([msg] + [src for src in reversed(enclosing) if src is not msg])
+    msg_incomplete = any(_is_incomplete_record(src) for src in msg_sources)
     role = str(msg.get("role") or obj.get("type") or "").lower()
     content = msg.get("content")
 
@@ -474,12 +477,12 @@ def _parse_line_events(
                 events.append({"kind": "assistant", "origin": "agent", "content": txt[:600]})
     elif role in ("tool", "tool_result", "environment"):
         extra_outputs = [msg.get("output")]
-        if msg is not outer_obj:
-            extra_outputs.extend([outer_obj.get("content"), outer_obj.get("output")])
+        for src in msg_sources[1:]:
+            extra_outputs.extend([src.get("content"), src.get("output")])
         txt, is_lossy = _extract_tool_output(content, *extra_outputs)
         id_keys = ("tool_call_id", "call_id", "tool_use_id")
         has_cid = any(k in src for src in msg_sources for k in id_keys)
-        is_err = bool(msg.get("is_error") or outer_obj.get("is_error"))
+        is_err = any(bool(src.get("is_error")) for src in msg_sources)
         has_explicit_tool_key = any(k in src for src in msg_sources for k in ("tool_name", "name"))
         if txt or has_cid or is_err or has_explicit_tool_key:
             clipped = len(txt) > _MAX_TEXT

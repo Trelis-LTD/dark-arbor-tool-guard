@@ -745,8 +745,48 @@ def test_transcript_normalization_fail_closed_security_invariants(tmp_path: Path
                     json.dumps({"type": "tool", "message": {"role": "tool", "tool_call_id": "call_r1", "content": OLD_FILE, "output": "# other\n"}}),
                 ],
             ),
+            # R7-B1: Intermediate response_item.payload metadata conflicts when payload wraps a nested message.
+            *(
+                (
+                    f"r7_b1_mid_{k}",
+                    pad + [
+                        read_call_line,
+                        json.dumps({
+                            "type": "response_item",
+                            "payload": {
+                                k: v,
+                                "message": {"role": "tool", "tool_call_id": "call_r1", "content": OLD_FILE},
+                            },
+                        }),
+                    ],
+                )
+                for k, v in (
+                    ("output", "# other\n"),
+                    ("name", "grep"),
+                    ("call_id", "other_id"),
+                    ("is_error", True),
+                    ("path", "vendor/other.py"),
+                )
+            ),
         ):
             assert _run_codex_transcript(f"r5_b1_{cname}_{pad_n}", rows, write_content=OLD_FILE) is None
+
+        # R7-B1 positive control: consistent response_item.payload.message metadata still activates cleanly.
+        r7_ok_rows = pad + [
+            read_call_line,
+            json.dumps({
+                "type": "response_item",
+                "payload": {
+                    "call_id": "call_r1",
+                    "name": "read_file",
+                    "path": "app/catalog.py",
+                    "message": {"role": "tool", "tool_call_id": "call_r1", "content": OLD_FILE},
+                },
+            }),
+        ]
+        r7_ok_diff = _run_codex_transcript(f"r7_b1_ok_{pad_n}", r7_ok_rows, write_content=NEW_FILE)
+        assert r7_ok_diff is not None
+        assert apply_write_diff_action(OLD_FILE, r7_ok_diff["arguments"]) == NEW_FILE
 
 
 def test_end_to_end_raw_transcripts_activate_in_production_hook(tmp_path: Path, monkeypatch) -> None:
