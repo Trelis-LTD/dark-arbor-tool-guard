@@ -878,6 +878,45 @@ def test_transcript_normalization_fail_closed_security_invariants(tmp_path: Path
                     ]}}),
                 ],
             ),
+            # R11-B1: A subsequent read of another file whose result explicitly declares the target path
+            # MUST unconditionally invalidate the earlier baseline (Codex & Claude, untrimmed & trimmed).
+            (
+                "r11_b1_codex_result_path_conflict",
+                pad + [
+                    read_call_line,
+                    json.dumps({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "call_r1", "output": OLD_FILE}}),
+                    json.dumps({"type": "response_item", "payload": {
+                        "type": "function_call", "call_id": "call_r2", "name": "read_file",
+                        "arguments": json.dumps({"path": "vendor/other.py"}),
+                    }}),
+                    json.dumps({
+                        "type": "response_item",
+                        "path": "app/catalog.py",
+                        "payload": {"type": "function_call_output", "call_id": "call_r2", "output": NEW_FILE},
+                    }),
+                ],
+            ),
+            (
+                "r11_b1_claude_result_path_conflict",
+                pad + [
+                    json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "tu_11a", "name": "read_file", "input": {"path": "app/catalog.py"}},
+                    ]}}),
+                    json.dumps({"type": "user", "message": {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "tu_11a", "content": OLD_FILE},
+                    ]}}),
+                    json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "tu_11b", "name": "read_file", "input": {"path": "vendor/other.py"}},
+                    ]}}),
+                    json.dumps({
+                        "type": "user",
+                        "path": "app/catalog.py",
+                        "message": {"role": "user", "content": [
+                            {"type": "tool_result", "tool_use_id": "tu_11b", "content": NEW_FILE},
+                        ]},
+                    }),
+                ],
+            ),
         ):
             assert _run_codex_transcript(f"r5_b1_{cname}_{pad_n}", rows, write_content=OLD_FILE) is None
 

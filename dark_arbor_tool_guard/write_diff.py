@@ -467,15 +467,13 @@ def find_same_path_prior_read_item(
                 continue
             res_path, call_tool = res_binding
             if call_tool != tool:
-                if res_path == target:
-                    matched = None
+                matched = None
                 continue
 
             explicit_path = _extract_arg_path(item)
             if any(k in _PATH_KEYS for k in item):
                 if explicit_path is None or explicit_path != res_path:
-                    if res_path == target:
-                        matched = None
+                    matched = None
                     continue
 
             if res_path == target:
