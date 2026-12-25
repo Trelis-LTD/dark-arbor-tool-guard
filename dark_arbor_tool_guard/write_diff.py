@@ -357,6 +357,8 @@ def find_same_path_prior_read_item(
                 clean_item = _has_only_exact_keys(item, _ALLOWED_CALL_ITEM_KEYS)
                 clean_args = isinstance(args, dict) and bool(args) and _has_only_exact_keys(args, _PATH_KEYS)
                 p = _extract_arg_path(args) if (clean_item and clean_args) else None
+                if p is None:
+                    matched = None
                 if has_id:
                     pending_unkeyed = None
                     if p is not None:
@@ -367,6 +369,8 @@ def find_same_path_prior_read_item(
                         pending_unkeyed = (p, tool)
                     else:
                         pending_unkeyed = None
+                        if sum(unkeyed_reads_by_tool.values()) > 1:
+                            matched = None
             elif tool in _READ_ONLY_TOOLS:
                 pending_unkeyed = None
                 benign_unkeyed_shell_tool = None
@@ -459,6 +463,7 @@ def find_same_path_prior_read_item(
                 pending_unkeyed = None
 
             if res_binding is None:
+                matched = None
                 continue
             res_path, call_tool = res_binding
             if call_tool != tool:
