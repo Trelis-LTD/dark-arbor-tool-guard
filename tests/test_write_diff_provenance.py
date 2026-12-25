@@ -705,6 +705,46 @@ def test_transcript_normalization_fail_closed_security_invariants(tmp_path: Path
                     json.dumps({"role": "tool", "tool_call_id": "call_r1", "name": "view_file", "content": OLD_FILE}),
                 ],
             ),
+            # R6-B1: Integer call_id tool-name mismatch must fail closed identically to string call_id.
+            (
+                "int_call_id_tool_mismatch",
+                pad + [
+                    read_call_line,
+                    json.dumps({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "call_r1", "output": OLD_FILE}}),
+                    json.dumps({"type": "response_item", "payload": {"type": "function_call", "call_id": 3, "name": "read_file", "arguments": json.dumps({"path": "app/catalog.py"})}}),
+                    json.dumps({"role": "tool", "call_id": 3, "name": "grep", "content": "different"}),
+                ],
+            ),
+            # R6-B2a: Codex outer response_item call tool-name conflict.
+            (
+                "codex_outer_call_conflict",
+                pad + [
+                    json.dumps({"type": "response_item", "name": "view_file", "payload": {
+                        "type": "function_call", "call_id": "call_r1", "name": "read_file", "arguments": json.dumps({"path": "app/catalog.py"}),
+                    }}),
+                    json.dumps({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "call_r1", "output": OLD_FILE}}),
+                ],
+            ),
+            # R6-B2b: Claude outer record tool-name conflict on tool_result.
+            (
+                "claude_outer_result_conflict",
+                pad + [
+                    json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "tu_o1", "name": "read_file", "input": {"path": "app/catalog.py"}},
+                    ]}}),
+                    json.dumps({"type": "user", "name": "view_file", "message": {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "tu_o1", "tool_name": "read_file", "content": OLD_FILE},
+                    ]}}),
+                ],
+            ),
+            # R6-B3: Generic nested message with conflicting content vs msg.output.
+            (
+                "generic_nested_output_conflict",
+                pad + [
+                    read_call_line,
+                    json.dumps({"type": "tool", "message": {"role": "tool", "tool_call_id": "call_r1", "content": OLD_FILE, "output": "# other\n"}}),
+                ],
+            ),
         ):
             assert _run_codex_transcript(f"r5_b1_{cname}_{pad_n}", rows, write_content=OLD_FILE) is None
 

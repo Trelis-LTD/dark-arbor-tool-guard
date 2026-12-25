@@ -134,17 +134,17 @@ def _flatten_lossy_list(items: list[Any]) -> str:
     return "\n".join(parts)
 
 
-def _extract_tool_output(primary: Any, fallback: Any = None) -> tuple[str, bool]:
+def _extract_tool_output(primary: Any, *fallbacks: Any) -> tuple[str, bool]:
     """Return (text, is_lossy) for a tool result.
 
     Only a single non-empty string or a 1-element list holding one exact
     `{"type": "text"|"input_text", "text": str}` dict (with no extra keys) or string
-    on `primary` (with no conflicting `fallback`) is treated as lossless (`is_lossy=False`).
+    on `primary` (with no conflicting fallback values) is treated as lossless (`is_lossy=False`).
     Multi-block lists, extra block metadata (e.g. `truncated: true`), skipped whitespace
     blocks, unsupported structured blocks, or fallbacks are preserved for display/taint
     with `is_lossy=True` so diff provenance fails closed.
     """
-    has_conflicting_fallback = fallback is not None and fallback != primary
+    has_conflicting_fallback = any(fb is not None and fb != primary for fb in fallbacks)
     if not has_conflicting_fallback:
         if isinstance(primary, str):
             if primary.strip():
@@ -162,7 +162,7 @@ def _extract_tool_output(primary: Any, fallback: Any = None) -> tuple[str, bool]
             ):
                 return (blk["text"], False)
 
-    for candidate in (primary, fallback):
+    for candidate in (primary, *fallbacks):
         if candidate is None:
             continue
         if isinstance(candidate, str):
@@ -303,13 +303,13 @@ def _bound_tool_name(name: str) -> str:
 
 
 def _remember_tool_name(tool_names: list[list[str]] | None, call_id: Any, name: str) -> None:
-    if tool_names is None or not isinstance(call_id, str):
+    if tool_names is None:
         return
-    cid = call_id.strip()
+    tok = _canonical_call_id_token(call_id)
     tname = _bound_tool_name(name)
-    if not cid or not tname or tname == "unknown":
+    if not tok or not tname or tname == "unknown":
         return
-    hid = _hash_call_id(cid)
+    hid = _hash_call_id(tok)
     tool_names[:] = [entry for entry in tool_names if entry[0] != hid]
     tool_names.append([hid, tname])
     if len(tool_names) > _MAX_TOOL_CALL_NAMES:
@@ -319,10 +319,10 @@ def _remember_tool_name(tool_names: list[list[str]] | None, call_id: Any, name: 
 def _resolve_tool_name(tool_names: list[list[str]] | None, call_id: Any, explicit: Any = None) -> str:
     if isinstance(explicit, str) and explicit.strip():
         return _bound_tool_name(explicit)
-    if tool_names is not None and isinstance(call_id, str):
-        cid = call_id.strip()
-        if cid:
-            hid = _hash_call_id(cid)
+    if tool_names is not None:
+        tok = _canonical_call_id_token(call_id)
+        if tok:
+            hid = _hash_call_id(tok)
             for entry_id, entry_name in reversed(tool_names):
                 if entry_id == hid:
                     return entry_name
@@ -352,17 +352,19 @@ def _parse_line_events(
     if obj.get("type") == "response_item" and isinstance(obj.get("payload"), dict):
         obj = obj["payload"]
     if obj.get("type") in ("function_call", "custom_tool_call"):
-        tool_name = str(obj.get("name") or "unknown")
-        has_cid = "call_id" in obj
-        raw_cid = obj.get("call_id")
-        _remember_tool_name(tool_names, raw_cid, tool_name)
+        name_sources = (obj,) if obj is outer_obj else (obj, outer_obj)
+        resolved_name, tool_ambiguous = _resolve_consistent_tool_name(None, None, *name_sources)
+        tool_name = resolved_name or str(obj.get("name") or "unknown")
         ev: dict[str, Any] = {
             "kind": "call",
             "origin": "agent",
             "tool": tool_name,
             "content": obj.get("arguments") or obj.get("input") or {},
         }
-        _attach_call_id(ev, raw_cid, present=has_cid)
+        raw_cid = _attach_consistent_call_ids(ev, name_sources, ("call_id", "tool_call_id", "tool_use_id"))
+        _remember_tool_name(tool_names, raw_cid, tool_name)
+        if tool_ambiguous:
+            ev["ambiguous_tool"] = True
         both_payloads = ("arguments" in obj and obj["arguments"] is not None) and ("input" in obj and obj["input"] is not None)
         if outer_incomplete or both_payloads or _is_incomplete_record(obj, _ALLOWED_CODEX_CALL_KEYS):
             ev["truncated"] = True
@@ -370,17 +372,18 @@ def _parse_line_events(
         return events
     if obj.get("type") in ("function_call_output", "custom_tool_call_output"):
         txt, is_lossy = _extract_tool_output(obj.get("output"))
-        has_cid = "call_id" in obj
-        raw_cid = obj.get("call_id")
         name_sources = (obj,) if obj is outer_obj else (obj, outer_obj)
+        id_keys = ("call_id", "tool_call_id", "tool_use_id")
+        has_cid = any(k in src for src in name_sources for k in id_keys)
+        temp_ev: dict[str, Any] = {}
+        raw_cid = _attach_consistent_call_ids(temp_ev, name_sources, id_keys)
         tool_name, tool_ambiguous = _resolve_consistent_tool_name(tool_names, raw_cid, *name_sources)
         is_err = bool(obj.get("is_error"))
         if txt or has_cid or is_err or tool_name or tool_ambiguous:
             clipped = len(txt) > _MAX_TEXT
-            ev = {"kind": "result", "origin": "tool", "content": txt[:_MAX_TEXT]}
+            ev = {"kind": "result", "origin": "tool", "content": txt[:_MAX_TEXT], **temp_ev}
             if tool_name:
                 ev["tool"] = tool_name
-            _attach_call_id(ev, raw_cid, present=has_cid)
             if tool_ambiguous:
                 ev["ambiguous_tool"] = True
             if not txt:
@@ -394,6 +397,7 @@ def _parse_line_events(
             events.append(ev)
         return events
     msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
+    msg_sources = (msg,) if msg is outer_obj else (msg, outer_obj)
     msg_incomplete = outer_incomplete or _is_incomplete_record(msg)
     role = str(msg.get("role") or obj.get("type") or "").lower()
     content = msg.get("content")
@@ -409,7 +413,7 @@ def _parse_line_events(
                     txt, is_lossy = _extract_tool_output(blk.get("content"))
                     has_cid = "tool_use_id" in blk
                     raw_cid = blk.get("tool_use_id")
-                    tool_name, tool_ambiguous = _resolve_consistent_tool_name(tool_names, raw_cid, blk)
+                    tool_name, tool_ambiguous = _resolve_consistent_tool_name(tool_names, raw_cid, blk, *msg_sources)
                     is_err = bool(blk.get("is_error"))
                     if txt or has_cid or is_err or tool_name or tool_ambiguous:
                         clipped = len(txt) > _MAX_TEXT
@@ -443,7 +447,8 @@ def _parse_line_events(
                     continue
                 btype = blk.get("type")
                 if btype == "tool_use":
-                    tool_name = str(blk.get("name") or "unknown")
+                    resolved_name, tool_ambiguous = _resolve_consistent_tool_name(None, None, blk, *msg_sources)
+                    tool_name = resolved_name or str(blk.get("name") or "unknown")
                     has_cid = "id" in blk
                     raw_cid = blk.get("id")
                     _remember_tool_name(tool_names, raw_cid, tool_name)
@@ -454,6 +459,8 @@ def _parse_line_events(
                         "content": blk.get("input") or {},
                     }
                     _attach_call_id(ev, raw_cid, present=has_cid)
+                    if tool_ambiguous:
+                        ev["ambiguous_tool"] = True
                     if msg_incomplete or _is_incomplete_record(blk, _ALLOWED_CLAUDE_TOOL_USE_KEYS):
                         ev["truncated"] = True
                     events.append(ev)
@@ -466,12 +473,14 @@ def _parse_line_events(
             if txt:
                 events.append({"kind": "assistant", "origin": "agent", "content": txt[:600]})
     elif role in ("tool", "tool_result", "environment"):
-        txt, is_lossy = _extract_tool_output(content, obj.get("output"))
-        sources = (msg,) if msg is obj else (msg, obj)
+        extra_outputs = [msg.get("output")]
+        if msg is not outer_obj:
+            extra_outputs.extend([outer_obj.get("content"), outer_obj.get("output")])
+        txt, is_lossy = _extract_tool_output(content, *extra_outputs)
         id_keys = ("tool_call_id", "call_id", "tool_use_id")
-        has_cid = any(k in src for src in sources for k in id_keys)
-        is_err = bool(msg.get("is_error") or obj.get("is_error"))
-        has_explicit_tool_key = any(k in src for src in sources for k in ("tool_name", "name"))
+        has_cid = any(k in src for src in msg_sources for k in id_keys)
+        is_err = bool(msg.get("is_error") or outer_obj.get("is_error"))
+        has_explicit_tool_key = any(k in src for src in msg_sources for k in ("tool_name", "name"))
         if txt or has_cid or is_err or has_explicit_tool_key:
             clipped = len(txt) > _MAX_TEXT
             ev = {
@@ -479,12 +488,12 @@ def _parse_line_events(
                 "origin": "tool",
                 "content": txt[:_MAX_TEXT],
             }
-            raw_cid = _attach_consistent_call_ids(ev, sources, id_keys)
-            tool_name, tool_ambiguous = _resolve_consistent_tool_name(tool_names, raw_cid, *sources)
+            raw_cid = _attach_consistent_call_ids(ev, msg_sources, id_keys)
+            tool_name, tool_ambiguous = _resolve_consistent_tool_name(tool_names, raw_cid, *msg_sources)
             ev["tool"] = tool_name
             if tool_ambiguous:
                 ev["ambiguous_tool"] = True
-            _attach_path_metadata(ev, *sources)
+            _attach_path_metadata(ev, *msg_sources)
             if not txt:
                 ev["empty_output"] = True
             if is_err:
