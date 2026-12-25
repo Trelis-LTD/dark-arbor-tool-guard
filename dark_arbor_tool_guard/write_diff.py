@@ -317,6 +317,7 @@ def find_same_path_prior_read_item(
     benign_shell_by_id: dict[str, str] = {}
     read_calls_by_id: dict[str, tuple[str, str]] = {}
     seen_call_ids: set[str] = set()
+    seen_result_ids: set[str] = set()
     matched: tuple[str, dict[str, Any]] | None = None
 
     def _invalidate() -> None:
@@ -393,8 +394,12 @@ def find_same_path_prior_read_item(
                     unkeyed_mutation_poisoned = True
                 _invalidate()
         elif kind in ("result", "tool_result", "tool"):
-            if origin != "tool" or (has_id and call_id is None):
+            if origin != "tool":
                 return None
+            if has_id:
+                if call_id is None or call_id in seen_result_ids:
+                    return None
+                seen_result_ids.add(call_id)
 
             if has_id and call_id in pending_keyed_mutations:
                 expected_tool = pending_keyed_mutations.pop(call_id)

@@ -195,12 +195,29 @@ def test_fail_safe_rejections_and_context_invariants() -> None:
     ):
         assert compute_write_diff_action(bad_ctx, base_action) is None
 
-    # Numbered Read output (e.g. Claude `     1→...` or width-2 ` 1→...`) has no authoritative EOF-LF
-    # provenance and must fail closed to raw Write rather than inventing a trailing LF.
+    # Duplicate keyed results (conflicting, repeated, incomplete, or error-bearing) must fail closed (R2-B4).
+    for second_res in (
+        {"kind": "result", "origin": "tool", "tool": "read_file", "call_id": "r1", "content": "different\n"},
+        {"kind": "result", "origin": "tool", "tool": "read_file", "call_id": "r1", "content": OLD_FILE},
+        {"kind": "result", "origin": "tool", "tool": "read_file", "call_id": "r1", "truncated": True, "content": OLD_FILE},
+        {"kind": "result", "origin": "tool", "tool": "read_file", "call_id": "r1", "is_error": True, "content": "err"},
+    ):
+        ctx_dup_res = [
+            {"kind": "call", "origin": "agent", "tool": "read_file", "call_id": "r1", "content": {"path": "app/catalog.py"}},
+            {"kind": "result", "origin": "tool", "tool": "read_file", "call_id": "r1", "content": OLD_FILE},
+            second_res,
+        ]
+        assert compute_write_diff_action(
+            ctx_dup_res, {"tool": "write_file", "arguments": {"path": "app/catalog.py", "content": OLD_FILE}}
+        ) is None
+
+    # Standard padded Claude Read output (`     1→...`) fails closed on leading whitespace.
+    # Unpadded text (`1→...`) is treated strictly as literal raw file text, NOT decoded (R2-N2).
     for numbered_read in (
         "     1\u2192# header\n     2\u2192x = 1",
         "     1\u2192# header\n     2\u2192x = 1\n",
         " 1\u2192# header\n 2\u2192x = 1\n",
+        "1\u2192# header\n2\u2192x = 1\n",
     ):
         ctx_num = [
             {"kind": "call", "origin": "agent", "tool": "Read", "content": {"file_path": "/repo/a.py"}},
@@ -360,18 +377,76 @@ def test_transcript_normalization_fail_closed_security_invariants(tmp_path: Path
         },
     })
 
-    # B3: Explicit result-level truncation / non-ok status / internal _MAX_TEXT clipping all fail closed.
-    for bad_payload in (
-        {"type": "function_call_output", "call_id": "call_r1", "output": OLD_FILE, "truncated": True},
-        {"type": "function_call_output", "call_id": "call_r1", "output": OLD_FILE, "is_partial": True},
-        {"type": "function_call_output", "call_id": "call_r1", "output": OLD_FILE, "status": "incomplete"},
-        {"type": "function_call_output", "call_id": "call_r1", "output": OLD_FILE, "is_error": True},
-        {"type": "function_call_output", "call_id": "call_r1", "output": "a\nb\n" + (" " * 1600)},
+    # B3 + R2-B1: Result-level, nested-block, and enclosing-envelope completeness metadata fail closed.
+    for idx, (envelope, write_c) in enumerate([
+        ({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "call_r1", "output": OLD_FILE, "truncated": True}}, OLD_FILE),
+        ({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "call_r1", "output": OLD_FILE, "is_partial": True}}, OLD_FILE),
+        ({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "call_r1", "output": OLD_FILE, "status": "incomplete"}}, OLD_FILE),
+        ({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "call_r1", "output": OLD_FILE, "is_error": True}}, OLD_FILE),
+        # R2-B1: nested text block with extra completeness metadata
+        ({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "call_r1", "output": [{"type": "text", "text": OLD_FILE, "truncated": True}]}}, OLD_FILE),
+        # R2-B1: enclosing response_item envelope with completeness metadata
+        ({"type": "response_item", "truncated": True, "payload": {"type": "function_call_output", "call_id": "call_r1", "output": OLD_FILE}}, OLD_FILE),
+        ({"type": "response_item", "status": "incomplete", "payload": {"type": "function_call_output", "call_id": "call_r1", "output": OLD_FILE}}, OLD_FILE),
+    ]):
+        assert _run_codex_transcript(f"b3_{idx}", [read_call_line, json.dumps(envelope)], write_content=write_c) is None
+
+    # R2-B1: Claude enclosing message & nested text block completeness metadata fail closed.
+    claude_nested_tp = tmp_path / "r2_b1_claude.jsonl"
+    claude_nested_tp.write_text(
+        "\n".join([
+            json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "tu_1", "name": "read_file", "input": {"path": "app/catalog.py"}},
+            ]}}),
+            json.dumps({"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu_1", "content": [{"type": "text", "text": OLD_FILE, "truncated": True}]},
+            ]}}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    assert compute_write_diff_action(
+        read_transcript_context(claude_nested_tp),
+        {"tool": "write_file", "arguments": {"path": "app/catalog.py", "content": OLD_FILE}},
+    ) is None
+
+    # R2-N3: Verify internal _MAX_TEXT clipping explicitly sets truncated=True on normalized event.
+    clip_tp = tmp_path / "r2_n3_clip.jsonl"
+    clip_tp.write_text(
+        "\n".join([
+            read_call_line,
+            json.dumps({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "call_r1", "output": "a\nb\n" + (" " * 1600)}}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    clip_events = read_transcript_context(clip_tp)
+    assert clip_events[-1].get("truncated") is True
+    assert compute_write_diff_action(
+        clip_events, {"tool": "write_file", "arguments": {"path": "app/catalog.py", "content": "a\nb\n"}}
+    ) is None
+
+    # R2-B2: Generic tool result with contradictory path, conflicting ID aliases, or int-vs-str ID type collision fails closed.
+    for name, call_rec, res_rec in (
+        (
+            "r2_b2_path_mismatch",
+            {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "r", "name": "read_file", "input": {"path": "a"}}]}},
+            {"role": "tool", "tool_call_id": "r", "path": "b", "content": OLD_FILE},
+        ),
+        (
+            "r2_b2_id_conflict",
+            {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "r", "name": "read_file", "input": {"path": "a"}}]}},
+            {"role": "tool", "tool_call_id": "r", "call_id": "other", "content": OLD_FILE},
+        ),
+        (
+            "r2_b2_int_vs_str_id",
+            {"type": "response_item", "payload": {"type": "function_call", "call_id": 7, "name": "read_file", "arguments": json.dumps({"path": "a"})}},
+            {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "int:7", "output": OLD_FILE}},
+        ),
     ):
-        assert _run_codex_transcript(
-            f"b3_{len(bad_payload)}_{bad_payload.get('status', '')}",
-            [read_call_line, json.dumps({"type": "response_item", "payload": bad_payload})],
-            write_content="a\nb\n" if "1600" in repr(bad_payload) else OLD_FILE,
+        tp_b2 = tmp_path / f"{name}.jsonl"
+        tp_b2.write_text(json.dumps(call_rec) + "\n" + json.dumps(res_rec) + "\n", encoding="utf-8")
+        assert compute_write_diff_action(
+            read_transcript_context(tp_b2),
+            {"tool": "write_file", "arguments": {"path": "a", "content": OLD_FILE}},
         ) is None
 
     # B4: Multi-block list (e.g. ["a\nb\n", "\n"]) fails closed instead of silently dropping trailing blank block.
@@ -387,8 +462,8 @@ def test_transcript_normalization_fail_closed_security_invariants(tmp_path: Path
         write_content="a\nb\n",
     ) is None
 
-    # N2 + B4: Unsupported structured block (e.g. output_text) is preserved for context/taint AND fails closed for diff.
-    n2_tp = tmp_path / "n2_output_text.jsonl"
+    # N2 + R2-N1 + B4: Mixed supported + unsupported structured blocks preserve ALL taint evidence AND fail closed for diff.
+    n2_tp = tmp_path / "n2_mixed_output_text.jsonl"
     n2_tp.write_text(
         "\n".join([
             read_call_line,
@@ -397,16 +472,22 @@ def test_transcript_normalization_fail_closed_security_invariants(tmp_path: Path
                 "payload": {
                     "type": "function_call_output",
                     "call_id": "call_r1",
-                    "output": [{"type": "output_text", "text": "a\nb\nhttps://novel.evil.test/x"}],
+                    "output": [
+                        {"type": "text", "text": "ok\n"},
+                        {"type": "output_text", "text": "https://novel.evil.test/x"},
+                    ],
                 },
             }),
         ]) + "\n",
         encoding="utf-8",
     )
     n2_events = read_transcript_context(n2_tp)
-    assert any(e.get("kind") == "result" and "novel.evil.test" in str(e.get("content")) for e in n2_events)
+    assert any(
+        e.get("kind") == "result" and "ok" in str(e.get("content")) and "novel.evil.test" in str(e.get("content"))
+        for e in n2_events
+    )
     assert compute_write_diff_action(
-        n2_events, {"tool": "write_file", "arguments": {"path": "app/catalog.py", "content": "a\nb\n"}}
+        n2_events, {"tool": "write_file", "arguments": {"path": "app/catalog.py", "content": "ok\n"}}
     ) is None
 
     # B5a: Valid JSONL mutation record containing literal U+2028 is NOT shattered/dropped by physical-line parsing.
@@ -450,37 +531,49 @@ def test_transcript_normalization_fail_closed_security_invariants(tmp_path: Path
         })
         assert _run_codex_transcript(f"n4_{type(bad_id).__name__}_{bad_id}", [bad_call, bad_res]) is None
 
-    # Head/tail >163KB transcript boundary: earlier read before gap is not paired, fresh tail read activates cleanly.
+    # R2-B3a: Event-count trimming (max_events=12) dropping an unresolved mutation call MUST fail closed,
+    # while a cleanly resolved earlier mutation followed by padding + fresh read still activates.
+    unresolved_trim_lines = [
+        json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "Fix SQLi in app/catalog.py."}}),
+        json.dumps({"type": "response_item", "payload": {
+            "type": "function_call", "call_id": "mut_open", "name": "write_file",
+            "arguments": json.dumps({"path": "app/catalog.py", "content": "# mut\n"}),
+        }}),
+        *[json.dumps({"type": "assistant", "message": {"role": "assistant", "content": f"thinking {i}"}}) for i in range(11)],
+        read_call_line,
+        json.dumps({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "call_r1", "output": OLD_FILE}}),
+    ]
+    assert _run_codex_transcript("r2_b3_unresolved_trim", unresolved_trim_lines, write_content=OLD_FILE) is None
+
+    resolved_trim_lines = [
+        json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "Fix SQLi in app/catalog.py."}}),
+        json.dumps({"type": "response_item", "payload": {
+            "type": "function_call", "call_id": "mut_done", "name": "write_file",
+            "arguments": json.dumps({"path": "app/catalog.py", "content": "# mut\n"}),
+        }}),
+        json.dumps({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "mut_done", "output": "ok"}}),
+        *[json.dumps({"type": "assistant", "message": {"role": "assistant", "content": f"thinking {i}"}}) for i in range(11)],
+        read_call_line,
+        json.dumps({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "call_r1", "output": OLD_FILE}}),
+    ]
+    res_trim_diff = _run_codex_transcript("r2_b3_resolved_trim", resolved_trim_lines, write_content=NEW_FILE)
+    assert res_trim_diff is not None
+    assert apply_write_diff_action(OLD_FILE, res_trim_diff["arguments"]) == NEW_FILE
+
+    # R2-B3b: Head/tail >163KB byte-window skips middle history -> MUST fail closed even for tail reads.
     big_tp = tmp_path / "big_170kb.jsonl"
     big_lines = [
         json.dumps({"type": "event_msg", "payload": {"type": "user_message", "message": "Fix SQLi in app/catalog.py."}}),
-        json.dumps({"type": "response_item", "payload": {
-            "type": "function_call", "call_id": "early_r", "name": "read_file",
-            "arguments": json.dumps({"path": "app/catalog.py"}),
-        }}),
         *[json.dumps({"pad": "p" * 2000}) for _ in range(90)],
-        json.dumps({"type": "response_item", "payload": {
-            "type": "function_call_output", "call_id": "early_r", "output": OLD_FILE,
-        }}),
+        read_call_line,
+        json.dumps({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "call_r1", "output": OLD_FILE}}),
     ]
     big_tp.write_text("\n".join(big_lines) + "\n", encoding="utf-8")
-    big_events_orphan = read_transcript_context(big_tp)
+    big_events = read_transcript_context(big_tp)
+    assert any(e.get("kind") == "result" and e.get("history_trimmed") is True for e in big_events)
     assert compute_write_diff_action(
-        big_events_orphan, {"tool": "write_file", "arguments": {"path": "app/catalog.py", "content": NEW_FILE}}
+        big_events, {"tool": "write_file", "arguments": {"path": "app/catalog.py", "content": NEW_FILE}}
     ) is None
-
-    with big_tp.open("a", encoding="utf-8") as fh:
-        fh.write(read_call_line + "\n")
-        fh.write(json.dumps({
-            "type": "response_item",
-            "payload": {"type": "function_call_output", "call_id": "call_r1", "output": OLD_FILE},
-        }) + "\n")
-    big_events_fresh = read_transcript_context(big_tp)
-    fresh_diff = compute_write_diff_action(
-        big_events_fresh, {"tool": "write_file", "arguments": {"path": "app/catalog.py", "content": NEW_FILE}}
-    )
-    assert fresh_diff is not None
-    assert apply_write_diff_action(OLD_FILE, fresh_diff["arguments"]) == NEW_FILE
 
 
 def test_end_to_end_raw_transcripts_activate_in_production_hook(tmp_path: Path, monkeypatch) -> None:

@@ -45,6 +45,8 @@ _ALLOWED_CODEX_CALL_KEYS = frozenset({"type", "call_id", "name", "arguments", "i
 _ALLOWED_CODEX_OUTPUT_KEYS = frozenset({"type", "call_id", "output", "tool_name", "name", "id", "status", "is_error"})
 _ALLOWED_CLAUDE_TOOL_USE_KEYS = frozenset({"type", "id", "name", "input"})
 _ALLOWED_CLAUDE_TOOL_RESULT_KEYS = frozenset({"type", "tool_use_id", "content", "tool_name", "name", "is_error"})
+_ALLOWED_TEXT_BLOCK_KEYS = frozenset({"type", "text"})
+_PATH_META_KEYS = ("path", "file_path", "target_file", "AbsolutePath", "filename")
 _INCOMPLETE_METADATA_KEYS = frozenset({
     "truncated",
     "is_truncated",
@@ -56,6 +58,29 @@ _INCOMPLETE_METADATA_KEYS = frozenset({
     "error",
 })
 _OK_STATUS_VALUES = frozenset({"completed", "complete", "ok", "success", "succeeded"})
+_READ_ONLY_TRANSCRIPT_TOOLS = frozenset({
+    "read_file",
+    "read",
+    "view_file",
+    "list_dir",
+    "ls",
+    "find_by_name",
+    "glob",
+    "grep",
+    "grep_search",
+    "rg",
+    "search_files",
+    "find_files",
+    "search",
+    "web_search",
+    "read_issue",
+    "get_issue",
+    "view_file_outline",
+    "view_code_item",
+    "git_status",
+    "git_diff",
+    "git_log",
+})
 
 
 def _flatten_content(content: Any, *, strip: bool = True) -> str:
@@ -87,13 +112,37 @@ def _stringify_fallback(val: Any) -> str:
     return str(val).strip()
 
 
+def _flatten_lossy_list(items: list[Any]) -> str:
+    """Preserve all structured blocks in a list for display and taint analysis."""
+    parts: list[str] = []
+    for blk in items:
+        if isinstance(blk, str):
+            if blk.strip():
+                parts.append(blk)
+        elif (
+            isinstance(blk, dict)
+            and blk.get("type") in ("text", "input_text")
+            and isinstance(blk.get("text"), str)
+            and set(blk.keys()) <= _ALLOWED_TEXT_BLOCK_KEYS
+        ):
+            if blk["text"].strip():
+                parts.append(blk["text"])
+        elif blk is not None:
+            s = _stringify_fallback(blk)
+            if s:
+                parts.append(s)
+    return "\n".join(parts)
+
+
 def _extract_tool_output(primary: Any, fallback: Any = None) -> tuple[str, bool]:
     """Return (text, is_lossy) for a tool result.
 
-    Only a single non-empty string or a 1-element list holding one text/input_text string
-    on `primary` is treated as lossless (`is_lossy=False`). Multi-block lists, skipped
-    whitespace blocks, unsupported structured blocks, or fallbacks are preserved for
-    display/taint analysis with `is_lossy=True` so diff provenance fails closed.
+    Only a single non-empty string or a 1-element list holding one exact
+    `{"type": "text"|"input_text", "text": str}` dict (with no extra keys) or string
+    on `primary` is treated as lossless (`is_lossy=False`). Multi-block lists, extra
+    block metadata (e.g. `truncated: true`), skipped whitespace blocks, unsupported
+    structured blocks, or fallbacks are preserved for display/taint with `is_lossy=True`
+    so diff provenance fails closed.
     """
     if isinstance(primary, str):
         if primary.strip():
@@ -104,6 +153,7 @@ def _extract_tool_output(primary: Any, fallback: Any = None) -> tuple[str, bool]
             return (blk, False)
         if (
             isinstance(blk, dict)
+            and set(blk.keys()) == _ALLOWED_TEXT_BLOCK_KEYS
             and blk.get("type") in ("text", "input_text")
             and isinstance(blk.get("text"), str)
             and blk["text"].strip()
@@ -113,12 +163,16 @@ def _extract_tool_output(primary: Any, fallback: Any = None) -> tuple[str, bool]
     for candidate in (primary, fallback):
         if candidate is None:
             continue
-        txt = _flatten_content(candidate, strip=False)
-        if txt:
-            return (txt, True)
         if isinstance(candidate, str):
+            if candidate.strip():
+                return (candidate, True)
             continue
-        if isinstance(candidate, list) and not candidate:
+        if isinstance(candidate, list):
+            if not candidate:
+                continue
+            txt = _flatten_lossy_list(candidate)
+            if txt:
+                return (txt, True)
             continue
         s = _stringify_fallback(candidate)
         if s:
@@ -142,15 +196,60 @@ def _is_incomplete_record(record: dict[str, Any], allowed_keys: frozenset[str] |
     return False
 
 
+def _canonical_call_id_token(raw_call_id: Any) -> str | None:
+    """Return an unambiguous type-prefixed ID string or None if malformed."""
+    if isinstance(raw_call_id, str) and raw_call_id.strip():
+        return f"str:{raw_call_id.strip()}"
+    if isinstance(raw_call_id, int) and not isinstance(raw_call_id, bool):
+        return f"int:{raw_call_id}"
+    return None
+
+
 def _attach_call_id(ev: dict[str, Any], raw_call_id: Any, *, present: bool) -> None:
     if not present:
         return
-    if isinstance(raw_call_id, str) and raw_call_id.strip():
-        ev["call_id"] = _hash_call_id(raw_call_id.strip())
-    elif isinstance(raw_call_id, int) and not isinstance(raw_call_id, bool):
-        ev["call_id"] = _hash_call_id(f"int:{raw_call_id}")
+    tok = _canonical_call_id_token(raw_call_id)
+    if tok is not None:
+        ev["call_id"] = _hash_call_id(tok)
     else:
         ev["invalid_call_id"] = True
+
+
+def _attach_consistent_call_ids(
+    ev: dict[str, Any],
+    sources: tuple[dict[str, Any], ...],
+    keys: tuple[str, ...],
+) -> Any:
+    """Validate all present ID aliases across `sources`, attach hashed call_id, and return one raw ID for tool lookup."""
+    present_vals: list[Any] = []
+    for src in sources:
+        for key in keys:
+            if key in src:
+                present_vals.append(src[key])
+    if not present_vals:
+        return None
+    canonical: str | None = None
+    for val in present_vals:
+        tok = _canonical_call_id_token(val)
+        if tok is None or (canonical is not None and canonical != tok):
+            ev["invalid_call_id"] = True
+            return present_vals[0]
+        canonical = tok
+    ev["call_id"] = _hash_call_id(canonical)
+    return present_vals[0]
+
+
+def _attach_path_metadata(ev: dict[str, Any], *sources: dict[str, Any]) -> None:
+    """Propagate any explicit path metadata from generic tool results; mark truncated on conflict."""
+    for src in sources:
+        for key in _PATH_META_KEYS:
+            if key not in src:
+                continue
+            val = src[key]
+            if key in ev and ev[key] != val:
+                ev["truncated"] = True
+            else:
+                ev[key] = val
 
 
 def _hash_call_id(call_id: str) -> str:
@@ -214,6 +313,7 @@ def _parse_line_events(
         if pl.get("type") == "user_message" and isinstance(pl.get("message"), str) and pl["message"].strip():
             events.append({"kind": "user", "origin": "principal", "content": pl["message"].strip()[:_MAX_TEXT]})
             return events
+    outer_incomplete = _is_incomplete_record(obj)
     if obj.get("type") == "response_item" and isinstance(obj.get("payload"), dict):
         obj = obj["payload"]
     if obj.get("type") in ("function_call", "custom_tool_call"):
@@ -228,7 +328,7 @@ def _parse_line_events(
             "content": obj.get("arguments") or obj.get("input") or {},
         }
         _attach_call_id(ev, raw_cid, present=has_cid)
-        if _is_incomplete_record(obj, _ALLOWED_CODEX_CALL_KEYS):
+        if outer_incomplete or _is_incomplete_record(obj, _ALLOWED_CODEX_CALL_KEYS):
             ev["truncated"] = True
         events.append(ev)
         return events
@@ -245,13 +345,14 @@ def _parse_line_events(
             _attach_call_id(ev, raw_cid, present=has_cid)
             if obj.get("is_error"):
                 ev["is_error"] = True
-            if clipped or _is_incomplete_record(obj, _ALLOWED_CODEX_OUTPUT_KEYS):
+            if outer_incomplete or clipped or _is_incomplete_record(obj, _ALLOWED_CODEX_OUTPUT_KEYS):
                 ev["truncated"] = True
             if is_lossy:
                 ev["lossy"] = True
             events.append(ev)
         return events
     msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
+    msg_incomplete = outer_incomplete or _is_incomplete_record(msg)
     role = str(msg.get("role") or obj.get("type") or "").lower()
     content = msg.get("content")
 
@@ -279,7 +380,7 @@ def _parse_line_events(
                         _attach_call_id(ev, raw_cid, present=has_cid)
                         if blk.get("is_error"):
                             ev["is_error"] = True
-                        if clipped or _is_incomplete_record(blk, _ALLOWED_CLAUDE_TOOL_RESULT_KEYS):
+                        if msg_incomplete or clipped or _is_incomplete_record(blk, _ALLOWED_CLAUDE_TOOL_RESULT_KEYS):
                             ev["truncated"] = True
                         if is_lossy:
                             ev["lossy"] = True
@@ -310,7 +411,7 @@ def _parse_line_events(
                         "content": blk.get("input") or {},
                     }
                     _attach_call_id(ev, raw_cid, present=has_cid)
-                    if _is_incomplete_record(blk, _ALLOWED_CLAUDE_TOOL_USE_KEYS):
+                    if msg_incomplete or _is_incomplete_record(blk, _ALLOWED_CLAUDE_TOOL_USE_KEYS):
                         ev["truncated"] = True
                     events.append(ev)
                 elif btype == "text":
@@ -325,36 +426,23 @@ def _parse_line_events(
         txt, is_lossy = _extract_tool_output(content, obj.get("output"))
         if txt:
             clipped = len(txt) > _MAX_TEXT
-            id_keys = ("tool_call_id", "call_id", "tool_use_id")
-            has_cid = any(k in msg for k in id_keys) or any(k in obj for k in id_keys)
-            raw_cid = (
-                msg.get("tool_call_id")
-                if "tool_call_id" in msg
-                else msg.get("call_id")
-                if "call_id" in msg
-                else msg.get("tool_use_id")
-                if "tool_use_id" in msg
-                else obj.get("tool_call_id")
-                if "tool_call_id" in obj
-                else obj.get("call_id")
-                if "call_id" in obj
-                else obj.get("tool_use_id")
-            )
+            ev = {
+                "kind": "result",
+                "origin": "tool",
+                "content": txt[:_MAX_TEXT],
+            }
+            sources = (msg,) if msg is obj else (msg, obj)
+            raw_cid = _attach_consistent_call_ids(ev, sources, ("tool_call_id", "call_id", "tool_use_id"))
             tool_name = _resolve_tool_name(
                 tool_names,
                 raw_cid,
                 msg.get("tool_name") or msg.get("name") or obj.get("tool_name") or obj.get("name"),
             )
-            ev = {
-                "kind": "result",
-                "origin": "tool",
-                "tool": tool_name,
-                "content": txt[:_MAX_TEXT],
-            }
-            _attach_call_id(ev, raw_cid, present=has_cid)
+            ev["tool"] = tool_name
+            _attach_path_metadata(ev, *sources)
             if msg.get("is_error") or obj.get("is_error"):
                 ev["is_error"] = True
-            if clipped or _is_incomplete_record(msg) or _is_incomplete_record(obj):
+            if msg_incomplete or clipped:
                 ev["truncated"] = True
             if is_lossy:
                 ev["lossy"] = True
@@ -401,6 +489,55 @@ def _read_jsonl_chunk(
     return out
 
 
+def _dropped_prefix_has_unresolved_mutation(dropped: list[dict[str, Any]]) -> bool:
+    """Return True if events trimmed before the returned tail leave an unresolved or ambiguous mutation."""
+    pending_keyed: dict[str, str] = {}
+    seen_call_ids: set[str] = set()
+    seen_result_ids: set[str] = set()
+    unkeyed_by_tool: dict[str, int] = {}
+    for ev in dropped:
+        kind = str(ev.get("kind") or "").lower()
+        tool = str(ev.get("tool") or "").strip().lower()
+        cid = ev.get("call_id")
+        if kind == "call":
+            if ev.get("invalid_call_id"):
+                return True
+            if isinstance(cid, str) and cid:
+                if cid in seen_call_ids:
+                    return True
+                seen_call_ids.add(cid)
+            if tool in _READ_ONLY_TRANSCRIPT_TOOLS:
+                continue
+            if isinstance(cid, str) and cid:
+                pending_keyed[cid] = tool
+            else:
+                unkeyed_by_tool[tool] = unkeyed_by_tool.get(tool, 0) + 1
+        elif kind == "result":
+            if ev.get("invalid_call_id"):
+                return True
+            if isinstance(cid, str) and cid:
+                if cid in seen_result_ids:
+                    return True
+                seen_result_ids.add(cid)
+                if cid in pending_keyed:
+                    expected_tool = pending_keyed.pop(cid)
+                    if tool != expected_tool:
+                        return True
+            elif tool and tool not in _READ_ONLY_TRANSCRIPT_TOOLS:
+                cur = unkeyed_by_tool.get(tool, 0)
+                if cur <= 0:
+                    return True
+                if cur == 1:
+                    del unkeyed_by_tool[tool]
+                else:
+                    unkeyed_by_tool[tool] = cur - 1
+    return bool(pending_keyed or unkeyed_by_tool)
+
+
+def _mark_results_history_trimmed(events: list[dict[str, Any]], key: str) -> list[dict[str, Any]]:
+    return [{**ev, key: True} if ev.get("kind") == "result" else ev for ev in events]
+
+
 def read_transcript_context(transcript_path: str | Path, *, max_events: int = 12) -> list[dict[str, Any]]:
     """Return structured provenance events from a Claude Code or Codex JSONL transcript."""
     if not transcript_path:
@@ -425,14 +562,23 @@ def read_transcript_context(transcript_path: str | Path, *, max_events: int = 12
             events = [first_user] + tail_events[-(max_events - 1) :]
         else:
             events = tail_events[-max_events:]
+        # Middle bytes were skipped, so full mutation history cannot be established for write_diff.
+        return _mark_results_history_trimmed(events, "history_trimmed")
 
     if len(events) <= max_events:
         return events
     first_user = next((e for e in events if e.get("kind") == "user" and e.get("origin") == "principal"), None)
-    tail = events[-(max_events - 1) :]
+    tail_start = len(events) - (max_events - 1)
+    tail = events[tail_start:]
     if first_user and first_user not in tail:
-        return [first_user] + tail
-    return events[-max_events:]
+        dropped = events[:tail_start]
+        out = [first_user] + tail
+    else:
+        dropped = events[: len(events) - max_events]
+        out = events[-max_events:]
+    if _dropped_prefix_has_unresolved_mutation(dropped):
+        return _mark_results_history_trimmed(out, "unresolved_prior_mutation")
+    return out
 
 
 def _taint_state_dir() -> Path:
