@@ -809,6 +809,36 @@ def test_transcript_normalization_fail_closed_security_invariants(tmp_path: Path
                     ("path", "vendor/other.py"),
                 )
             ),
+            # R9-B1: Call-side enclosing path/payload metadata on Claude tool_use and Codex function_call fail closed.
+            (
+                "r9_b1_codex_call_outer_path",
+                pad + [
+                    json.dumps({
+                        "type": "response_item",
+                        "path": "vendor/other.py",
+                        "payload": {
+                            "type": "function_call", "call_id": "call_r1", "name": "read_file",
+                            "arguments": json.dumps({"path": "app/catalog.py"}),
+                        },
+                    }),
+                    json.dumps({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "call_r1", "output": OLD_FILE}}),
+                ],
+            ),
+            (
+                "r9_b1_claude_call_outer_path",
+                pad + [
+                    json.dumps({
+                        "type": "assistant",
+                        "path": "vendor/other.py",
+                        "message": {"role": "assistant", "content": [
+                            {"type": "tool_use", "id": "tu_r9", "name": "read_file", "input": {"path": "app/catalog.py"}},
+                        ]},
+                    }),
+                    json.dumps({"type": "user", "message": {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "tu_r9", "content": OLD_FILE},
+                    ]}}),
+                ],
+            ),
         ):
             assert _run_codex_transcript(f"r5_b1_{cname}_{pad_n}", rows, write_content=OLD_FILE) is None
 

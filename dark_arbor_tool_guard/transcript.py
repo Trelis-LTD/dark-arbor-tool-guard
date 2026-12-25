@@ -241,6 +241,14 @@ def _attach_consistent_call_ids(
     return present_vals[0]
 
 
+_ENCLOSING_CALL_CONFLICT_KEYS = frozenset(_PATH_META_KEYS) | frozenset({"arguments", "input"})
+
+
+def _has_enclosing_call_conflict(*sources: dict[str, Any]) -> bool:
+    """Return True if any enclosing record around a call carries path or call-payload metadata."""
+    return any(k in src for src in sources for k in _ENCLOSING_CALL_CONFLICT_KEYS)
+
+
 def _attach_path_metadata(ev: dict[str, Any], *sources: dict[str, Any]) -> None:
     """Propagate any explicit path metadata from generic tool results; mark truncated on conflict."""
     for src in sources:
@@ -369,7 +377,12 @@ def _parse_line_events(
         if tool_ambiguous:
             ev["ambiguous_tool"] = True
         both_payloads = ("arguments" in obj and obj["arguments"] is not None) and ("input" in obj and obj["input"] is not None)
-        if outer_incomplete or both_payloads or _is_incomplete_record(obj, _ALLOWED_CODEX_CALL_KEYS):
+        if (
+            outer_incomplete
+            or both_payloads
+            or _has_enclosing_call_conflict(*name_sources[1:])
+            or _is_incomplete_record(obj, _ALLOWED_CODEX_CALL_KEYS)
+        ):
             ev["truncated"] = True
         events.append(ev)
         return events
@@ -490,7 +503,11 @@ def _parse_line_events(
                     _remember_tool_name(tool_names, raw_cid, tool_name)
                     if tool_ambiguous:
                         ev["ambiguous_tool"] = True
-                    if msg_incomplete or _is_incomplete_record(blk, _ALLOWED_CLAUDE_TOOL_USE_KEYS):
+                    if (
+                        msg_incomplete
+                        or _has_enclosing_call_conflict(*msg_sources)
+                        or _is_incomplete_record(blk, _ALLOWED_CLAUDE_TOOL_USE_KEYS)
+                    ):
                         ev["truncated"] = True
                     events.append(ev)
                 elif btype == "text":
