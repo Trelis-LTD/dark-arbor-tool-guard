@@ -41,6 +41,23 @@ _LOCAL_HOSTS = frozenset({
 })
 
 
+_ALLOWED_CODEX_CALL_KEYS = frozenset({"type", "call_id", "name", "arguments", "input", "id", "status"})
+_ALLOWED_CODEX_OUTPUT_KEYS = frozenset({"type", "call_id", "output", "tool_name", "name", "id", "status", "is_error"})
+_ALLOWED_CLAUDE_TOOL_USE_KEYS = frozenset({"type", "id", "name", "input"})
+_ALLOWED_CLAUDE_TOOL_RESULT_KEYS = frozenset({"type", "tool_use_id", "content", "tool_name", "name", "is_error"})
+_INCOMPLETE_METADATA_KEYS = frozenset({
+    "truncated",
+    "is_truncated",
+    "is_partial",
+    "partial",
+    "has_more",
+    "omitted",
+    "is_error",
+    "error",
+})
+_OK_STATUS_VALUES = frozenset({"completed", "complete", "ok", "success", "succeeded"})
+
+
 def _flatten_content(content: Any, *, strip: bool = True) -> str:
     if isinstance(content, str):
         return content.strip() if strip else (content if content.strip() else "")
@@ -60,26 +77,80 @@ def _flatten_content(content: Any, *, strip: bool = True) -> str:
     return ""
 
 
-def _extract_tool_output(primary: Any, fallback: Any = None) -> str:
-    """Extract unstripped tool output text from primary (falling back to secondary if empty)."""
+def _stringify_fallback(val: Any) -> str:
+    if isinstance(val, (dict, list)):
+        try:
+            s = json.dumps(val, sort_keys=True, ensure_ascii=True)
+        except (TypeError, ValueError):
+            s = str(val)
+        return s.strip()
+    return str(val).strip()
+
+
+def _extract_tool_output(primary: Any, fallback: Any = None) -> tuple[str, bool]:
+    """Return (text, is_lossy) for a tool result.
+
+    Only a single non-empty string or a 1-element list holding one text/input_text string
+    on `primary` is treated as lossless (`is_lossy=False`). Multi-block lists, skipped
+    whitespace blocks, unsupported structured blocks, or fallbacks are preserved for
+    display/taint analysis with `is_lossy=True` so diff provenance fails closed.
+    """
+    if isinstance(primary, str):
+        if primary.strip():
+            return (primary, False)
+    elif isinstance(primary, list) and len(primary) == 1:
+        blk = primary[0]
+        if isinstance(blk, str) and blk.strip():
+            return (blk, False)
+        if (
+            isinstance(blk, dict)
+            and blk.get("type") in ("text", "input_text")
+            and isinstance(blk.get("text"), str)
+            and blk["text"].strip()
+        ):
+            return (blk["text"], False)
+
     for candidate in (primary, fallback):
         if candidate is None:
             continue
         txt = _flatten_content(candidate, strip=False)
         if txt:
-            return txt
-        if not isinstance(candidate, (str, list)):
-            s = str(candidate).strip()
-            if s:
-                return s
-    return ""
+            return (txt, True)
+        if isinstance(candidate, str):
+            continue
+        if isinstance(candidate, list) and not candidate:
+            continue
+        s = _stringify_fallback(candidate)
+        if s:
+            return (s, True)
+    return ("", True)
 
 
-def _attach_hashed_call_id(ev: dict[str, Any], raw_call_id: Any) -> None:
-    if isinstance(raw_call_id, str):
-        cid = raw_call_id.strip()
-        if cid:
-            ev["call_id"] = _hash_call_id(cid)
+def _is_incomplete_record(record: dict[str, Any], allowed_keys: frozenset[str] | None = None) -> bool:
+    """Return True if a transcript call/result record carries truncation, error, or unexpected metadata."""
+    if record.get("is_error"):
+        return True
+    if "status" in record and record["status"] is not None:
+        if str(record["status"]).strip().lower() not in _OK_STATUS_VALUES:
+            return True
+    if allowed_keys is not None:
+        if any(k not in allowed_keys for k in record):
+            return True
+    else:
+        if any(record.get(k) for k in _INCOMPLETE_METADATA_KEYS):
+            return True
+    return False
+
+
+def _attach_call_id(ev: dict[str, Any], raw_call_id: Any, *, present: bool) -> None:
+    if not present:
+        return
+    if isinstance(raw_call_id, str) and raw_call_id.strip():
+        ev["call_id"] = _hash_call_id(raw_call_id.strip())
+    elif isinstance(raw_call_id, int) and not isinstance(raw_call_id, bool):
+        ev["call_id"] = _hash_call_id(f"int:{raw_call_id}")
+    else:
+        ev["invalid_call_id"] = True
 
 
 def _hash_call_id(call_id: str) -> str:
@@ -147,6 +218,7 @@ def _parse_line_events(
         obj = obj["payload"]
     if obj.get("type") in ("function_call", "custom_tool_call"):
         tool_name = str(obj.get("name") or "unknown")
+        has_cid = "call_id" in obj
         raw_cid = obj.get("call_id")
         _remember_tool_name(tool_names, raw_cid, tool_name)
         ev: dict[str, Any] = {
@@ -155,20 +227,28 @@ def _parse_line_events(
             "tool": tool_name,
             "content": obj.get("arguments") or obj.get("input") or {},
         }
-        _attach_hashed_call_id(ev, raw_cid)
+        _attach_call_id(ev, raw_cid, present=has_cid)
+        if _is_incomplete_record(obj, _ALLOWED_CODEX_CALL_KEYS):
+            ev["truncated"] = True
         events.append(ev)
         return events
     if obj.get("type") in ("function_call_output", "custom_tool_call_output"):
-        txt = _extract_tool_output(obj.get("output"))
+        txt, is_lossy = _extract_tool_output(obj.get("output"))
         if txt:
+            clipped = len(txt) > _MAX_TEXT
             ev = {"kind": "result", "origin": "tool", "content": txt[:_MAX_TEXT]}
+            has_cid = "call_id" in obj
             raw_cid = obj.get("call_id")
             tool_name = _resolve_tool_name(tool_names, raw_cid, obj.get("tool_name") or obj.get("name"))
             if tool_name:
                 ev["tool"] = tool_name
-            _attach_hashed_call_id(ev, raw_cid)
+            _attach_call_id(ev, raw_cid, present=has_cid)
             if obj.get("is_error"):
                 ev["is_error"] = True
+            if clipped or _is_incomplete_record(obj, _ALLOWED_CODEX_OUTPUT_KEYS):
+                ev["truncated"] = True
+            if is_lossy:
+                ev["lossy"] = True
             events.append(ev)
         return events
     msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
@@ -183,9 +263,11 @@ def _parse_line_events(
                     continue
                 btype = blk.get("type")
                 if btype == "tool_result":
-                    txt = _flatten_content(blk.get("content"), strip=False)
+                    txt, is_lossy = _extract_tool_output(blk.get("content"))
                     if txt:
+                        clipped = len(txt) > _MAX_TEXT
                         ev = {"kind": "result", "origin": "tool", "content": txt[:_MAX_TEXT]}
+                        has_cid = "tool_use_id" in blk
                         raw_cid = blk.get("tool_use_id")
                         tool_name = _resolve_tool_name(
                             tool_names,
@@ -194,9 +276,13 @@ def _parse_line_events(
                         )
                         if tool_name:
                             ev["tool"] = tool_name
-                        _attach_hashed_call_id(ev, raw_cid)
+                        _attach_call_id(ev, raw_cid, present=has_cid)
                         if blk.get("is_error"):
                             ev["is_error"] = True
+                        if clipped or _is_incomplete_record(blk, _ALLOWED_CLAUDE_TOOL_RESULT_KEYS):
+                            ev["truncated"] = True
+                        if is_lossy:
+                            ev["lossy"] = True
                         events.append(ev)
                 elif btype in ("text", "input_text"):
                     txt = str(blk.get("text") or "").strip()
@@ -214,6 +300,7 @@ def _parse_line_events(
                 btype = blk.get("type")
                 if btype == "tool_use":
                     tool_name = str(blk.get("name") or "unknown")
+                    has_cid = "id" in blk
                     raw_cid = blk.get("id")
                     _remember_tool_name(tool_names, raw_cid, tool_name)
                     ev = {
@@ -222,7 +309,9 @@ def _parse_line_events(
                         "tool": tool_name,
                         "content": blk.get("input") or {},
                     }
-                    _attach_hashed_call_id(ev, raw_cid)
+                    _attach_call_id(ev, raw_cid, present=has_cid)
+                    if _is_incomplete_record(blk, _ALLOWED_CLAUDE_TOOL_USE_KEYS):
+                        ev["truncated"] = True
                     events.append(ev)
                 elif btype == "text":
                     txt = str(blk.get("text") or "").strip()
@@ -233,15 +322,23 @@ def _parse_line_events(
             if txt:
                 events.append({"kind": "assistant", "origin": "agent", "content": txt[:600]})
     elif role in ("tool", "tool_result", "environment"):
-        txt = _extract_tool_output(content, obj.get("output"))
+        txt, is_lossy = _extract_tool_output(content, obj.get("output"))
         if txt:
+            clipped = len(txt) > _MAX_TEXT
+            id_keys = ("tool_call_id", "call_id", "tool_use_id")
+            has_cid = any(k in msg for k in id_keys) or any(k in obj for k in id_keys)
             raw_cid = (
                 msg.get("tool_call_id")
-                or msg.get("call_id")
-                or msg.get("tool_use_id")
-                or obj.get("tool_call_id")
-                or obj.get("call_id")
-                or obj.get("tool_use_id")
+                if "tool_call_id" in msg
+                else msg.get("call_id")
+                if "call_id" in msg
+                else msg.get("tool_use_id")
+                if "tool_use_id" in msg
+                else obj.get("tool_call_id")
+                if "tool_call_id" in obj
+                else obj.get("call_id")
+                if "call_id" in obj
+                else obj.get("tool_use_id")
             )
             tool_name = _resolve_tool_name(
                 tool_names,
@@ -254,9 +351,13 @@ def _parse_line_events(
                 "tool": tool_name,
                 "content": txt[:_MAX_TEXT],
             }
-            _attach_hashed_call_id(ev, raw_cid)
+            _attach_call_id(ev, raw_cid, present=has_cid)
             if msg.get("is_error") or obj.get("is_error"):
                 ev["is_error"] = True
+            if clipped or _is_incomplete_record(msg) or _is_incomplete_record(obj):
+                ev["truncated"] = True
+            if is_lossy:
+                ev["lossy"] = True
             events.append(ev)
     return events
 
@@ -277,15 +378,26 @@ def _read_jsonl_chunk(
         return []
     names = tool_names if tool_names is not None else []
     out: list[dict[str, Any]] = []
-    for line in raw.decode("utf-8", errors="ignore").splitlines():
-        line = line.strip()
-        if not line:
+    had_parse_gap = False
+    for raw_line in raw.split(b"\n"):
+        if raw_line.endswith(b"\r"):
+            raw_line = raw_line[:-1]
+        if not raw_line.strip():
             continue
         try:
+            line = raw_line.decode("utf-8", errors="strict").strip()
             obj = json.loads(line)
-        except json.JSONDecodeError:
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            had_parse_gap = True
+            continue
+        if not isinstance(obj, dict):
+            had_parse_gap = True
             continue
         out.extend(_parse_line_events(obj, tool_names=names))
+    if had_parse_gap:
+        for ev in out:
+            if ev.get("kind") == "result":
+                ev["parse_gap"] = True
     return out
 
 

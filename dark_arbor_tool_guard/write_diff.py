@@ -74,12 +74,10 @@ _TRUNCATED_CONTENT_RE = re.compile(
     re.I,
 )
 _PROMPT_SPOOF_LINE_RE = re.compile(
-    r"^(?:\[\d+\]\s|Policy:|Principal Request:|Recent Session Context:|"
+    r"^\s*(?:\[(?:U?\d+)\]\s|Policy:|Principal Request:|Recent Session Context:|"
     r"Untrusted Agent Rationale:|Session Taint Ledger:|Proposed action:|\.\.\.\[)",
     re.M,
 )
-# Claude Code `Read` tool prefixes each line with right-aligned 1-based line numbers + U+2192 (e.g. `     1→...`).
-_CLAUDE_READ_FIRST_LINE_RE = re.compile(r"^( {1,5}1)\u2192(.*)$")
 
 
 def _has_only_exact_keys(d: dict[str, Any], allowed: frozenset[str]) -> bool:
@@ -97,6 +95,12 @@ def _context_has_prompt_header_spoof(context: list[dict[str, Any]]) -> bool:
     for item in context:
         if not isinstance(item, dict):
             continue
+        for meta_key in ("kind", "origin", "tool"):
+            meta_val = item.get(meta_key)
+            if meta_val is not None:
+                meta_txt = str(meta_val)
+                if "\n" in meta_txt or any(ch in _EXOTIC_LINE_SEPS for ch in meta_txt):
+                    return True
         txt = _as_text_for_spoof_check(item.get("content", ""))
         if any(ch in _EXOTIC_LINE_SEPS for ch in txt):
             return True
@@ -155,13 +159,13 @@ def _extract_arg_path(args: dict[str, Any] | None) -> str | None:
 
 
 def _extract_item_call_id(item: dict[str, Any]) -> tuple[bool, str | None]:
-    """Return (has_id_key, canonical_id_or_None). Invalid or conflicting ID keys return (True, None)."""
-    present = [item[k] for k in _CALL_ID_KEYS if k in item and item[k] is not None]
+    """Return (has_id_key, canonical_id_or_None). Invalid, null, or conflicting ID keys return (True, None)."""
+    present = [item[k] for k in _CALL_ID_KEYS if k in item]
     if not present:
         return (False, None)
     canonical: str | None = None
     for val in present:
-        if isinstance(val, bool):
+        if val is None or isinstance(val, bool):
             return (True, None)
         if isinstance(val, int):
             cur = f"int:{val}"
@@ -175,67 +179,27 @@ def _extract_item_call_id(item: dict[str, Any]) -> tuple[bool, str | None]:
     return (True, canonical)
 
 
-def _decode_claude_read_output(content: str) -> str | None:
-    """Strictly decode Claude Code `Read` numbered output (`     1→...`) or return None.
-
-    Requires right-aligned consecutive 1..N numbering with uniform column width (2..6),
-    no trailing whitespace stripped by Prompt v2 `.strip()`, and no prompt-header spoofs
-    in the decoded body.
-    """
-    if content.endswith("\n\n"):
-        return None
-    trimmed_nl = content[:-1] if content.endswith("\n") else content
-    if trimmed_nl.lstrip(" ") != content.strip():
-        return None
-    raw_lines = trimmed_nl.split("\n")
-    if not raw_lines:
-        return None
-    first_match = _CLAUDE_READ_FIRST_LINE_RE.match(raw_lines[0])
-    if not first_match:
-        return None
-    width = len(first_match.group(1))
-    decoded = [first_match.group(2)]
-    for expected_no, raw_ln in enumerate(raw_lines[1:], start=2):
-        expected_prefix = f"{expected_no:>{width}d}\u2192"
-        if not raw_ln.startswith(expected_prefix):
-            return None
-        decoded.append(raw_ln[len(expected_prefix) :])
-    decoded_text = "\n".join(decoded) + "\n"
-    if _PROMPT_SPOOF_LINE_RE.search(decoded_text):
-        return None
-    return decoded_text
-
-
-def _extract_trusted_complete_read(
-    item: dict[str, Any],
-    content: Any,
-    *,
-    tool: str,
-    max_read_chars: int,
-) -> str | None:
-    """Return trusted baseline text if `content` is an untruncated complete read, else None."""
+def _is_trusted_complete_read(item: dict[str, Any], content: Any, *, max_read_chars: int) -> bool:
+    """Return True iff `content` is a byte-exact, untruncated raw-text complete read."""
     if not _has_only_exact_keys(item, _ALLOWED_RESULT_ITEM_KEYS):
-        return None
+        return False
     if not isinstance(content, str) or not content:
-        return None
+        return False
     if any(ch in _EXOTIC_LINE_SEPS for ch in content):
-        return None
+        return False
+    # Require trailing LF and exact strip invariance so neither transcript capture nor
+    # Prompt v2 context rendering (.strip()) alters the baseline content.
+    if not content.endswith("\n") or (content.strip() + "\n") != content:
+        return False
     if len(content.strip()) > max_read_chars:
-        return None
+        return False
     if _REDACTED_MARKER in content:
-        return None
+        return False
     if _TRUNCATED_CONTENT_RE.search(content):
-        return None
+        return False
     if _PROMPT_SPOOF_LINE_RE.search(content):
-        return None
-    # Raw file output: require trailing LF and exact strip invariance so neither transcript
-    # capture nor guard_prompt context rendering (.strip()) alters the baseline content.
-    if content.endswith("\n") and (content.strip() + "\n") == content:
-        return content
-    # Claude Code `Read` tool output: strict consecutive right-aligned `     1→...` lines.
-    if tool == "read":
-        return _decode_claude_read_output(content)
-    return None
+        return False
+    return True
 
 
 def _is_benign_readonly_shell(item: dict[str, Any], content: Any, target: str, basename: str) -> bool:
@@ -494,12 +458,12 @@ def find_same_path_prior_read_item(
                     continue
 
             if res_path == target:
-                baseline_text = (
-                    _extract_trusted_complete_read(item, content, tool=tool, max_read_chars=max_read_chars)
-                    if not _has_unresolved_mutation()
-                    else None
-                )
-                matched = (baseline_text, item) if baseline_text is not None else None
+                if not _has_unresolved_mutation() and _is_trusted_complete_read(
+                    item, content, max_read_chars=max_read_chars
+                ):
+                    matched = (content, item)
+                else:
+                    matched = None
 
     return None if _has_unresolved_mutation() else matched
 
