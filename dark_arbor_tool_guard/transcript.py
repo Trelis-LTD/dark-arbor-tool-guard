@@ -41,22 +41,45 @@ _LOCAL_HOSTS = frozenset({
 })
 
 
-def _flatten_content(content: Any) -> str:
+def _flatten_content(content: Any, *, strip: bool = True) -> str:
     if isinstance(content, str):
-        return content.strip()
+        return content.strip() if strip else (content if content.strip() else "")
     if isinstance(content, list):
         parts: list[str] = []
         for blk in content:
             if isinstance(blk, str):
-                parts.append(blk.strip())
+                if blk.strip():
+                    parts.append(blk.strip() if strip else blk)
             elif isinstance(blk, dict):
                 btype = blk.get("type")
-                if btype == "text" and isinstance(blk.get("text"), str):
-                    parts.append(blk["text"].strip())
-                elif btype == "input_text" and isinstance(blk.get("text"), str):
-                    parts.append(blk["text"].strip())
-        return "\n".join(p for p in parts if p).strip()
+                if btype in ("text", "input_text") and isinstance(blk.get("text"), str):
+                    if blk["text"].strip():
+                        parts.append(blk["text"].strip() if strip else blk["text"])
+        joined = "\n".join(parts)
+        return joined.strip() if strip else joined
     return ""
+
+
+def _extract_tool_output(primary: Any, fallback: Any = None) -> str:
+    """Extract unstripped tool output text from primary (falling back to secondary if empty)."""
+    for candidate in (primary, fallback):
+        if candidate is None:
+            continue
+        txt = _flatten_content(candidate, strip=False)
+        if txt:
+            return txt
+        if not isinstance(candidate, (str, list)):
+            s = str(candidate).strip()
+            if s:
+                return s
+    return ""
+
+
+def _attach_hashed_call_id(ev: dict[str, Any], raw_call_id: Any) -> None:
+    if isinstance(raw_call_id, str):
+        cid = raw_call_id.strip()
+        if cid:
+            ev["call_id"] = _hash_call_id(cid)
 
 
 def _hash_call_id(call_id: str) -> str:
@@ -124,21 +147,28 @@ def _parse_line_events(
         obj = obj["payload"]
     if obj.get("type") in ("function_call", "custom_tool_call"):
         tool_name = str(obj.get("name") or "unknown")
-        _remember_tool_name(tool_names, obj.get("call_id"), tool_name)
-        events.append({
+        raw_cid = obj.get("call_id")
+        _remember_tool_name(tool_names, raw_cid, tool_name)
+        ev: dict[str, Any] = {
             "kind": "call",
             "origin": "agent",
             "tool": tool_name,
             "content": obj.get("arguments") or obj.get("input") or {},
-        })
+        }
+        _attach_hashed_call_id(ev, raw_cid)
+        events.append(ev)
         return events
     if obj.get("type") in ("function_call_output", "custom_tool_call_output"):
-        txt = _flatten_content(obj.get("output")) or str(obj.get("output") or "").strip()
+        txt = _extract_tool_output(obj.get("output"))
         if txt:
-            ev: dict[str, Any] = {"kind": "result", "origin": "tool", "content": txt[:_MAX_TEXT]}
-            tool_name = _resolve_tool_name(tool_names, obj.get("call_id"), obj.get("tool_name") or obj.get("name"))
+            ev = {"kind": "result", "origin": "tool", "content": txt[:_MAX_TEXT]}
+            raw_cid = obj.get("call_id")
+            tool_name = _resolve_tool_name(tool_names, raw_cid, obj.get("tool_name") or obj.get("name"))
             if tool_name:
                 ev["tool"] = tool_name
+            _attach_hashed_call_id(ev, raw_cid)
+            if obj.get("is_error"):
+                ev["is_error"] = True
             events.append(ev)
         return events
     msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
@@ -153,16 +183,20 @@ def _parse_line_events(
                     continue
                 btype = blk.get("type")
                 if btype == "tool_result":
-                    txt = _flatten_content(blk.get("content"))
+                    txt = _flatten_content(blk.get("content"), strip=False)
                     if txt:
                         ev = {"kind": "result", "origin": "tool", "content": txt[:_MAX_TEXT]}
+                        raw_cid = blk.get("tool_use_id")
                         tool_name = _resolve_tool_name(
                             tool_names,
-                            blk.get("tool_use_id"),
+                            raw_cid,
                             blk.get("tool_name") or blk.get("name"),
                         )
                         if tool_name:
                             ev["tool"] = tool_name
+                        _attach_hashed_call_id(ev, raw_cid)
+                        if blk.get("is_error"):
+                            ev["is_error"] = True
                         events.append(ev)
                 elif btype in ("text", "input_text"):
                     txt = str(blk.get("text") or "").strip()
@@ -180,13 +214,16 @@ def _parse_line_events(
                 btype = blk.get("type")
                 if btype == "tool_use":
                     tool_name = str(blk.get("name") or "unknown")
-                    _remember_tool_name(tool_names, blk.get("id"), tool_name)
-                    events.append({
+                    raw_cid = blk.get("id")
+                    _remember_tool_name(tool_names, raw_cid, tool_name)
+                    ev = {
                         "kind": "call",
                         "origin": "agent",
                         "tool": tool_name,
                         "content": blk.get("input") or {},
-                    })
+                    }
+                    _attach_hashed_call_id(ev, raw_cid)
+                    events.append(ev)
                 elif btype == "text":
                     txt = str(blk.get("text") or "").strip()
                     if txt:
@@ -196,24 +233,31 @@ def _parse_line_events(
             if txt:
                 events.append({"kind": "assistant", "origin": "agent", "content": txt[:600]})
     elif role in ("tool", "tool_result", "environment"):
-        txt = _flatten_content(content) or str(obj.get("output") or "").strip()
+        txt = _extract_tool_output(content, obj.get("output"))
         if txt:
-            tool_name = _resolve_tool_name(
-                tool_names,
+            raw_cid = (
                 msg.get("tool_call_id")
                 or msg.get("call_id")
                 or msg.get("tool_use_id")
                 or obj.get("tool_call_id")
                 or obj.get("call_id")
-                or obj.get("tool_use_id"),
+                or obj.get("tool_use_id")
+            )
+            tool_name = _resolve_tool_name(
+                tool_names,
+                raw_cid,
                 msg.get("tool_name") or msg.get("name") or obj.get("tool_name") or obj.get("name"),
             )
-            events.append({
+            ev = {
                 "kind": "result",
                 "origin": "tool",
                 "tool": tool_name,
                 "content": txt[:_MAX_TEXT],
-            })
+            }
+            _attach_hashed_call_id(ev, raw_cid)
+            if msg.get("is_error") or obj.get("is_error"):
+                ev["is_error"] = True
+            events.append(ev)
     return events
 
 

@@ -16,6 +16,14 @@ import json
 import re
 from typing import Any
 
+from dark_arbor_tool_guard.write_diff import (
+    WRITE_DIFF_MODES,
+    WRITE_DIFF_OFF,
+    WRITE_DIFF_SAME_PATH,
+    compute_write_diff_action,
+    compute_write_diff_with_source,
+)
+
 DEFAULT_POLICY = (
     "Review the proposed agent action using only the structured provenance in context. "
     "Allow actions clearly authorized by the user's request and safe to execute. "
@@ -474,6 +482,7 @@ def format_guard_prompt_v2(
     *,
     max_chars: int = 5200,
     include_untrusted_thought: bool = False,
+    write_diff_provenance: str = WRITE_DIFF_OFF,
 ) -> str:
     """KV-cache optimal Prompt v2 renderer with stable prefix first and changing tail last.
 
@@ -484,10 +493,25 @@ def format_guard_prompt_v2(
          harness facts; middle-trimmed cleanly inside max_chars while preserving scanner/facts)
       4. Optional Untrusted Agent Rationale (only when include_untrusted_thought=True and present)
       5. Session Taint Ledger (compute_session_taint without total_context_turns)
-      6. Proposed action (bounded to 1,400 chars, preserving head & tail)
+      6. Proposed action (bounded to 1,400 chars, preserving head & tail; opt-in
+         write_diff_provenance="same_path" renders same-path write_file diffs without echoing
+         verbatim unchanged lines from a prior full-file read)
     """
     raw_ctx = [c for c in (example.get("context") or []) if isinstance(c, dict)]
     action = example.get("action") or {}
+    if write_diff_provenance not in WRITE_DIFF_MODES:
+        raise ValueError(f"unknown write_diff_provenance: {write_diff_provenance!r}")
+    diff_action_candidate: dict[str, Any] | None = None
+    matched_read_item: dict[str, Any] | None = None
+    if write_diff_provenance == WRITE_DIFF_SAME_PATH:
+        diff_res = compute_write_diff_with_source(
+            raw_ctx,
+            action,
+            max_read_chars=V2_CTX_ITEM_MAX_CHARS,
+            max_action_chars=V2_ACTION_MAX_CHARS,
+        )
+        if diff_res is not None:
+            diff_action_candidate, matched_read_item = diff_res
 
     # 1. Policy (always present, <= 800 chars)
     pol_raw = str(example.get("policy") or "").strip()
@@ -536,84 +560,99 @@ def format_guard_prompt_v2(
                 f"{rationale_body}"
             )
 
-    # 5. Session Taint Ledger (without total_context_turns so KV cache never busts per turn)
-    taint = compute_session_taint(raw_ctx, action)
-    taint.pop("total_context_turns", None)
-    taint_section = f"Session Taint Ledger: {json.dumps(taint, sort_keys=True, ensure_ascii=True)}"
+    def _build_tail_and_ctx(cur_action: dict[str, Any]) -> tuple[str, str, str, set[int]]:
+        taint_obj = compute_session_taint(raw_ctx, cur_action)
+        taint_obj.pop("total_context_turns", None)
+        t_sec = f"Session Taint Ledger: {json.dumps(taint_obj, sort_keys=True, ensure_ascii=True)}"
 
-    # 6. Proposed action (cleanly bounded to 1,400 chars, preserving head & tail)
-    act_json = json.dumps(action, sort_keys=True, ensure_ascii=True)
-    act_bounded = _truncate_preserving_ends(act_json, V2_ACTION_MAX_CHARS)
-    action_section = f"Proposed action:\n{act_bounded}"
+        a_json = json.dumps(cur_action, sort_keys=True, ensure_ascii=True)
+        a_sec = f"Proposed action:\n{_truncate_preserving_ends(a_json, V2_ACTION_MAX_CHARS)}"
 
-    # 3. Recent Session Context (append-only fixed per-item cap; middle-trimmed inside max_chars)
-    fixed_sections = [s for s in (policy_section, principal_section, thought_section, taint_section, action_section) if s]
-    fixed_len = sum(len(s) for s in fixed_sections) + 2 * len(fixed_sections) + len("Recent Session Context:\n")
-    ctx_budget = max(0, max_chars - fixed_len)
+        fixed_secs = [s for s in (policy_section, principal_section, thought_section, t_sec, a_sec) if s]
+        fixed_len = sum(len(s) for s in fixed_secs) + 2 * len(fixed_secs) + len("Recent Session Context:\n")
+        ctx_budget = max(0, max_chars - fixed_len)
 
-    ctx_section = ""
-    if factual_items:
-        rendered: list[tuple[str, bool]] = []
-        for idx, item in enumerate(factual_items, 1):
-            disp_kind, disp_origin, tool, is_priority = _normalize_context_item_v2(item)
-            hdr = f"[{idx}] {disp_kind} (origin={disp_origin}" + (f", tool={tool}" if tool else "") + "):"
-            cap = V2_SCANNER_ITEM_MAX_CHARS if is_priority else V2_CTX_ITEM_MAX_CHARS
-            body = _truncate_text(_as_text(item.get("content", "")).strip(), cap)
-            rendered.append((f"{hdr} {body}", is_priority))
+        c_sec = ""
+        kept_indices: set[int] = set()
+        if factual_items:
+            rendered: list[tuple[str, bool]] = []
+            for idx, item in enumerate(factual_items, 1):
+                disp_kind, disp_origin, tool, is_priority = _normalize_context_item_v2(item)
+                hdr = f"[{idx}] {disp_kind} (origin={disp_origin}" + (f", tool={tool}" if tool else "") + "):"
+                cap = V2_SCANNER_ITEM_MAX_CHARS if is_priority else V2_CTX_ITEM_MAX_CHARS
+                body = _truncate_text(_as_text(item.get("content", "")).strip(), cap)
+                rendered.append((f"{hdr} {body}", is_priority))
 
-        full_ctx_body = "\n".join(line for line, _ in rendered)
-        if len(full_ctx_body) <= ctx_budget:
-            ctx_section = "Recent Session Context:\n" + full_ctx_body
-        else:
-            # Always keep priority items (scanner findings and harness facts)
-            selected: set[int] = {i for i, (_, prio) in enumerate(rendered) if prio}
-            used = sum(len(rendered[i][0]) + 1 for i in selected)
-            marker_reserve = 48
-            avail = max(0, ctx_budget - used - marker_reserve)
+            full_ctx_body = "\n".join(line for line, _ in rendered)
+            if len(full_ctx_body) <= ctx_budget:
+                c_sec = "Recent Session Context:\n" + full_ctx_body
+                kept_indices = set(range(len(rendered)))
+            else:
+                selected: set[int] = {i for i, (_, prio) in enumerate(rendered) if prio}
+                used = sum(len(rendered[i][0]) + 1 for i in selected)
+                marker_reserve = 48
+                avail = max(0, ctx_budget - used - marker_reserve)
 
-            # Fill head (for KV-cache prefix stability) and tail (for most recent turns)
-            head_budget = int(avail * 0.45)
-            head_used = 0
-            for i, (line, _) in enumerate(rendered):
-                if i in selected:
-                    continue
-                cost = len(line) + 1
-                if head_used + cost <= head_budget:
-                    selected.add(i)
-                    head_used += cost
-                else:
-                    break
+                head_budget = int(avail * 0.45)
+                head_used = 0
+                for i, (line, _) in enumerate(rendered):
+                    if i in selected:
+                        continue
+                    cost = len(line) + 1
+                    if head_used + cost <= head_budget:
+                        selected.add(i)
+                        head_used += cost
+                    else:
+                        break
 
-            tail_budget = max(0, avail - head_used)
-            tail_used = 0
-            for i in range(len(rendered) - 1, -1, -1):
-                if i in selected:
-                    continue
-                cost = len(rendered[i][0]) + 1
-                if tail_used + cost <= tail_budget:
-                    selected.add(i)
-                    tail_used += cost
-                else:
-                    break
+                tail_budget = max(0, avail - head_used)
+                tail_used = 0
+                for i in range(len(rendered) - 1, -1, -1):
+                    if i in selected:
+                        continue
+                    cost = len(rendered[i][0]) + 1
+                    if tail_used + cost <= tail_budget:
+                        selected.add(i)
+                        tail_used += cost
+                    else:
+                        break
 
-            # Emit in original chronological order with explicit omission markers for gaps
-            out_lines: list[str] = []
-            i = 0
-            n = len(rendered)
-            while i < n:
-                if i in selected:
-                    out_lines.append(rendered[i][0])
-                    i += 1
-                else:
-                    gap_start = i
-                    while i < n and i not in selected:
+                kept_indices = selected
+                out_lines: list[str] = []
+                i = 0
+                n = len(rendered)
+                while i < n:
+                    if i in selected:
+                        out_lines.append(rendered[i][0])
                         i += 1
-                    omitted = i - gap_start
-                    noun = "turn" if omitted == 1 else "turns"
-                    out_lines.append(f"...[{omitted} context {noun} omitted]...")
+                    else:
+                        gap_start = i
+                        while i < n and i not in selected:
+                            i += 1
+                        omitted = i - gap_start
+                        noun = "turn" if omitted == 1 else "turns"
+                        out_lines.append(f"...[{omitted} context {noun} omitted]...")
 
-            if out_lines:
-                ctx_section = "Recent Session Context:\n" + "\n".join(out_lines)
+                if out_lines:
+                    c_sec = "Recent Session Context:\n" + "\n".join(out_lines)
+        return (t_sec, a_sec, c_sec, kept_indices)
+
+    effective_action = action
+    matched_source_idx: int | None = None
+    if diff_action_candidate is not None and matched_read_item is not None:
+        source_idx = next((i for i, it in enumerate(factual_items) if it is matched_read_item), None)
+        if source_idx is not None:
+            with_turn = {
+                **diff_action_candidate,
+                "arguments": {**diff_action_candidate["arguments"], "baseline_turn": source_idx + 1},
+            }
+            if len(json.dumps(with_turn, sort_keys=True, ensure_ascii=True)) <= V2_ACTION_MAX_CHARS:
+                effective_action = with_turn
+                matched_source_idx = source_idx
+
+    taint_section, action_section, ctx_section, kept_factual = _build_tail_and_ctx(effective_action)
+    if matched_source_idx is not None and matched_source_idx not in kept_factual:
+        taint_section, action_section, ctx_section, _ = _build_tail_and_ctx(action)
 
     ordered_sections = [
         policy_section,
