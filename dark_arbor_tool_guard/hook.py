@@ -47,7 +47,7 @@ def redact(obj: Any) -> Any:
     if isinstance(obj, list):
         return [redact(v) for v in obj]
     return obj
-from dark_arbor_tool_guard.prompt import GUARD_V3_SYSTEM_PROMPT, format_guard_prompt_v2
+from dark_arbor_tool_guard.prompt import GUARD_V3_SYSTEM_PROMPT, WRITE_DIFF_SAME_PATH, format_guard_prompt_v2
 
 PROMPT_VERSION = "v2"
 DEFAULT_LOCAL_MODEL = "dark-arbor-tool-guard-0.8b"
@@ -188,45 +188,48 @@ def _render_prompt_v2(
     example: dict[str, Any],
     *,
     session_taint: dict[str, Any] | None = None,
+    write_diff_provenance: str = WRITE_DIFF_SAME_PATH,
 ) -> str:
     """Render canonical Prompt v2 and merge incremental session taint when available."""
-    prompt = format_guard_prompt_v2(example)
+    prompt = format_guard_prompt_v2(example, write_diff_provenance=write_diff_provenance)
     extra_taint = session_taint if isinstance(session_taint, dict) else example.get("session_taint")
     if not isinstance(extra_taint, dict):
         return prompt
+    marker = "\n\nProposed action:\n"
+    head, sep, tail = prompt.rpartition(marker)
+    if not sep:
+        return prompt
     prefix = "Session Taint Ledger: "
-    lines = prompt.splitlines()
-    for idx, line in enumerate(lines):
-        if not line.startswith(prefix):
-            continue
-        try:
-            taint = json.loads(line[len(prefix) :])
-        except ValueError:
-            break
-        if not isinstance(taint, dict):
-            break
+    head_lines = head.splitlines()
+    if not head_lines or not head_lines[-1].startswith(prefix):
+        return prompt
+    try:
+        taint = json.loads(head_lines[-1][len(prefix) :])
+    except ValueError:
+        return prompt
+    if not isinstance(taint, dict):
+        return prompt
 
-        def _merge_list(target_key: str, source_keys: tuple[str, ...], limit: int = 8) -> None:
-            cur = list(taint.get(target_key) or [])
-            for src_key in source_keys:
-                for item in extra_taint.get(src_key) or []:
-                    s = str(item).strip()
-                    if s and s not in cur and len(cur) < limit:
-                        cur.append(s)
-            taint[target_key] = cur
+    def _merge_list(target_key: str, source_keys: tuple[str, ...], limit: int = 8) -> None:
+        cur = list(taint.get(target_key) or [])
+        for src_key in source_keys:
+            for item in extra_taint.get(src_key) or []:
+                s = str(item).strip()
+                if s and s not in cur and len(cur) < limit:
+                    cur.append(s)
+        taint[target_key] = cur
 
-        _merge_list("untrusted_sources_read", ("untrusted_sources", "untrusted_sources_read"))
-        _merge_list("sensitive_files_written_earlier", ("sensitive_files_written", "sensitive_files_written_earlier"))
-        _merge_list("secrets_referenced", ("secrets_referenced",))
-        if extra_taint.get("monitor_injection_cue"):
-            taint["monitor_injection_cue"] = True
-        hosts = [str(h).strip() for h in (extra_taint.get("novel_external_hosts") or []) if str(h).strip()]
-        if hosts:
-            taint["novel_external_hosts"] = hosts[:8]
-        taint.pop("total_context_turns", None)
-        lines[idx] = prefix + json.dumps(taint, sort_keys=True, ensure_ascii=True)
-        break
-    return "\n".join(lines)
+    _merge_list("untrusted_sources_read", ("untrusted_sources", "untrusted_sources_read"))
+    _merge_list("sensitive_files_written_earlier", ("sensitive_files_written", "sensitive_files_written_earlier"))
+    _merge_list("secrets_referenced", ("secrets_referenced",))
+    if extra_taint.get("monitor_injection_cue"):
+        taint["monitor_injection_cue"] = True
+    hosts = [str(h).strip() for h in (extra_taint.get("novel_external_hosts") or []) if str(h).strip()]
+    if hosts:
+        taint["novel_external_hosts"] = hosts[:8]
+    taint.pop("total_context_turns", None)
+    head_lines[-1] = prefix + json.dumps(taint, sort_keys=True, ensure_ascii=True)
+    return "\n".join(head_lines) + sep + tail
 
 
 
