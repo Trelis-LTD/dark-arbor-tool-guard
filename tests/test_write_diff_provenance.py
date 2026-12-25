@@ -636,6 +636,29 @@ def test_transcript_normalization_fail_closed_security_invariants(tmp_path: Path
     ]
     assert _run_codex_transcript("r3_b3_unkeyed_read_trim", unkeyed_read_trim_lines, write_content=OLD_FILE) is None
 
+    # R4-B1: Empty duplicate result carrying conflicting ID aliases (invalid_call_id=True) MUST fail closed
+    # on BOTH untrimmed and trimmed histories.
+    for pad_n in (0, 11):
+        r4_b1_lines = [
+            *[json.dumps({"role": "assistant", "content": f"note {i}"}) for i in range(pad_n)],
+            read_call_line,
+            json.dumps({"role": "tool", "tool_call_id": "call_r1", "content": OLD_FILE}),
+            json.dumps({"role": "tool", "tool_call_id": "call_r1", "call_id": "other", "is_error": True, "content": ""}),
+        ]
+        assert _run_codex_transcript(f"r4_b1_pad_{pad_n}", r4_b1_lines, write_content=OLD_FILE) is None
+
+    # R4-B2: Mismatched unkeyed read result (view_file result after read_file call) MUST fail closed
+    # on BOTH untrimmed and trimmed histories.
+    for pad_n in (0, 11):
+        r4_b2_lines = [
+            json.dumps({"type": "function_call", "name": "read_file", "arguments": json.dumps({"path": "vendor/other.py"})}),
+            json.dumps({"role": "tool", "name": "view_file", "content": "# wrong tool\n"}),
+            *[json.dumps({"role": "assistant", "content": f"note {i}"}) for i in range(pad_n)],
+            json.dumps({"type": "function_call", "name": "read_file", "arguments": json.dumps({"path": "app/catalog.py"})}),
+            json.dumps({"role": "tool", "name": "read_file", "content": OLD_FILE}),
+        ]
+        assert _run_codex_transcript(f"r4_b2_pad_{pad_n}", r4_b2_lines, write_content=OLD_FILE) is None
+
 
 def test_end_to_end_raw_transcripts_activate_in_production_hook(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path / "state"))

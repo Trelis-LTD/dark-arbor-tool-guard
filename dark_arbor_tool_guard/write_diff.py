@@ -160,6 +160,8 @@ def _extract_arg_path(args: dict[str, Any] | None) -> str | None:
 
 def _extract_item_call_id(item: dict[str, Any]) -> tuple[bool, str | None]:
     """Return (has_id_key, canonical_id_or_None). Invalid, null, or conflicting ID keys return (True, None)."""
+    if item.get("invalid_call_id"):
+        return (True, None)
     present = [item[k] for k in _CALL_ID_KEYS if k in item]
     if not present:
         return (False, None)
@@ -308,7 +310,7 @@ def find_same_path_prior_read_item(
     if _context_has_prompt_header_spoof(context):
         return None
     basename = posixpath.basename(target)
-    unkeyed_reads_in_flight = 0
+    unkeyed_reads_by_tool: dict[str, int] = {}
     unkeyed_nonreadonly_by_tool: dict[str, int] = {}
     unkeyed_mutation_poisoned = False
     pending_keyed_mutations: dict[str, str] = {}
@@ -358,8 +360,8 @@ def find_same_path_prior_read_item(
                     if p is not None:
                         read_calls_by_id[call_id] = (p, tool)
                 else:
-                    unkeyed_reads_in_flight += 1
-                    if unkeyed_reads_in_flight == 1 and p is not None:
+                    unkeyed_reads_by_tool[tool] = unkeyed_reads_by_tool.get(tool, 0) + 1
+                    if sum(unkeyed_reads_by_tool.values()) == 1 and p is not None:
                         pending_unkeyed = (p, tool)
                     else:
                         pending_unkeyed = None
@@ -439,12 +441,17 @@ def find_same_path_prior_read_item(
             res_binding: tuple[str, str] | None = None
             if has_id:
                 res_binding = read_calls_by_id.pop(call_id, None)
-            elif unkeyed_reads_in_flight == 1 and pending_unkeyed is not None:
-                res_binding = pending_unkeyed
-                unkeyed_reads_in_flight = 0
-                pending_unkeyed = None
-            elif unkeyed_reads_in_flight > 0:
-                unkeyed_reads_in_flight -= 1
+            else:
+                cur_reads = unkeyed_reads_by_tool.get(tool, 0)
+                if cur_reads <= 0:
+                    return None
+                total_before = sum(unkeyed_reads_by_tool.values())
+                if cur_reads == 1:
+                    del unkeyed_reads_by_tool[tool]
+                else:
+                    unkeyed_reads_by_tool[tool] = cur_reads - 1
+                if total_before == 1 and pending_unkeyed is not None:
+                    res_binding = pending_unkeyed
                 pending_unkeyed = None
 
             if res_binding is None:

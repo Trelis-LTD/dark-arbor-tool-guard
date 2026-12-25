@@ -532,7 +532,7 @@ def _trimmed_history_taints_provenance(full_events: list[dict[str, Any]], droppe
     pending_keyed_muts: dict[str, str] = {}
     pending_keyed_reads: dict[str, str] = {}
     unkeyed_by_tool: dict[str, int] = {}
-    unkeyed_reads_in_flight = 0
+    unkeyed_reads_by_tool: dict[str, int] = {}
     for ev in full_events[:dropped_count]:
         kind = str(ev.get("kind") or "").lower()
         tool = str(ev.get("tool") or "").strip().lower()
@@ -543,7 +543,7 @@ def _trimmed_history_taints_provenance(full_events: list[dict[str, Any]], droppe
                 if has_cid:
                     pending_keyed_reads[cid] = tool
                 else:
-                    unkeyed_reads_in_flight += 1
+                    unkeyed_reads_by_tool[tool] = unkeyed_reads_by_tool.get(tool, 0) + 1
             elif tool in _READ_ONLY_TRANSCRIPT_TOOLS:
                 continue
             elif has_cid:
@@ -560,9 +560,13 @@ def _trimmed_history_taints_provenance(full_events: list[dict[str, Any]], droppe
                 if tool != expected_tool:
                     return True
             elif tool in _READ_FILE_TRANSCRIPT_TOOLS and not has_cid:
-                if unkeyed_reads_in_flight <= 0:
+                cur_reads = unkeyed_reads_by_tool.get(tool, 0)
+                if cur_reads <= 0:
                     return True
-                unkeyed_reads_in_flight -= 1
+                if cur_reads == 1:
+                    del unkeyed_reads_by_tool[tool]
+                else:
+                    unkeyed_reads_by_tool[tool] = cur_reads - 1
             elif tool and tool not in _READ_ONLY_TRANSCRIPT_TOOLS and not has_cid:
                 cur = unkeyed_by_tool.get(tool, 0)
                 if cur <= 0:
@@ -571,7 +575,7 @@ def _trimmed_history_taints_provenance(full_events: list[dict[str, Any]], droppe
                     del unkeyed_by_tool[tool]
                 else:
                     unkeyed_by_tool[tool] = cur - 1
-    return bool(pending_keyed_muts or pending_keyed_reads or unkeyed_by_tool or unkeyed_reads_in_flight)
+    return bool(pending_keyed_muts or pending_keyed_reads or unkeyed_by_tool or unkeyed_reads_by_tool)
 
 
 def _mark_results_history_trimmed(events: list[dict[str, Any]], key: str) -> list[dict[str, Any]]:
