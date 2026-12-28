@@ -38,6 +38,7 @@ _START = ("import sys; sys.path[:] = [*filter(None, sys.path), sys.argv.pop(1)];
           "from dark_arbor_tool_guard.hook import main; sys.exit(main())")
 
 ANTIGRAVITY_HOOK_NAME = "dark-arbor-tool-guard"
+FAIL_CLOSED_HARNESSES = frozenset({"claude"})
 
 
 def _cannot_ask(harness: str) -> bool:
@@ -240,12 +241,31 @@ def _handler(cmd: str, timeout_s: int = HOOK_TIMEOUT_S) -> dict[str, Any]:
     return {"type": "command", "command": cmd, "timeout": timeout_s}
 
 
-def hook_config(harness: str, *, backend: str = "api", mode: str = "shadow", max_strikes: int = 3) -> dict[str, Any]:
+def hook_config(
+    harness: str,
+    *,
+    backend: str = "api",
+    mode: str = "shadow",
+    max_strikes: int = 3,
+    fail_closed: bool = False,
+) -> dict[str, Any]:
     """Hook config to merge into the harness's file: {"path": ~-relative path, "events": {Event: [entries]}}.
 
     Claude, Codex and Gemini nest events under a top-level "hooks" key; Antigravity nests them under a
     hook name, and its SessionStart lists handlers directly (no matcher group).
+
+    `fail_closed=True` emits Claude Code's `"onFailure": "block"` (`>= v2.1.295`) strictly on
+    synchronous `PreToolUse` command hooks in `enforce` mode; `shadow` mode always stays fail-open.
     """
+    if fail_closed:
+        if mode != "enforce":
+            raise ValueError("fail_closed (onFailure: block) requires mode='enforce'; shadow mode must stay fail-open")
+        if harness not in FAIL_CLOSED_HARNESSES:
+            raise ValueError(
+                f"fail_closed (onFailure: block) is only supported for {', '.join(sorted(FAIL_CLOSED_HARNESSES))}, not {harness!r}"
+            )
+        if backend == "both":
+            raise ValueError("fail_closed (onFailure: block) cannot be used with backend='both'; use api, local or cascade")
     pre = {"matcher": "*", "hooks": [_handler(hook_command(harness, backend, mode, max_strikes))]}
     if harness == "claude" and mode == "shadow":
         # Logging only, so score in the background and never delay the agent.
@@ -254,6 +274,8 @@ def hook_config(harness: str, *, backend: str = "api", mode: str = "shadow", max
             f" --hosted-retry-seconds {BACKGROUND_HOSTED_RETRY_S:g}"
         )
         pre["hooks"][0] = {**_handler(cmd, BACKGROUND_HOOK_TIMEOUT_S), "async": True}
+    elif harness == "claude" and mode == "enforce" and fail_closed:
+        pre["hooks"][0] = {**pre["hooks"][0], "onFailure": "block"}
     banner = _handler(hook_command(harness, backend, mode, max_strikes, event="session-start"))
     if harness == "claude":
         return {"path": ".claude/settings.json", "events": {"PreToolUse": [pre], "SessionStart": [{"matcher": "*", "hooks": [banner]}]}}
@@ -264,9 +286,15 @@ def hook_config(harness: str, *, backend: str = "api", mode: str = "shadow", max
     return {"path": ".gemini/settings.json", "events": {"BeforeTool": [pre]}}
 
 
-def install_snippet(harness: str, *, backend: str = "api", mode: str = "shadow") -> dict[str, Any]:
+def install_snippet(
+    harness: str,
+    *,
+    backend: str = "api",
+    mode: str = "shadow",
+    fail_closed: bool = False,
+) -> dict[str, Any]:
     """Return ready-to-paste hook config JSON for the given harness."""
-    cfg = hook_config(harness, backend=backend, mode=mode)
+    cfg = hook_config(harness, backend=backend, mode=mode, fail_closed=fail_closed)
     wrapper = ANTIGRAVITY_HOOK_NAME if harness == "antigravity" else "hooks"
     return {"path": f"~/{cfg['path']}", "config": {wrapper: cfg["events"]}}
 

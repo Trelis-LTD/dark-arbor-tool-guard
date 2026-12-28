@@ -96,6 +96,7 @@ def install_harnesses(
     backend: str = "api",
     mode: str = "shadow",
     max_strikes: int = 3,
+    fail_closed: bool = False,
     home: Path | None = None,
     dry_run: bool = False,
 ) -> list[dict[str, Any]]:
@@ -105,7 +106,7 @@ def install_harnesses(
     # Phase 1: read and validate every file, so one bad file leaves nothing half-installed.
     planned = []
     for h in harnesses:
-        cfg = hook_config(h, backend=backend, mode=mode, max_strikes=max_strikes)
+        cfg = hook_config(h, backend=backend, mode=mode, max_strikes=max_strikes, fail_closed=fail_closed)
         path = root / cfg["path"]
         data = _load(path)
         hooks = data.setdefault("hooks", {})
@@ -117,6 +118,8 @@ def install_harnesses(
         if not dry_run:
             _save(path, data)
         res = {"harness": h, "path": str(path), "events": sorted(cfg["events"]), "dry_run": dry_run}
+        if fail_closed:
+            res["fail_closed"] = True
         if h == "codex":
             res["legacy_lines_removed"] = _remove_legacy_codex_line(root / ".codex" / "config.toml", dry_run=dry_run)
             res["next_step"] = "Open Codex and approve the Dark Arbor hooks with /hooks (Codex skips untrusted hooks)."
@@ -349,6 +352,12 @@ def main(argv: list[str] | None = None) -> int:
     p_inst.add_argument("--backend", choices=BACKENDS, default="api")
     p_inst.add_argument("--mode", choices=("enforce", "shadow"), default="shadow")
     p_inst.add_argument("--max-strikes", type=int, default=3)
+    p_inst.add_argument(
+        "--fail-closed",
+        action="store_true",
+        default=False,
+        help="Emit Claude Code PreToolUse onFailure='block' (requires --harness claude --mode enforce; Claude Code >= v2.1.295).",
+    )
     p_inst.add_argument("--model", type=Path, help="Local GGUF path (auto-downloads 0.8B Q4_K_M if omitted on --backend local).")
     p_inst.add_argument("--ctx-size", type=int, default=server.DEFAULT_CTX_SIZE,
                         help=f"Context window size for llama-server (default: {server.DEFAULT_CTX_SIZE}).")
@@ -536,11 +545,19 @@ def main(argv: list[str] | None = None) -> int:
         targets = [args.harness]
     else:  # uninstall "all" also cleans the legacy Gemini CLI hook
         targets = list(DEFAULT_HARNESSES) if args.cmd == "install" else list(HARNESSES)
-    hook_args = dict(backend=args.backend, mode=args.mode, max_strikes=args.max_strikes) if args.cmd == "install" else {}
+    hook_args = (
+        dict(backend=args.backend, mode=args.mode, max_strikes=args.max_strikes, fail_closed=args.fail_closed)
+        if args.cmd == "install"
+        else {}
+    )
     try:
         if args.cmd == "install":
             if args.backend == "both" and args.mode == "enforce":
                 ap.error("--backend both only compares the models; use api, local or cascade to enforce")
+            if args.fail_closed and args.mode != "enforce":
+                ap.error("--fail-closed requires --mode enforce (shadow mode must stay fail-open)")
+            if args.fail_closed and args.harness != "claude":
+                ap.error("--fail-closed (onFailure: block) is only supported with --harness claude")
             if args.model and args.backend == "api":
                 ap.error("--model only applies to the local and cascade backends")
             install_harnesses(targets, **hook_args, dry_run=True)  # validate every config file first
