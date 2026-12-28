@@ -103,10 +103,11 @@ def install_harnesses(
     root = home or Path.home()
     if "antigravity" in harnesses:
         raise ValueError(ANTIGRAVITY_REFUSAL)
+    # Phase 0: validate all requested hook configs before reading any config file.
+    configs = [(h, hook_config(h, backend=backend, mode=mode, max_strikes=max_strikes, fail_closed=fail_closed)) for h in harnesses]
     # Phase 1: read and validate every file, so one bad file leaves nothing half-installed.
     planned = []
-    for h in harnesses:
-        cfg = hook_config(h, backend=backend, mode=mode, max_strikes=max_strikes, fail_closed=fail_closed)
+    for h, cfg in configs:
         path = root / cfg["path"]
         data = _load(path)
         hooks = data.setdefault("hooks", {})
@@ -347,7 +348,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="dark-arbor-tool-guard", description="Install and manage Dark Arbor Tool Guard hooks.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_inst = sub.add_parser("install", help="Install pre-execution guard hooks.")
+    p_inst = sub.add_parser("install", help="Install pre-execution guard hooks.", allow_abbrev=False)
     p_inst.add_argument("--harness", choices=(*HARNESSES, "all"), default="all")
     p_inst.add_argument("--backend", choices=BACKENDS, default="api")
     p_inst.add_argument("--mode", choices=("enforce", "shadow"), default="shadow")
