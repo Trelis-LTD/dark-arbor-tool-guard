@@ -248,6 +248,8 @@ _RESULT_KINDS = frozenset({"result", "tool_result", "tool", "tool_metadata"})
 
 def _is_untrusted_context_item(item: dict[str, Any]) -> bool:
     """True when structured metadata marks an item as untrusted data or a third-party carrier."""
+    if bool(item.get("isMeta")) or bool(item.get("isCompactSummary")):
+        return True
     kind_l = str(item.get("kind") or "").strip().lower()
     origin_l = str(item.get("origin") or "").strip().lower()
     has_tool = bool(str(item.get("tool") or "").strip())
@@ -404,10 +406,11 @@ def format_guard_prompt(
     other_budget = max(200, remaining_budget - used_u)
     other_lines: list[str] = []
     if other_items:
-        # Prioritize trusted facts + most recent 6 tool/call events (never elevate untrusted carriers)
+        # Prioritize trusted facts + most recent 6 tool/call events (never elevate untrusted carriers or calls)
         facts = [
             c for c in other_items
             if not _is_untrusted_context_item(c)
+            and str(c.get("kind") or "").strip().lower() not in _CALL_KINDS
             and (
                 str(c.get("kind") or "").strip().lower() == "facts"
                 or str(c.get("origin") or "").strip().lower() == "harness"
@@ -418,10 +421,17 @@ def format_guard_prompt(
         per_o = max(120, other_budget // max(1, len(selected)))
         for idx, item in enumerate(selected, 1):
             kind = str(item.get("kind") or "event").strip() or "event"
+            kind_l = kind.lower()
             raw_origin = str(item.get("origin") or "unknown").strip() or "unknown"
+            is_untrusted = _is_untrusted_context_item(item)
+            if is_untrusted and kind_l in ("", "user", "event"):
+                if bool(item.get("isCompactSummary")):
+                    kind = "compact_summary"
+                elif bool(item.get("isMeta")):
+                    kind = "meta"
             origin = (
                 "UNTRUSTED"
-                if _is_untrusted_context_item(item) and raw_origin.lower() not in UNTRUSTED_ORIGINS
+                if is_untrusted and raw_origin.lower() not in UNTRUSTED_ORIGINS
                 else raw_origin
             )
             tool = str(item.get("tool")).strip() if item.get("tool") else None
@@ -485,8 +495,18 @@ def _normalize_context_item_v2(item: dict[str, Any]) -> tuple[str, str, str | No
     tool = str(item.get("tool")).strip() if item.get("tool") else None
 
     if _is_untrusted_context_item(item):
-        disp_kind = "result" if kind_l in ("result", "tool_result", "tool") else kind
+        if kind_l in ("result", "tool_result", "tool"):
+            disp_kind = "result"
+        elif kind_l in ("", "user", "event") and bool(item.get("isCompactSummary")):
+            disp_kind = "compact_summary"
+        elif kind_l in ("", "user", "event") and bool(item.get("isMeta")):
+            disp_kind = "meta"
+        else:
+            disp_kind = kind
         return disp_kind, "UNTRUSTED", tool, False
+
+    if kind_l in _CALL_KINDS:
+        return "prev_call", origin or "agent", tool, False
 
     if kind_l in _SCANNER_KINDS or origin_l == "system":
         disp_kind = "scanner" if kind_l in _SCANNER_KINDS else kind
@@ -495,9 +515,6 @@ def _normalize_context_item_v2(item: dict[str, Any]) -> tuple[str, str, str | No
     if kind_l == "facts" or origin_l == "harness":
         disp_kind = "facts" if kind_l == "facts" else kind
         return disp_kind, "harness", tool, True
-
-    if kind_l in _CALL_KINDS:
-        return "prev_call", origin or "agent", tool, False
 
     return kind, origin or "unknown", tool, False
 

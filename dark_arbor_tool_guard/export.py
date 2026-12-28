@@ -235,7 +235,7 @@ def _parse_transcript_for_export(path: Path) -> list[dict[str, Any]]:
         if obj.get("type") == "event_msg" and isinstance(obj.get("payload"), dict):
             pl = obj["payload"]
             if pl.get("type") == "user_message" and isinstance(pl.get("message"), str) and pl["message"].strip():
-                np_kind = _user_entry_non_principal_kind(pl, obj)
+                np_kind = _user_entry_non_principal_kind(pl, envelope_sources=((obj, "event_msg"),))
                 events.append(_make_user_text_event(pl["message"].strip()[:_MAX_EVENT_CHARS], np_kind))
             continue
 
@@ -278,8 +278,9 @@ def _parse_transcript_for_export(path: Path) -> list[dict[str, Any]]:
         role = str(msg.get("role") or otype or "").strip().lower()
         content = msg.get("content")
         if role == "user":
-            outer_type = str(obj.get("type") or "")
-            user_non_principal = _user_entry_non_principal_kind(msg, obj, outer_obj, outer_type=outer_type)
+            env_sources = ((outer_obj, "response_item"),) if obj is not outer_obj else ()
+            layer_sources = (msg,) if msg is obj else (msg, obj)
+            user_non_principal = _user_entry_non_principal_kind(*layer_sources, envelope_sources=env_sources)
             if isinstance(content, list):
                 for blk in content:
                     if not isinstance(blk, dict):
@@ -293,7 +294,7 @@ def _parse_transcript_for_export(path: Path) -> list[dict[str, Any]]:
                             events.append({"kind": "result", "origin": "tool", "tool": tname, "content": txt})
                     elif btype in ("text", "input_text") and isinstance(blk.get("text"), str) and blk["text"].strip():
                         blk_non_principal = _user_entry_non_principal_kind(
-                            blk, msg, obj, outer_obj, outer_type=outer_type
+                            *layer_sources, envelope_sources=env_sources, block=blk
                         )
                         events.append(_make_user_text_event(blk["text"].strip()[:_MAX_EVENT_CHARS], blk_non_principal))
             else:

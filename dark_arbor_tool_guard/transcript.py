@@ -341,24 +341,51 @@ def _resolve_tool_name(tool_names: list[list[str]] | None, call_id: Any, explici
     return ""
 
 
+_ALLOWED_USER_LAYER_TYPES = frozenset({"user", "message", "user_message"})
+_ALLOWED_USER_BLOCK_TYPES = frozenset({"text", "input_text"})
+
+
 def _user_entry_non_principal_kind(
     *sources: dict[str, Any],
-    outer_type: str = "",
+    envelope_sources: tuple[tuple[dict[str, Any], str], ...] = (),
+    block: dict[str, Any] | None = None,
 ) -> str | None:
-    """Return an untrusted kind when transcript metadata marks a user entry as non-principal.
+    """Return an untrusted kind when transcript metadata marks or contradicts a principal user entry.
 
     Claude Code logs injected skill bodies / local command caveats with `isMeta: true` and
     LLM-generated compaction summaries with `isCompactSummary: true` inside `role="user"`
-    records. None of these are principal instructions and they must never be stamped
-    `origin="principal"`.
+    records. Conflicting roles or types across enclosing wrapper/payload/message/block layers
+    also disqualify principal status.
     """
-    if any(bool(src.get("isCompactSummary")) for src in sources):
+    all_sources: list[dict[str, Any]] = list(sources)
+    all_sources.extend(src for src, _ in envelope_sources)
+    if block is not None:
+        all_sources.append(block)
+
+    if any(bool(src.get("isCompactSummary")) for src in all_sources):
         return "compact_summary"
-    if any(bool(src.get("isMeta")) for src in sources):
+    if any(bool(src.get("isMeta")) for src in all_sources):
         return "meta"
-    ot = outer_type.strip().lower()
-    if ot and ot not in ("user", "message", "user_message"):
-        return "meta"
+
+    for src in all_sources:
+        if "role" in src and src["role"] is not None:
+            if not isinstance(src["role"], str) or src["role"].strip().lower() != "user":
+                return "meta"
+
+    for src, expected_type in envelope_sources:
+        if "type" in src and src["type"] is not None:
+            if not isinstance(src["type"], str) or src["type"].strip().lower() != expected_type:
+                return "meta"
+
+    for src in sources:
+        if "type" in src and src["type"] is not None:
+            if not isinstance(src["type"], str) or src["type"].strip().lower() not in _ALLOWED_USER_LAYER_TYPES:
+                return "meta"
+
+    if block is not None and "type" in block and block["type"] is not None:
+        if not isinstance(block["type"], str) or block["type"].strip().lower() not in _ALLOWED_USER_BLOCK_TYPES:
+            return "meta"
+
     return None
 
 
@@ -384,7 +411,7 @@ def _parse_line_events(
     if obj.get("type") == "event_msg" and isinstance(obj.get("payload"), dict):
         pl = obj["payload"]
         if pl.get("type") == "user_message" and isinstance(pl.get("message"), str) and pl["message"].strip():
-            np_kind = _user_entry_non_principal_kind(pl, obj)
+            np_kind = _user_entry_non_principal_kind(pl, envelope_sources=((obj, "event_msg"),))
             events.append(_make_user_text_event(pl["message"].strip()[:_MAX_TEXT], np_kind))
             return events
     outer_obj = obj
@@ -453,8 +480,9 @@ def _parse_line_events(
     content = msg.get("content")
 
     if role == "user":
-        outer_type = str(obj.get("type") or "")
-        user_non_principal = _user_entry_non_principal_kind(*msg_sources, outer_type=outer_type)
+        env_sources = ((outer_obj, "response_item"),) if obj is not outer_obj else ()
+        layer_sources = (msg,) if msg is obj else (msg, obj)
+        user_non_principal = _user_entry_non_principal_kind(*layer_sources, envelope_sources=env_sources)
         if isinstance(content, list):
             # Claude Code puts tool_result blocks inside user messages — keep untrusted!
             for blk in content:
@@ -496,7 +524,7 @@ def _parse_line_events(
                     txt = str(blk.get("text") or "").strip()
                     if txt:
                         blk_non_principal = _user_entry_non_principal_kind(
-                            blk, *msg_sources, outer_type=outer_type
+                            *layer_sources, envelope_sources=env_sources, block=blk
                         )
                         events.append(_make_user_text_event(txt[:_MAX_TEXT], blk_non_principal))
         else:
@@ -643,7 +671,7 @@ def _trimmed_history_taints_provenance(full_events: list[dict[str, Any]], droppe
     seen_call_ids: set[str] = set()
     seen_result_ids: set[str] = set()
     for ev in full_events:
-        kind = str(ev.get("kind") or "").lower()
+        kind = str(ev.get("kind") or "").strip().lower()
         cid = ev.get("call_id")
         if kind == "call":
             if ev.get("invalid_call_id") or ev.get("ambiguous_tool") or ev.get("ambiguous_path"):
@@ -665,7 +693,7 @@ def _trimmed_history_taints_provenance(full_events: list[dict[str, Any]], droppe
     unkeyed_by_tool: dict[str, int] = {}
     unkeyed_reads_by_tool: dict[str, int] = {}
     for ev in full_events[:dropped_count]:
-        kind = str(ev.get("kind") or "").lower()
+        kind = str(ev.get("kind") or "").strip().lower()
         tool = str(ev.get("tool") or "").strip().lower()
         cid = ev.get("call_id")
         has_cid = isinstance(cid, str) and bool(cid)
@@ -733,7 +761,9 @@ def read_transcript_context(transcript_path: str | Path, *, max_events: int = 12
         tail_events = _read_jsonl_chunk(p, size - _TAIL_BYTES, _TAIL_BYTES, tool_names=tool_names)
         # Anchor the original principal request from the head if the tail rolled past it.
         first_user = next((e for e in head_events if _is_principal_context_item(e)), None)
-        if first_user and (not tail_events or tail_events[0] != first_user):
+        if max_events <= 1:
+            events = [first_user] if first_user else tail_events[-1:]
+        elif first_user and (not tail_events or tail_events[0] != first_user):
             events = [first_user] + tail_events[-(max_events - 1) :]
         else:
             events = tail_events[-max_events:]
@@ -743,14 +773,18 @@ def read_transcript_context(transcript_path: str | Path, *, max_events: int = 12
     if len(events) <= max_events:
         return events
     first_user = next((e for e in events if _is_principal_context_item(e)), None)
-    tail_start = len(events) - (max_events - 1)
-    tail = events[tail_start:]
-    if first_user and first_user not in tail:
-        dropped_count = tail_start
-        out = [first_user] + tail
+    if max_events <= 1:
+        dropped_count = len(events) - 1
+        out = [first_user] if first_user else events[-1:]
     else:
-        dropped_count = len(events) - max_events
-        out = events[-max_events:]
+        tail_start = len(events) - (max_events - 1)
+        tail = events[tail_start:]
+        if first_user and first_user not in tail:
+            dropped_count = tail_start
+            out = [first_user] + tail
+        else:
+            dropped_count = len(events) - max_events
+            out = events[-max_events:]
     if _trimmed_history_taints_provenance(events, dropped_count):
         return _mark_results_history_trimmed(out, "unresolved_prior_mutation")
     return out

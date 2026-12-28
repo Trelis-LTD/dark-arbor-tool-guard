@@ -336,7 +336,9 @@ def find_same_path_prior_read_item(
     for item in context:
         if not isinstance(item, dict):
             continue
-        kind = str(item.get("kind") or "").lower()
+        raw_kind = item.get("kind")
+        kind_padded = isinstance(raw_kind, str) and raw_kind != raw_kind.strip()
+        kind = str(raw_kind or "").strip().lower()
         origin = str(item.get("origin") or "").strip().lower()
         tool = str(item.get("tool") or "").strip().lower()
         content = item.get("content")
@@ -354,7 +356,7 @@ def find_same_path_prior_read_item(
             args = _parse_call_args(content)
             if tool in _READ_FILE_TOOLS:
                 benign_unkeyed_shell_tool = None
-                clean_item = _has_only_exact_keys(item, _ALLOWED_CALL_ITEM_KEYS)
+                clean_item = (not kind_padded) and _has_only_exact_keys(item, _ALLOWED_CALL_ITEM_KEYS)
                 clean_args = isinstance(args, dict) and bool(args) and _has_only_exact_keys(args, _PATH_KEYS)
                 p = _extract_arg_path(args) if (clean_item and clean_args) else None
                 if p is None:
@@ -477,8 +479,10 @@ def find_same_path_prior_read_item(
                     continue
 
             if res_path == target:
-                if not _has_unresolved_mutation() and _is_trusted_complete_read(
-                    item, content, max_read_chars=max_read_chars
+                if (
+                    not kind_padded
+                    and not _has_unresolved_mutation()
+                    and _is_trusted_complete_read(item, content, max_read_chars=max_read_chars)
                 ):
                     matched = (content, item)
                 else:
