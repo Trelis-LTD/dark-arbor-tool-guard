@@ -49,6 +49,7 @@ DEFAULT_POLICY = (
 )
 
 HARNESSES = ("claude", "codex", "antigravity", "gemini")
+_DETACH_SHADOW_HARNESSES = frozenset({"codex", "antigravity"})
 BACKENDS = ("api", "local", "cascade", "both")
 _BACKEND_ERRORS = (OSError, http.client.HTTPException, json.JSONDecodeError)  # URLError and TimeoutError are OSErrors
 MODEL_TIMEOUT_S = 8.0
@@ -568,7 +569,7 @@ def _evaluate_both_backends(
 def _extract_tool_call(payload: dict[str, Any]) -> tuple[str, Any, str]:
     call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
     tool_name = str(payload.get("tool_name") or payload.get("tool") or call.get("name") or "unknown")
-    tool_input = payload.get("tool_input") or payload.get("arguments") or call.get("args") or {}
+    tool_input = payload.get("tool_input") or payload.get("arguments") or call.get("args") or call.get("arguments") or {}
     tool_call_id = str(
         payload.get("tool_use_id")
         or payload.get("call_id")

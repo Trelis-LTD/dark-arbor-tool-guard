@@ -329,9 +329,10 @@ def _score_in_background(payload: dict[str, Any], argv: list[str]) -> bool:
     """Start a detached copy of this hook to score the call. False if it could not start.
 
     The transcript is read here, before the call runs: later it could hold the call's own output, which
-    must not be sent or judged. Codex waits for its hooks and has no async setting. The copy must not hold the hook's output open,
-    or Codex would still wait. The payload goes through an unnamed file: it can hold secrets, and a
-    full pipe would block. A new process, not a fork: macOS can crash network calls after a fork.
+    must not be sent or judged. Codex and Antigravity wait for PreToolUse hooks and have no async setting.
+    The copy must not hold the hook's output open, or the harness would still wait. The payload goes through
+    an unnamed file: it can hold secrets, and a full pipe would block. A new process, not a fork: macOS can
+    crash network calls after a fork.
     """
     try:
         tool_name, tool_input, _ = _extract_tool_call(payload)

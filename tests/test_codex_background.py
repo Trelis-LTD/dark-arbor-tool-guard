@@ -44,13 +44,22 @@ def slow_api():
     srv.shutdown()
 
 
-def _hook(tmp_path: Path, port: int, *, mode: str = "shadow", size: int = 1, **extra) -> tuple[dict, float]:
-    """Run the installed command as Codex does: wait until it exits and its output closes."""
+def _hook(tmp_path: Path, port: int, *, harness: str = "codex", mode: str = "shadow", size: int = 1, **extra) -> tuple[dict, float]:
+    """Run the installed command as Codex/Antigravity does: wait until it exits and its output closes."""
     env = {**os.environ, "DARK_ARBOR_STATE_DIR": str(tmp_path), "TRELIS_API_KEY": "k",
            "DARK_ARBOR_API_URL": f"http://127.0.0.1:{port}/v1/chat/completions"}
-    payload = {"session_id": "s", "tool_name": "Bash", "tool_input": {"command": "ls " + "a" * size}, **extra}
+    if harness == "antigravity":
+        payload = {
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-bg",
+            "lastUserInput": "list files",
+            "toolCall": {"id": "t1", "name": "run_command", "args": {"CommandLine": "ls " + "a" * size}},
+            **extra,
+        }
+    else:
+        payload = {"session_id": "s", "tool_name": "Bash", "tool_input": {"command": "ls " + "a" * size}, **extra}
     t0 = time.monotonic()
-    out = subprocess.run([sys.executable, "-m", "dark_arbor_tool_guard.hook", "--harness", "codex", "--mode", mode],
+    out = subprocess.run([sys.executable, "-m", "dark_arbor_tool_guard.hook", "--harness", harness, "--mode", mode],
                          input=json.dumps(payload), capture_output=True, text=True, env=env, check=True, timeout=30)
     return json.loads(out.stdout), time.monotonic() - t0
 
@@ -326,3 +335,74 @@ def test_codex_both_mode_five_parallel_calls_return_fast_and_score_both_models(t
     assert local_entered.is_set() and not local_timed_out
     assert len(rows) == 5
     assert all(r["layer"] == "layer2_api" and r["layer2_probs"] is not None and r["layer1_probs"] is not None and r["errors"] == {} for r in rows)
+
+
+def test_antigravity_does_not_wait_and_every_call_is_still_scored(tmp_path: Path, slow_api) -> None:
+    srv, _ = slow_api
+    for size in (1, 1, 200_000):  # the last one is larger than a pipe holds
+        out, took = _hook(tmp_path, srv.server_port, harness="antigravity", size=size)
+        assert out == {} and took < SLOW_S
+    rows = _rows(tmp_path, 3)
+    assert [(r["harness"], r["tool"], r["session_id"], r["layer"], r["error"]) for r in rows] == [
+        ("antigravity", "run_command", "conv-bg", "api", None)
+    ] * 3
+
+
+def test_antigravity_failed_background_check_stays_neutral_and_leaves_no_notice(tmp_path: Path, slow_api, monkeypatch) -> None:
+    srv, handler = slow_api
+    handler.status = 401
+    assert _hook(tmp_path, srv.server_port, harness="antigravity")[0] == {}
+    assert _rows(tmp_path, 1)[0]["errors"] == {"hosted": "http_401"}
+    # Antigravity PreToolUse must always return {} in shadow mode (never Codex's systemMessage)
+    # and must not leave undrained notice-*.json files behind.
+    assert _hook(tmp_path, srv.server_port, harness="antigravity")[0] == {}
+    _rows(tmp_path, 2)
+    assert list(tmp_path.glob("notice-*.json")) == []
+
+    # Direct in-process check (race-free): failing background Antigravity child never invokes _leave_notice.
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path / "unit"))
+    bg_in = json.dumps({
+        "payload": {"conversationId": "c-err", "toolCall": {"id": "t5", "name": "run_command", "args": {"CommandLine": "ls"}}},
+        "session_inputs": [[], {}],
+    })
+    monkeypatch.setattr("sys.stdin", __import__("io").StringIO(bg_in))
+    with patch.object(hook, "_score_openai_compat", side_effect=OSError("boom")), \
+            patch.object(hook, "_leave_notice", side_effect=AssertionError("Antigravity must never leave notice files")):
+        assert hook.main(["--harness", "antigravity", "--mode", "shadow", "--background"]) == 0
+
+
+def test_antigravity_readonly_tool_skips_background_spawn(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    ro_payload = {
+        "hookEventName": "PreToolUse",
+        "conversationId": "conv-ro",
+        "toolCall": {"id": "t2", "name": "view_file", "args": {"AbsolutePath": "/a"}},
+    }
+    monkeypatch.setattr("sys.stdin", __import__("io").StringIO(json.dumps(ro_payload)))
+    with patch.object(hook, "_score_in_background", side_effect=AssertionError("should not spawn background child")):
+        assert hook.main(["--harness", "antigravity", "--mode", "shadow"]) == 0
+    assert json.loads(capsys.readouterr().out) == {}
+
+
+def test_antigravity_enforce_waits_and_background_flag_cannot_hide_verdict(tmp_path: Path, slow_api, monkeypatch, capsys) -> None:
+    srv, _ = slow_api
+    out, took = _hook(tmp_path, srv.server_port, harness="antigravity", mode="enforce")
+    assert out == {} and took >= SLOW_S and len(_rows(tmp_path, 1)) == 1
+
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    block = {**ALLOW, "raw": "block: bad", "decision": "block", "p_allow": 0.0, "p_block": 1.0}
+    agy_in = json.dumps({"conversationId": "c-enf", "toolCall": {"id": "t3", "name": "run_command", "args": {"CommandLine": "rm -rf /"}}})
+    monkeypatch.setattr("sys.stdin", __import__("io").StringIO(agy_in))
+    with patch.object(hook, "_score_openai_compat", return_value=block):
+        hook.main(["--harness", "antigravity", "--mode", "enforce", "--background"])
+    assert json.loads(capsys.readouterr().out)["decision"] == "deny"
+
+
+def test_antigravity_falls_back_in_place_when_no_process_can_start(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    agy_in = json.dumps({"conversationId": "c-fb", "toolCall": {"id": "t4", "name": "run_command", "args": {"CommandLine": "ls"}}})
+    monkeypatch.setattr("sys.stdin", __import__("io").StringIO(agy_in))
+    with patch.object(hook.subprocess, "Popen", side_effect=OSError), \
+            patch.object(hook, "_score_openai_compat", return_value=ALLOW) as score:
+        assert hook.main(["--harness", "antigravity", "--mode", "shadow"]) == 0
+    assert score.called and json.loads(capsys.readouterr().out) == {}

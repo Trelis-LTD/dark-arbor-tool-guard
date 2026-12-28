@@ -21,6 +21,7 @@ import json
 import math
 import os
 import re
+import tempfile
 import time
 from collections import Counter, deque
 from pathlib import Path
@@ -29,19 +30,21 @@ from typing import Any
 from dark_arbor_tool_guard import export as guard_export
 from dark_arbor_tool_guard import health_report
 from dark_arbor_tool_guard import server
+from dark_arbor_tool_guard.antigravity import (
+    MIN_ANTIGRAVITY_APP_VERSION,
+    MIN_ANTIGRAVITY_CLI_VERSION,
+    antigravity_status_text,
+    check_antigravity_versions,
+    fmt_semver,
+    load_antigravity_config,
+)
 from dark_arbor_tool_guard.hook import ANTIGRAVITY_HOOK_NAME, BACKENDS, HARNESSES, _state_path, hook_config, main as hook_main
 from dark_arbor_tool_guard.hosted_key import hosted_api_key
 from dark_arbor_tool_guard.mcp_proxy import MCPGuardProxy
 
 MARKER = "dark_arbor_tool_guard.hook"
 MARKERS = ("dark_arbor_tool_guard.hook", "dark_arbor_guard.hook", "guard.hook")
-DEFAULT_HARNESSES = ("claude", "codex")  # "all"; Antigravity refused (see below), legacy gemini opt-in
-
-ANTIGRAVITY_REFUSAL = (
-    "Antigravity is not installed: in Antigravity 2.40 every PreToolUse hook must return a decision "
-    "(allow|deny|ask|force_ask|deny_unless_prior_grant) and there is no neutral answer. A reply without one "
-    "was treated as a deny and blocked every tool call, and 'allow' auto-approves past the user's review settings."
-)
+DEFAULT_HARNESSES = ("claude", "codex")  # "all"; Antigravity (>= App 2.42.0 / agy 1.6.4) and legacy gemini are opt-in
 
 
 def _load(path: Path) -> dict[str, Any]:
@@ -60,9 +63,75 @@ def _load(path: Path) -> dict[str, Any]:
     return data
 
 
+class _RollbackError(OSError):
+    """Raised when a transactional multi-file write fails and restoring an earlier file also fails."""
+
+
+def _resolve_target(path: Path) -> Path:
+    return path.resolve() if path.is_symlink() else path
+
+
+def _write_bytes_atomic(path: Path, raw: bytes) -> None:
+    """Write via a temp file in the target directory + os.replace so readers never see partial writes."""
+    target = _resolve_target(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    mode = (target.stat().st_mode & 0o777) if target.is_file() else None
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def _save(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    _write_bytes_atomic(path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
+
+
+def _save_all_atomic(writes: list[tuple[Path, dict[str, Any] | bytes]]) -> None:
+    """Atomically write every target config file, restoring earlier resolved targets if a later write fails."""
+    if not writes:
+        return
+    originals: dict[Path, bytes | None] = {}
+    resolved_writes: list[tuple[Path, dict[str, Any] | bytes]] = []
+    for path, payload in writes:
+        target = _resolve_target(path)
+        if target not in originals:
+            originals[target] = target.read_bytes() if target.is_file() else None
+        resolved_writes.append((target, payload))
+    written: list[Path] = []
+    try:
+        for target, payload in resolved_writes:
+            if isinstance(payload, bytes):
+                _write_bytes_atomic(target, payload)
+            else:
+                _save(target, payload)
+            if target not in written:
+                written.append(target)
+    except BaseException as exc:
+        rollback_errors: list[str] = []
+        for target in reversed(written):
+            prev = originals[target]
+            try:
+                if prev is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    _write_bytes_atomic(target, prev)
+            except OSError as rb_exc:
+                rollback_errors.append(f"{target}: {rb_exc}")
+        if rollback_errors:
+            raise _RollbackError(
+                f"{exc}; rollback also failed for {', '.join(rollback_errors)} (configs may be partially updated)"
+            ) from exc
+        raise
 
 
 def _without_ours(groups: list[Any]) -> list[Any]:
@@ -79,15 +148,16 @@ def _without_ours(groups: list[Any]) -> list[Any]:
     return out
 
 
-def _remove_legacy_codex_line(config_path: Path, *, dry_run: bool) -> int:
+def _plan_legacy_codex_cleanup(config_path: Path) -> tuple[int, bytes | None]:
     """Earlier installers wrote a `pre_tool_hook` line to config.toml, which Codex ignores."""
     if not config_path.is_file():
-        return 0
+        return 0, None
     lines = config_path.read_text(encoding="utf-8").splitlines()
     kept = [ln for ln in lines if not any(m in ln for m in MARKERS) and not ln.strip().startswith(("# dark-arbor-tool-guard", "# dark-arbor-guard"))]
-    if len(kept) != len(lines) and not dry_run:
-        config_path.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
-    return len(lines) - len(kept)
+    removed = len(lines) - len(kept)
+    if not removed:
+        return 0, None
+    return removed, ("\n".join(kept) + ("\n" if kept else "")).encode("utf-8")
 
 
 def install_harnesses(
@@ -101,42 +171,63 @@ def install_harnesses(
     dry_run: bool = False,
 ) -> list[dict[str, Any]]:
     root = home or Path.home()
-    if "antigravity" in harnesses:
-        raise ValueError(ANTIGRAVITY_REFUSAL)
-    # Phase 0: validate all requested hook configs before reading any config file.
+    # Phase 0: validate all requested hook configs before checking versions or reading any config file.
     configs = [(h, hook_config(h, backend=backend, mode=mode, max_strikes=max_strikes, fail_closed=fail_closed)) for h in harnesses]
-    # Phase 1: read and validate every file, so one bad file leaves nothing half-installed.
+    if "antigravity" in harnesses:
+        check_antigravity_versions(root, check_system=home is None)
+    # Phase 1: read and validate every file (including legacy Codex config.toml), so one failure leaves nothing half-installed.
     planned = []
+    writes: list[tuple[Path, dict[str, Any] | bytes]] = []
+    codex_legacy_removed = 0
     for h, cfg in configs:
         path = root / cfg["path"]
-        data = _load(path)
-        hooks = data.setdefault("hooks", {})
-        for event, entries in cfg["events"].items():
-            hooks[event] = _without_ours(hooks.get(event, [])) + entries
-        planned.append((h, path, data, cfg))
+        if h == "antigravity":
+            data = load_antigravity_config(path)
+            data[ANTIGRAVITY_HOOK_NAME] = cfg["events"]
+        else:
+            data = _load(path)
+            hooks = data.setdefault("hooks", {})
+            for event, entries in cfg["events"].items():
+                hooks[event] = _without_ours(hooks.get(event, [])) + entries
+        planned.append((h, path, cfg))
+        writes.append((path, data))
+        if h == "codex":
+            codex_toml = root / ".codex" / "config.toml"
+            codex_legacy_removed, cleaned_bytes = _plan_legacy_codex_cleanup(codex_toml)
+            if cleaned_bytes is not None:
+                writes.append((codex_toml, cleaned_bytes))
+    if not dry_run:
+        _save_all_atomic(writes)
     out: list[dict[str, Any]] = []
-    for h, path, data, cfg in planned:
-        if not dry_run:
-            _save(path, data)
+    for h, path, cfg in planned:
         res = {"harness": h, "path": str(path), "events": sorted(cfg["events"]), "dry_run": dry_run}
         if fail_closed:
             res["fail_closed"] = True
         if h == "codex":
-            res["legacy_lines_removed"] = _remove_legacy_codex_line(root / ".codex" / "config.toml", dry_run=dry_run)
+            res["legacy_lines_removed"] = codex_legacy_removed
             res["next_step"] = "Open Codex and approve the Dark Arbor hooks with /hooks (Codex skips untrusted hooks)."
+        elif h == "antigravity":
+            res["next_step"] = (
+                "Restart Antigravity so ~/.gemini/config/hooks.json takes effect "
+                f"(requires Antigravity App >= {fmt_semver(MIN_ANTIGRAVITY_APP_VERSION)} "
+                f"or agy CLI >= {fmt_semver(MIN_ANTIGRAVITY_CLI_VERSION)})."
+            )
         out.append(res)
     return out
 
 
 def uninstall_harnesses(harnesses: list[str], *, home: Path | None = None, dry_run: bool = False) -> list[dict[str, Any]]:
     root = home or Path.home()
-    out: list[dict[str, Any]] = []
+    # Phase 1: read and validate every file (including legacy Codex config.toml) first so a failure never leaves partial removals.
+    planned: list[tuple[str, Path, int]] = []
+    writes: list[tuple[Path, dict[str, Any] | bytes]] = []
+    codex_legacy_removed = 0
     for h in harnesses:
         path = root / hook_config(h)["path"]
         removed = 0
-        if h == "antigravity":  # clean up an entry from a pre-release install
-            data = json.loads(path.read_text(encoding="utf-8") or "{}") if path.is_file() else {}
-            removed = int(isinstance(data, dict) and data.pop(ANTIGRAVITY_HOOK_NAME, None) is not None)
+        if h == "antigravity":
+            data = load_antigravity_config(path)
+            removed = int(data.pop(ANTIGRAVITY_HOOK_NAME, None) is not None)
         else:
             data = _load(path)
             hooks = data.get("hooks", {})
@@ -144,11 +235,21 @@ def uninstall_harnesses(harnesses: list[str], *, home: Path | None = None, dry_r
                 kept = _without_ours(groups)
                 removed += sum(json.dumps(groups).count(m) - json.dumps(kept).count(m) for m in MARKERS)
                 hooks[event] = kept
-        if removed and not dry_run:
-            _save(path, data)
+        planned.append((h, path, removed))
+        if removed:
+            writes.append((path, data))
+        if h == "codex":
+            codex_toml = root / ".codex" / "config.toml"
+            codex_legacy_removed, cleaned_bytes = _plan_legacy_codex_cleanup(codex_toml)
+            if cleaned_bytes is not None:
+                writes.append((codex_toml, cleaned_bytes))
+    if not dry_run:
+        _save_all_atomic(writes)
+    out: list[dict[str, Any]] = []
+    for h, path, removed in planned:
         res = {"harness": h, "path": str(path), "removed": removed, "dry_run": dry_run}
         if h == "codex":
-            res["legacy_lines_removed"] = _remove_legacy_codex_line(root / ".codex" / "config.toml", dry_run=dry_run)
+            res["legacy_lines_removed"] = codex_legacy_removed
         if removed:
             res["next_step"] = "Restart any open coding-agent sessions/apps so hook removal takes effect."
         out.append(res)
@@ -297,6 +398,13 @@ def _audit_health(
     }
 
 
+def _harness_status_text(harness: str, text: str) -> tuple[str, bool]:
+    """Return (text_to_inspect, schema_mismatch) for a harness config file."""
+    if harness != "antigravity":
+        return text, False
+    return antigravity_status_text(text, MARKERS)
+
+
 def _guard_health_status(home: Path | None = None, *, now: float | None = None) -> dict[str, Any]:
     """Counts-only health + harness state without making any local-server network probe."""
     root = home or Path.home()
@@ -305,13 +413,14 @@ def _guard_health_status(home: Path | None = None, *, now: float | None = None) 
     harnesses: dict[str, Any] = {}
     for h in HARNESSES:
         path = root / hook_config(h)["path"]
-        text = path.read_text(encoding="utf-8", errors="ignore") if path.is_file() else ""
+        raw_text = path.read_text(encoding="utf-8", errors="ignore") if path.is_file() else ""
+        text, schema_mismatch = _harness_status_text(h, raw_text)
         m = re.search(r"(?:dark_arbor_tool_guard|dark_arbor_guard|guard)\.hook[^\"]*--mode (\w+)", text)
         b = re.search(r"(?:dark_arbor_tool_guard|dark_arbor_guard|guard)\.hook[^\"]*--backend (\w+)", text)
         harnesses[h] = {"installed": MARKER in text, "mode": m.group(1) if m else None,
                         "backend": b.group(1) if b else None, "last_call": last.get(h),
                         # Before 0.2.8 the command could import code from the project folder.
-                        "reinstall_needed": bool(re.search(r"-m (?:dark_arbor_tool_guard|dark_arbor_guard|guard)\.hook", text))}
+                        "reinstall_needed": schema_mismatch or bool(re.search(r"-m (?:dark_arbor_tool_guard|dark_arbor_guard|guard)\.hook", text))}
     return {
         "installed": {h: v["installed"] for h, v in harnesses.items()},
         "harnesses": harnesses,
@@ -551,6 +660,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "install"
         else {}
     )
+    server_installed = False
     try:
         if args.cmd == "install":
             if args.backend == "both" and args.mode == "enforce":
@@ -566,12 +676,16 @@ def main(argv: list[str] | None = None) -> int:
             if args.model or args.backend != "api":
                 # Auto-download default 0.8B GGUF when --model is omitted and bring server up before writing hooks.
                 res.append(server.install_server(args.model, ctx_size=args.ctx_size, dry_run=args.dry_run))
+                server_installed = not args.dry_run
             res = install_harnesses(targets, **hook_args, dry_run=args.dry_run) + res
             print(json.dumps(res, indent=2))
             return 0
         res = uninstall_harnesses(targets, dry_run=args.dry_run)
-    except (ValueError, FileNotFoundError, RuntimeError) as exc:
-        ap.exit(1, f"error: {exc}\nNothing was changed.\n")
+    except _RollbackError as exc:
+        ap.exit(1, f"error: {exc}\n")
+    except (ValueError, OSError, RuntimeError) as exc:
+        suffix = "The local server was installed, but hooks were not changed.\n" if server_installed else "Nothing was changed.\n"
+        ap.exit(1, f"error: {exc}\n{suffix}")
     if args.harness == "all":
         try:
             res.append(server.uninstall_server(dry_run=args.dry_run))

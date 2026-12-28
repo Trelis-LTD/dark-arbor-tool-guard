@@ -357,18 +357,35 @@ def test_main_and_hook_config_enable_retry_only_for_background_shadow(monkeypatc
         with patch.object(hook, "_score_in_background", return_value=False):
             monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(CALL)))
             assert hook.main(["--harness", "codex", "--mode", "shadow", "--local-timeout", "25", "--hosted-retry-seconds", "30"]) == 0
-        # Detached Codex background child -> 30 s default, and explicit 0 disables
+        # Detached Codex/Antigravity background child -> 30 s default, explicit 0 disables, failed detach -> 0 s
         bg_in = json.dumps({"payload": CALL, "session_inputs": [[], {}]})
         monkeypatch.setattr("sys.stdin", io.StringIO(bg_in))
         assert hook.main(["--harness", "codex", "--mode", "shadow", "--background"]) == 0
         monkeypatch.setattr("sys.stdin", io.StringIO(bg_in))
         assert hook.main(["--harness", "codex", "--mode", "shadow", "--background", "--hosted-retry-seconds", "0"]) == 0
+        with patch.object(hook, "_score_in_background", return_value=False):
+            monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(CALL)))
+            assert hook.main(["--harness", "antigravity", "--mode", "shadow", "--local-timeout", "25", "--hosted-retry-seconds", "30"]) == 0
+        monkeypatch.setattr("sys.stdin", io.StringIO(bg_in))
+        assert hook.main(["--harness", "antigravity", "--mode", "shadow", "--background"]) == 0
+        monkeypatch.setattr("sys.stdin", io.StringIO(bg_in))
+        assert hook.main(["--harness", "antigravity", "--mode", "shadow", "--background", "--hosted-retry-seconds", "0"]) == 0
     finally:
         if hasattr(signal, "SIGALRM"):
             signal.alarm(0)
             signal.signal(signal.SIGALRM, before_sig)
 
-    assert captured == [hook.BACKGROUND_HOSTED_RETRY_S, 0.0, 0.0, 0.0, hook.BACKGROUND_HOSTED_RETRY_S, 0.0]
+    assert captured == [
+        hook.BACKGROUND_HOSTED_RETRY_S,
+        0.0,
+        0.0,
+        0.0,
+        hook.BACKGROUND_HOSTED_RETRY_S,
+        0.0,
+        0.0,
+        hook.BACKGROUND_HOSTED_RETRY_S,
+        0.0,
+    ]
 
 
 @pytest.mark.parametrize("argv", [
