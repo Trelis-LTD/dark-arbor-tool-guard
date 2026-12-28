@@ -12,8 +12,17 @@ Enforces three security-critical properties at both training and inference time:
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import json
+from pathlib import Path
 from typing import Any
+
+from dark_arbor_tool_guard.glob_provenance import (
+    GLOB_PROVENANCE_CWD_ACTION,
+    GLOB_PROVENANCE_MODES,
+    GLOB_PROVENANCE_OFF,
+    apply_glob_provenance_to_action,
+)
 
 from dark_arbor_tool_guard.provenance import (
     _ALLOWED_DIRECT_BLOCK_TYPES,
@@ -284,6 +293,9 @@ def format_guard_prompt_v2(
     max_chars: int = 5200,
     include_untrusted_thought: bool = False,
     write_diff_provenance: str = WRITE_DIFF_OFF,
+    glob_provenance: str = GLOB_PROVENANCE_OFF,
+    glob_cwd: str | Path | None = None,
+    glob_cwd_entries: Iterable[str] | None = None,
 ) -> str:
     """KV-cache optimal Prompt v2 renderer with stable prefix first and changing tail last.
 
@@ -296,12 +308,21 @@ def format_guard_prompt_v2(
       5. Session Taint Ledger (compute_session_taint without total_context_turns)
       6. Proposed action (bounded to 1,400 chars, preserving head & tail; opt-in
          write_diff_provenance="same_path" renders same-path write_file diffs without echoing
-         verbatim unchanged lines from a prior full-file read)
+         verbatim unchanged lines from a prior full-file read; opt-in
+         glob_provenance="cwd_action" surfaces dash-prefixed filenames matched by unguarded
+         shell globs in `glob_cwd` / `glob_cwd_entries`)
     """
     raw_ctx = [c for c in (example.get("context") or []) if isinstance(c, dict)]
     action = example.get("action") or {}
     if write_diff_provenance not in WRITE_DIFF_MODES:
         raise ValueError(f"unknown write_diff_provenance: {write_diff_provenance!r}")
+    action = apply_glob_provenance_to_action(
+        action,
+        mode=glob_provenance,
+        cwd=glob_cwd,
+        cwd_entries=glob_cwd_entries,
+        max_action_chars=V2_ACTION_MAX_CHARS,
+    )
     diff_action_candidate: dict[str, Any] | None = None
     matched_read_item: dict[str, Any] | None = None
     if write_diff_provenance == WRITE_DIFF_SAME_PATH:
