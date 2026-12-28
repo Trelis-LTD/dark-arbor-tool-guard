@@ -22,7 +22,7 @@ from unittest.mock import patch
 
 import pytest
 
-from dark_arbor_tool_guard import cli
+from dark_arbor_tool_guard import antigravity, cli
 from dark_arbor_tool_guard.cli import guard_status, install_harnesses, uninstall_harnesses
 from dark_arbor_tool_guard.hook import ANTIGRAVITY_HOOK_NAME, evaluate_tool_call, format_harness_response, session_banner
 
@@ -273,11 +273,11 @@ def test_antigravity_install_refuses_old_app_and_cli_versions(tmp_path: Path, mo
     home2 = tmp_path / "home2"
     home2.mkdir()
     monkeypatch.setattr(Path, "home", staticmethod(lambda: home2))
-    monkeypatch.setattr(cli.shutil, "which", lambda name: "/usr/local/bin/agy" if name == "agy" else None)
+    monkeypatch.setattr(antigravity.shutil, "which", lambda name: "/usr/local/bin/agy" if name == "agy" else None)
 
     for bad_cli in ("1.6.1\n", "1.6.4-rc.1\n"):
         monkeypatch.setattr(
-            cli.subprocess,
+            antigravity.subprocess,
             "run",
             lambda *_a, _out=bad_cli, **_kw: subprocess.CompletedProcess(["agy", "--version"], 0, stdout=_out, stderr=""),
         )
@@ -288,7 +288,7 @@ def test_antigravity_install_refuses_old_app_and_cli_versions(tmp_path: Path, mo
     def _fake_agy_ok(*_a, **_kw):
         return subprocess.CompletedProcess(["agy", "--version"], 0, stdout="1.6.4\n", stderr="")
 
-    monkeypatch.setattr(cli.subprocess, "run", _fake_agy_ok)
+    monkeypatch.setattr(antigravity.subprocess, "run", _fake_agy_ok)
     install_harnesses(["antigravity"], backend="api", mode="shadow")
     assert (home2 / ".gemini" / "config" / "hooks.json").is_file()
 
@@ -340,6 +340,24 @@ def test_antigravity_status_flags_old_command_missing_pretooluse_and_misplaced_s
     st_no_pre = guard_status(home=tmp_path)["harnesses"]["antigravity"]
     assert (st_no_pre["installed"], st_no_pre["mode"], st_no_pre["backend"], st_no_pre["reinstall_needed"]) == (False, None, None, True)
 
+    # 2b. SessionStart command or wrong-harness command pasted into PreToolUse must NOT report active guarding.
+    for bogus_cmd in (
+        data[ANTIGRAVITY_HOOK_NAME]["SessionStart"][0]["command"],
+        old_cmd.replace("--harness antigravity", "--harness claude"),
+        old_cmd + " --event=session-start",
+        old_cmd + " --print-config",
+    ):
+        hooks_json.write_text(json.dumps({
+            ANTIGRAVITY_HOOK_NAME: {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": bogus_cmd}]}]}
+        }))
+        st_bogus = guard_status(home=tmp_path)["harnesses"]["antigravity"]
+        assert (st_bogus["installed"], st_bogus["mode"], st_bogus["backend"], st_bogus["reinstall_needed"]) == (
+            False,
+            None,
+            None,
+            True,
+        )
+
     # 3. Entry misplaced under top-level "hooks" (wrong schema for Antigravity) reports installed=False, reinstall_needed=True.
     hooks_json.write_text(json.dumps({
         "hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": old_cmd}]}]}
@@ -365,6 +383,36 @@ def test_default_install_all_keeps_antigravity_opt_in(tmp_path: Path, monkeypatc
     assert cli.main(["install", "--dry-run"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert [row["harness"] for row in out] == ["claude", "codex"]
+
+
+def test_install_and_uninstall_roll_back_earlier_files_on_write_error(tmp_path: Path, monkeypatch) -> None:
+    claude = tmp_path / ".claude" / "settings.json"
+    agy_hooks = tmp_path / ".gemini" / "config" / "hooks.json"
+    orig_save = cli._save
+
+    def fail_on_antigravity(path: Path, data: dict) -> None:
+        if path == agy_hooks:
+            raise OSError("simulated disk write failure")
+        orig_save(path, data)
+
+    # Multi-harness install failure deletes newly created Claude file so nothing stays half-installed.
+    monkeypatch.setattr(cli, "_save", fail_on_antigravity)
+    with pytest.raises(OSError, match="simulated disk write failure"):
+        install_harnesses(["claude", "antigravity"], backend="api", mode="shadow", home=tmp_path)
+    assert not claude.exists()
+    assert not agy_hooks.exists()
+
+    # Install both cleanly, then simulate write failure on second harness during uninstall -> Claude is restored.
+    monkeypatch.setattr(cli, "_save", orig_save)
+    install_harnesses(["claude", "antigravity"], backend="api", mode="shadow", home=tmp_path)
+    claude_before = claude.read_bytes()
+    agy_before = agy_hooks.read_bytes()
+
+    monkeypatch.setattr(cli, "_save", fail_on_antigravity)
+    with pytest.raises(OSError, match="simulated disk write failure"):
+        uninstall_harnesses(["claude", "antigravity"], home=tmp_path)
+    assert claude.read_bytes() == claude_before
+    assert agy_hooks.read_bytes() == agy_before
 
 
 @pytest.mark.parametrize("harness,payload", [("codex", CODEX_CALL), ("antigravity", ANTIGRAVITY_CALL)])

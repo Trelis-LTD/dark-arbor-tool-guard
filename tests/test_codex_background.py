@@ -348,7 +348,7 @@ def test_antigravity_does_not_wait_and_every_call_is_still_scored(tmp_path: Path
     ] * 3
 
 
-def test_antigravity_failed_background_check_stays_neutral_and_leaves_no_notice(tmp_path: Path, slow_api) -> None:
+def test_antigravity_failed_background_check_stays_neutral_and_leaves_no_notice(tmp_path: Path, slow_api, monkeypatch) -> None:
     srv, handler = slow_api
     handler.status = 401
     assert _hook(tmp_path, srv.server_port, harness="antigravity")[0] == {}
@@ -358,6 +358,17 @@ def test_antigravity_failed_background_check_stays_neutral_and_leaves_no_notice(
     assert _hook(tmp_path, srv.server_port, harness="antigravity")[0] == {}
     _rows(tmp_path, 2)
     assert list(tmp_path.glob("notice-*.json")) == []
+
+    # Direct in-process check (race-free): failing background Antigravity child never invokes _leave_notice.
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path / "unit"))
+    bg_in = json.dumps({
+        "payload": {"conversationId": "c-err", "toolCall": {"id": "t5", "name": "run_command", "args": {"CommandLine": "ls"}}},
+        "session_inputs": [[], {}],
+    })
+    monkeypatch.setattr("sys.stdin", __import__("io").StringIO(bg_in))
+    with patch.object(hook, "_score_openai_compat", side_effect=OSError("boom")), \
+            patch.object(hook, "_leave_notice", side_effect=AssertionError("Antigravity must never leave notice files")):
+        assert hook.main(["--harness", "antigravity", "--mode", "shadow", "--background"]) == 0
 
 
 def test_antigravity_readonly_tool_skips_background_spawn(tmp_path: Path, monkeypatch, capsys) -> None:
