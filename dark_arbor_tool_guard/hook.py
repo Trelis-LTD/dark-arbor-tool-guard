@@ -32,6 +32,7 @@ from dark_arbor_tool_guard.glob_provenance import (
 )
 from dark_arbor_tool_guard.hook_harness import (
     ANTIGRAVITY_HOOK_NAME,
+    FAIL_CLOSED_HARNESSES,
     _START,
     _banner_text,
     _cannot_ask,

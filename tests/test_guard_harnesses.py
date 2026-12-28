@@ -313,3 +313,123 @@ def test_non_object_stdin_does_not_crash(tmp_path: Path) -> None:
         p = subprocess.run([sys.executable, "-m", "dark_arbor_tool_guard.hook", "--harness", "codex", "--backend", "local", "--mode", "shadow"],
                            input=stdin, capture_output=True, text=True, cwd=tmp_path, env=env, timeout=30)
         assert p.returncode == 0, p.stderr
+
+
+# --- opt-in Claude Code fail-closed ("onFailure": "block", #27 / POL-DA-009) -----------
+
+def test_claude_enforce_fail_closed_sets_onfailure_block_on_pretooluse_only(tmp_path: Path) -> None:
+    from dark_arbor_tool_guard.hook import FAIL_CLOSED_HARNESSES, hook_config, install_snippet
+
+    assert FAIL_CLOSED_HARNESSES == frozenset({"claude"})
+
+    # Default enforce and shadow installs keep fail-open (no onFailure).
+    default_enforce = hook_config("claude", backend="api", mode="enforce")
+    pre_default = default_enforce["events"]["PreToolUse"][0]["hooks"][0]
+    assert "onFailure" not in pre_default
+    assert "async" not in pre_default
+
+    shadow_cfg = hook_config("claude", backend="api", mode="shadow")
+    pre_shadow = shadow_cfg["events"]["PreToolUse"][0]["hooks"][0]
+    assert pre_shadow.get("async") is True
+    assert "onFailure" not in pre_shadow
+
+    # Opt-in fail_closed emits onFailure: "block" on PreToolUse only, never SessionStart.
+    for backend in ("api", "local", "cascade"):
+        fc_cfg = hook_config("claude", backend=backend, mode="enforce", fail_closed=True)
+        pre_fc = fc_cfg["events"]["PreToolUse"][0]["hooks"][0]
+        banner_fc = fc_cfg["events"]["SessionStart"][0]["hooks"][0]
+        assert pre_fc["type"] == "command"
+        assert pre_fc["onFailure"] == "block"
+        assert "async" not in pre_fc
+        assert "onFailure" not in banner_fc
+
+    snip = install_snippet("claude", backend="api", mode="enforce", fail_closed=True)
+    assert snip["config"]["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"] == "block"
+
+    # Existing unrelated hooks and dry-run byte preservation.
+    settings_path = tmp_path / ".claude" / "settings.json"
+    settings_path.parent.mkdir(parents=True)
+    existing_raw = json.dumps(
+        {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo user-hook"}]}]}},
+        indent=2,
+    ) + "\n"
+    settings_path.write_text(existing_raw, encoding="utf-8")
+    install_harnesses(["claude"], backend="api", mode="enforce", fail_closed=True, home=tmp_path, dry_run=True)
+    assert settings_path.read_text(encoding="utf-8") == existing_raw
+
+    res = install_harnesses(["claude"], backend="api", mode="enforce", fail_closed=True, home=tmp_path)
+    assert res[0]["fail_closed"] is True
+    written = json.loads(settings_path.read_text())["hooks"]
+    assert written["PreToolUse"][0]["hooks"][0]["command"] == "echo user-hook"
+    assert written["PreToolUse"][1]["hooks"][0]["onFailure"] == "block"
+    assert "onFailure" not in written["SessionStart"][0]["hooks"][0]
+
+    # Uninstall removes our fail-closed handler while preserving unrelated user hooks.
+    uninstall_harnesses(["claude"], home=tmp_path)
+    after_un = json.loads(settings_path.read_text())["hooks"]
+    assert after_un["PreToolUse"] == [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo user-hook"}]}]
+    assert after_un["SessionStart"] == []
+
+    # Reinstalling default enforce removes onFailure.
+    install_harnesses(["claude"], backend="api", mode="enforce", fail_closed=True, home=tmp_path)
+    install_harnesses(["claude"], backend="api", mode="enforce", home=tmp_path)
+    written_enforce = json.loads(settings_path.read_text())["hooks"]
+    assert "onFailure" not in written_enforce["PreToolUse"][1]["hooks"][0]
+    assert "async" not in written_enforce["PreToolUse"][1]["hooks"][0]
+
+    # Switching back to shadow from fail-closed removes onFailure and restores async fail-open.
+    install_harnesses(["claude"], backend="api", mode="enforce", fail_closed=True, home=tmp_path)
+    install_harnesses(["claude"], backend="api", mode="shadow", home=tmp_path)
+    written_shadow = json.loads(settings_path.read_text())["hooks"]
+    assert written_shadow["PreToolUse"][1]["hooks"][0].get("async") is True
+    assert "onFailure" not in written_shadow["PreToolUse"][1]["hooks"][0]
+
+
+def test_fail_closed_refused_for_shadow_or_unsupported_harnesses(tmp_path: Path, monkeypatch) -> None:
+    from dark_arbor_tool_guard import cli as guard_cli
+    from dark_arbor_tool_guard.cli import main as cli_main
+    from dark_arbor_tool_guard.hook import hook_config
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    with pytest.raises(ValueError, match="enforce"):
+        hook_config("claude", backend="api", mode="shadow", fail_closed=True)
+    with pytest.raises(ValueError, match="both"):
+        hook_config("claude", backend="both", mode="enforce", fail_closed=True)
+    for other in ("codex", "gemini", "antigravity"):
+        with pytest.raises(ValueError, match="claude"):
+            hook_config(other, backend="api", mode="enforce", fail_closed=True)
+
+    # Reject invalid combinations before reading OR writing any config file (both orderings).
+    load_calls: list[Path] = []
+    orig_load = guard_cli._load
+    monkeypatch.setattr(guard_cli, "_load", lambda p: (load_calls.append(p), orig_load(p))[1])
+    for ordering in (["claude", "codex"], ["codex", "claude"]):
+        with pytest.raises(ValueError, match="claude"):
+            install_harnesses(ordering, backend="api", mode="enforce", fail_closed=True, home=tmp_path)
+    assert load_calls == []
+    assert not (tmp_path / ".claude" / "settings.json").exists()
+    assert not (tmp_path / ".codex" / "hooks.json").exists()
+
+    # CLI flags reject shadow, non-claude harnesses, backend=both, and abbreviated --fail-closed before any I/O.
+    for bad_argv in (
+        ["install", "--harness", "claude", "--mode", "shadow", "--fail-closed", "--dry-run"],
+        ["install", "--harness", "all", "--mode", "enforce", "--fail-closed", "--dry-run"],
+        ["install", "--harness", "codex", "--mode", "enforce", "--fail-closed", "--dry-run"],
+        ["install", "--harness", "claude", "--backend", "both", "--mode", "enforce", "--fail-closed", "--dry-run"],
+        ["install", "--harness", "claude", "--mode", "enforce", "--f", "--dry-run"],
+        ["install", "--harness", "claude", "--mode", "enforce", "--fail", "--dry-run"],
+        ["install", "--harness", "claude", "--mode", "enforce", "--fail-c", "--dry-run"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            cli_main(bad_argv)
+        assert exc.value.code == 2
+    assert load_calls == []
+
+    # Valid CLI dry-run and real persisted install work as expected.
+    assert cli_main(["install", "--harness", "claude", "--backend", "api", "--mode", "enforce", "--fail-closed", "--dry-run"]) == 0
+    assert not (tmp_path / ".claude" / "settings.json").exists()
+    assert cli_main(["install", "--harness", "claude", "--backend", "api", "--mode", "enforce", "--fail-closed"]) == 0
+    persisted = json.loads((tmp_path / ".claude" / "settings.json").read_text())["hooks"]
+    assert persisted["PreToolUse"][0]["hooks"][0]["onFailure"] == "block"
+    assert "onFailure" not in persisted["SessionStart"][0]["hooks"][0]
