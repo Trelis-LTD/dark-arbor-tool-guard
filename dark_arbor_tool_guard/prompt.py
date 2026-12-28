@@ -260,15 +260,17 @@ def _direct_user_non_principal_kind(item: dict[str, Any]) -> str | None:
 
     kind_l = str(item.get("kind") or "").strip().lower()
     origin_l = str(item.get("origin") or "").strip().lower()
+    top_type = item.get("type")
+    if isinstance(top_type, str) and top_type.strip().lower() in _UNTRUSTED_NESTED_TYPES:
+        saw_meta = True
     claims_user_or_principal = kind_l in ("", "user") or origin_l == "principal"
     if claims_user_or_principal:
         if "role" in item and item["role"] is not None:
             role_v = item["role"]
             if not isinstance(role_v, str) or role_v.strip().lower() not in ("", "user"):
                 saw_meta = True
-        if "type" in item and item["type"] is not None:
-            type_v = item["type"]
-            if not isinstance(type_v, str) or type_v.strip().lower() not in _ALLOWED_DIRECT_USER_TYPES:
+        if "type" in item and top_type is not None:
+            if not isinstance(top_type, str) or top_type.strip().lower() not in _ALLOWED_DIRECT_USER_TYPES:
                 saw_meta = True
 
     content = item.get("content")
@@ -302,9 +304,10 @@ def _direct_user_non_principal_kind(item: dict[str, Any]) -> str | None:
                     if nk in UNTRUSTED_CARRIER_KINDS or nk in _RESULT_KINDS:
                         saw_meta = True
                 if claims_user_or_principal:
-                    if "type" in node and node_type is not None:
-                        if not isinstance(node_type, str) or node_type.strip().lower() not in _ALLOWED_DIRECT_BLOCK_TYPES:
-                            saw_meta = True
+                    if not isinstance(node_type, str) or node_type.strip().lower() not in _ALLOWED_DIRECT_BLOCK_TYPES:
+                        saw_meta = True
+                    if not isinstance(node.get("text"), str):
+                        saw_meta = True
                     if "role" in node and node["role"] is not None:
                         br = node["role"]
                         if not isinstance(br, str) or br.strip().lower() not in ("", "user"):
@@ -320,6 +323,8 @@ def _direct_user_non_principal_kind(item: dict[str, Any]) -> str | None:
                 for child in node.values():
                     if isinstance(child, (list, dict)):
                         stack.append(child)
+            elif claims_user_or_principal and not isinstance(node, str):
+                saw_meta = True
 
     return "meta" if saw_meta else None
 

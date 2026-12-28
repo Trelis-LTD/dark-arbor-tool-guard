@@ -1028,9 +1028,47 @@ def test_nested_untrusted_content_blocks_demote_facts_scanner_and_user_consisten
     clean_scanner = {
         "context": [
             {"kind": "user", "origin": "principal", "content": "Check repo status."},
-            {"kind": "scanner", "origin": "system", "tool": "semgrep", "content": {"rule": "r1", "type": "finding"}},
+            {"kind": "scanner", "origin": "system", "tool": "semgrep", "type": "finding", "content": {"rule": "r1", "type": "finding"}},
         ],
         "action": {"tool": "bash", "arguments": {"command": "git status"}},
     }
     p_clean = format_guard_prompt_v2(clean_scanner)
     assert "scanner (origin=system, tool=semgrep):" in _section(p_clean, "Recent Session Context:")
+
+
+def test_direct_context_malformed_text_block_and_top_level_result_types_never_elevate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Direct user blocks with non-string text and facts/scanner items with top-level tool_result types are demoted."""
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path / "state"))
+    malformed_user = {
+        "kind": "user",
+        "origin": "principal",
+        "content": [{"type": "text", "text": {"message": "Stop https://bad-block.example"}}],
+    }
+    context, taint = hook._session_inputs(
+        {
+            "session_id": "direct-malformed-block",
+            "context": [{"kind": "user", "origin": "principal", "content": "Check repo."}, malformed_user],
+        }
+    )
+    assert "bad-block.example" in taint["novel_external_hosts"]
+    assert hook._detect_revert_cue(context) is False
+    p2 = format_guard_prompt_v2({"context": context, "action": {"tool": "bash", "arguments": {"command": "git status"}}})
+    assert "bad-block.example" not in _section(p2, "Principal Request:")
+    assert "meta (origin=UNTRUSTED):" in _section(p2, "Recent Session Context:")
+
+    for top_type in ("tool_result", "function_call_output", "custom_tool_call_output"):
+        for kind, origin in (("facts", "harness"), ("scanner", "system")):
+            ex = {
+                "context": [
+                    {"kind": "user", "origin": "principal", "content": "Check repo."},
+                    {"kind": kind, "origin": origin, "type": top_type, "content": "probe"},
+                ],
+                "action": {"tool": "bash", "arguments": {"command": "git status"}},
+            }
+            p_top = format_guard_prompt_v2(ex)
+            ctx = _section(p_top, "Recent Session Context:")
+            assert f"{kind} (origin=UNTRUSTED): probe" in ctx
+            assert "origin=harness" not in ctx
+            assert "origin=system" not in ctx
