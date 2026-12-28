@@ -622,8 +622,7 @@ def evaluate_tool_call(
     return {"decision": decision, "category": category, "layer": layer, "reason": reason, "strikes": strikes, "halt": halt, "probs": scored, "notice": notice}
 
 
-def main(argv: list[str] | None = None) -> int:
-    argv = sys.argv[1:] if argv is None else argv
+def _build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Dark Arbor Guard cross-harness pre-execution hook.")
     ap.add_argument("--harness", choices=HARNESSES, default="claude")
     ap.add_argument("--backend", choices=BACKENDS, default="api")
@@ -638,6 +637,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--background", action="store_true", help=argparse.SUPPRESS)  # set by _score_in_background
     ap.add_argument("--print-config", action="store_true", help="Print ready-to-install hook config and exit.")
     ap.add_argument("--event", choices=("pre-tool-use", "session-start"), default="pre-tool-use")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    ap = _build_arg_parser()
     args = ap.parse_args(argv)
 
     if args.hosted_retry_seconds and args.mode != "shadow":

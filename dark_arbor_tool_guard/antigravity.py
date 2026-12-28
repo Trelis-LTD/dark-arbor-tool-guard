@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import argparse
+import contextlib
+import io
 import json
 import plistlib
 import re
@@ -12,7 +15,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from dark_arbor_tool_guard.hook import ANTIGRAVITY_HOOK_NAME
+from dark_arbor_tool_guard.hook import ANTIGRAVITY_HOOK_NAME, _build_arg_parser
 
 MIN_ANTIGRAVITY_APP_VERSION = (2, 42, 0)
 MIN_ANTIGRAVITY_CLI_VERSION = (1, 6, 4)
@@ -145,7 +148,7 @@ def load_antigravity_config(path: Path) -> dict[str, Any]:
 
 
 def _is_antigravity_pre_tool_command(cmd: str, markers: tuple[str, ...]) -> bool:
-    """True only when `cmd` invokes our hook for Antigravity PreToolUse (never SessionStart or another harness)."""
+    """True only when `cmd` invokes our hook for Antigravity PreToolUse (parsed with hook.py's exact parser)."""
     if not any(m in cmd for m in markers):
         return False
     try:
@@ -155,32 +158,22 @@ def _is_antigravity_pre_tool_command(cmd: str, markers: tuple[str, ...]) -> bool
     marker_idx = next((idx for idx, tok in enumerate(tokens) if any(m in tok for m in markers)), -1)
     if marker_idx < 0:
         return False
-    hook_tokens = tokens[marker_idx + 1 :]
-    harness: str | None = None
-    event = "pre-tool-use"
-    i = 0
-    while i < len(hook_tokens):
-        tok = hook_tokens[i]
-        if tok == "--print-config":
+    if marker_idx > 0 and tokens[marker_idx - 1] == "-c":
+        # `_START` pops sys.argv[1] (package root) before invoking hook.main().
+        if marker_idx + 1 >= len(tokens):
             return False
-        if tok == "--harness":
-            if i + 1 >= len(hook_tokens):
-                return False
-            harness = hook_tokens[i + 1]
-            i += 2
-            continue
-        if tok.startswith("--harness="):
-            harness = tok.split("=", 1)[1]
-        elif tok == "--event":
-            if i + 1 >= len(hook_tokens):
-                return False
-            event = hook_tokens[i + 1]
-            i += 2
-            continue
-        elif tok.startswith("--event="):
-            event = tok.split("=", 1)[1]
-        i += 1
-    return harness == "antigravity" and event == "pre-tool-use"
+        hook_argv = tokens[marker_idx + 2 :]
+    else:
+        hook_argv = tokens[marker_idx + 1 :]
+    parser = _build_arg_parser()
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            args = parser.parse_args(hook_argv)
+    except (SystemExit, argparse.ArgumentError):
+        return False
+    if args.print_config or (args.hosted_retry_seconds and args.mode != "shadow"):
+        return False
+    return args.harness == "antigravity" and args.event == "pre-tool-use"
 
 
 def antigravity_pre_tool_commands(entry: dict[str, Any], markers: tuple[str, ...]) -> list[str]:

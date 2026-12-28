@@ -340,12 +340,15 @@ def test_antigravity_status_flags_old_command_missing_pretooluse_and_misplaced_s
     st_no_pre = guard_status(home=tmp_path)["harnesses"]["antigravity"]
     assert (st_no_pre["installed"], st_no_pre["mode"], st_no_pre["backend"], st_no_pre["reinstall_needed"]) == (False, None, None, True)
 
-    # 2b. SessionStart command or wrong-harness command pasted into PreToolUse must NOT report active guarding.
+    # 2b. SessionStart, wrong-harness, or abbreviated argparse flags under PreToolUse must NOT report active guarding.
     for bogus_cmd in (
         data[ANTIGRAVITY_HOOK_NAME]["SessionStart"][0]["command"],
         old_cmd.replace("--harness antigravity", "--harness claude"),
         old_cmd + " --event=session-start",
+        old_cmd + " --ev session-start",
         old_cmd + " --print-config",
+        old_cmd + " --print",
+        old_cmd + " --har codex",
     ):
         hooks_json.write_text(json.dumps({
             ANTIGRAVITY_HOOK_NAME: {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": bogus_cmd}]}]}
@@ -413,6 +416,37 @@ def test_install_and_uninstall_roll_back_earlier_files_on_write_error(tmp_path: 
         uninstall_harnesses(["claude", "antigravity"], home=tmp_path)
     assert claude.read_bytes() == claude_before
     assert agy_hooks.read_bytes() == agy_before
+
+    # Legacy Codex config.toml cleanup also participates in the atomic transaction and rolls back JSON files on failure.
+    codex_hooks = tmp_path / ".codex" / "hooks.json"
+    codex_toml = tmp_path / ".codex" / "config.toml"
+    codex_toml.parent.mkdir(parents=True, exist_ok=True)
+    codex_toml.write_text('model = "x"\n# dark-arbor-tool-guard\npre_tool_hook = "python -m guard.hook"\n')
+    orig_write_bytes = cli._write_bytes_atomic
+    monkeypatch.setattr(cli, "_save", orig_save)
+
+    def fail_on_codex_toml(path: Path, raw: bytes) -> None:
+        if path == codex_toml:
+            raise PermissionError("legacy toml write failed")
+        orig_write_bytes(path, raw)
+
+    monkeypatch.setattr(cli, "_write_bytes_atomic", fail_on_codex_toml)
+    with pytest.raises(PermissionError, match="legacy toml write failed"):
+        install_harnesses(["claude", "codex"], backend="api", mode="shadow", home=tmp_path)
+    assert claude.read_bytes() == claude_before
+    assert not codex_hooks.exists()
+
+    # Rollback failure itself is surfaced (never swallowed).
+    def fail_save_and_rollback(path: Path, raw: bytes) -> None:
+        if path == codex_toml:
+            raise PermissionError("toml failed")
+        if path == claude and claude.read_bytes() != claude_before:
+            raise OSError("rollback disk error")
+        orig_write_bytes(path, raw)
+
+    monkeypatch.setattr(cli, "_write_bytes_atomic", fail_save_and_rollback)
+    with pytest.raises(cli._RollbackError, match="rollback also failed"):
+        install_harnesses(["claude", "codex"], backend="api", mode="enforce", home=tmp_path)
 
 
 @pytest.mark.parametrize("harness,payload", [("codex", CODEX_CALL), ("antigravity", ANTIGRAVITY_CALL)])

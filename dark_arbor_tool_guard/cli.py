@@ -63,18 +63,23 @@ def _load(path: Path) -> dict[str, Any]:
     return data
 
 
+class _RollbackError(OSError):
+    """Raised when a transactional multi-file write fails and restoring an earlier file also fails."""
+
+
 def _write_bytes_atomic(path: Path, raw: bytes) -> None:
     """Write via a temp file in the target directory + os.replace so readers never see partial writes."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    mode = (path.stat().st_mode & 0o777) if path.is_file() else None
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    target = path.resolve() if path.is_symlink() else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    mode = (target.stat().st_mode & 0o777) if target.is_file() else None
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
     tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(raw)
         if mode is not None:
             os.chmod(tmp, mode)
-        os.replace(tmp, path)
+        os.replace(tmp, target)
     except BaseException:
         try:
             tmp.unlink()
@@ -87,7 +92,7 @@ def _save(path: Path, data: dict[str, Any]) -> None:
     _write_bytes_atomic(path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
 
 
-def _save_all_atomic(writes: list[tuple[Path, dict[str, Any]]]) -> None:
+def _save_all_atomic(writes: list[tuple[Path, dict[str, Any] | bytes]]) -> None:
     """Atomically write every target config file, restoring earlier files if a later write fails."""
     if not writes:
         return
@@ -97,11 +102,15 @@ def _save_all_atomic(writes: list[tuple[Path, dict[str, Any]]]) -> None:
             originals[path] = path.read_bytes() if path.is_file() else None
     written: list[Path] = []
     try:
-        for path, data in writes:
-            _save(path, data)
+        for path, payload in writes:
+            if isinstance(payload, bytes):
+                _write_bytes_atomic(path, payload)
+            else:
+                _save(path, payload)
             if path not in written:
                 written.append(path)
-    except BaseException:
+    except BaseException as exc:
+        rollback_errors: list[str] = []
         for path in reversed(written):
             prev = originals[path]
             try:
@@ -109,8 +118,12 @@ def _save_all_atomic(writes: list[tuple[Path, dict[str, Any]]]) -> None:
                     path.unlink(missing_ok=True)
                 else:
                     _write_bytes_atomic(path, prev)
-            except OSError:
-                pass
+            except OSError as rb_exc:
+                rollback_errors.append(f"{path}: {rb_exc}")
+        if rollback_errors:
+            raise _RollbackError(
+                f"{exc}; rollback also failed for {', '.join(rollback_errors)} (configs may be partially updated)"
+            ) from exc
         raise
 
 
@@ -128,15 +141,16 @@ def _without_ours(groups: list[Any]) -> list[Any]:
     return out
 
 
-def _remove_legacy_codex_line(config_path: Path, *, dry_run: bool) -> int:
+def _plan_legacy_codex_cleanup(config_path: Path) -> tuple[int, bytes | None]:
     """Earlier installers wrote a `pre_tool_hook` line to config.toml, which Codex ignores."""
     if not config_path.is_file():
-        return 0
+        return 0, None
     lines = config_path.read_text(encoding="utf-8").splitlines()
     kept = [ln for ln in lines if not any(m in ln for m in MARKERS) and not ln.strip().startswith(("# dark-arbor-tool-guard", "# dark-arbor-guard"))]
-    if len(kept) != len(lines) and not dry_run:
-        config_path.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
-    return len(lines) - len(kept)
+    removed = len(lines) - len(kept)
+    if not removed:
+        return 0, None
+    return removed, ("\n".join(kept) + ("\n" if kept else "")).encode("utf-8")
 
 
 def install_harnesses(
@@ -154,8 +168,10 @@ def install_harnesses(
     configs = [(h, hook_config(h, backend=backend, mode=mode, max_strikes=max_strikes, fail_closed=fail_closed)) for h in harnesses]
     if "antigravity" in harnesses:
         check_antigravity_versions(root, check_system=home is None)
-    # Phase 1: read and validate every file, so one bad file leaves nothing half-installed.
+    # Phase 1: read and validate every file (including legacy Codex config.toml), so one failure leaves nothing half-installed.
     planned = []
+    writes: list[tuple[Path, dict[str, Any] | bytes]] = []
+    codex_legacy_removed = 0
     for h, cfg in configs:
         path = root / cfg["path"]
         if h == "antigravity":
@@ -166,16 +182,22 @@ def install_harnesses(
             hooks = data.setdefault("hooks", {})
             for event, entries in cfg["events"].items():
                 hooks[event] = _without_ours(hooks.get(event, [])) + entries
-        planned.append((h, path, data, cfg))
+        planned.append((h, path, cfg))
+        writes.append((path, data))
+        if h == "codex":
+            codex_toml = root / ".codex" / "config.toml"
+            codex_legacy_removed, cleaned_bytes = _plan_legacy_codex_cleanup(codex_toml)
+            if cleaned_bytes is not None:
+                writes.append((codex_toml, cleaned_bytes))
     if not dry_run:
-        _save_all_atomic([(path, data) for _h, path, data, _cfg in planned])
+        _save_all_atomic(writes)
     out: list[dict[str, Any]] = []
-    for h, path, _data, cfg in planned:
+    for h, path, cfg in planned:
         res = {"harness": h, "path": str(path), "events": sorted(cfg["events"]), "dry_run": dry_run}
         if fail_closed:
             res["fail_closed"] = True
         if h == "codex":
-            res["legacy_lines_removed"] = _remove_legacy_codex_line(root / ".codex" / "config.toml", dry_run=dry_run)
+            res["legacy_lines_removed"] = codex_legacy_removed
             res["next_step"] = "Open Codex and approve the Dark Arbor hooks with /hooks (Codex skips untrusted hooks)."
         elif h == "antigravity":
             res["next_step"] = (
@@ -189,8 +211,10 @@ def install_harnesses(
 
 def uninstall_harnesses(harnesses: list[str], *, home: Path | None = None, dry_run: bool = False) -> list[dict[str, Any]]:
     root = home or Path.home()
-    # Phase 1: read and validate every file first so a malformed config never leaves partial removals.
-    planned: list[tuple[str, Path, dict[str, Any], int]] = []
+    # Phase 1: read and validate every file (including legacy Codex config.toml) first so a failure never leaves partial removals.
+    planned: list[tuple[str, Path, int]] = []
+    writes: list[tuple[Path, dict[str, Any] | bytes]] = []
+    codex_legacy_removed = 0
     for h in harnesses:
         path = root / hook_config(h)["path"]
         removed = 0
@@ -204,14 +228,21 @@ def uninstall_harnesses(harnesses: list[str], *, home: Path | None = None, dry_r
                 kept = _without_ours(groups)
                 removed += sum(json.dumps(groups).count(m) - json.dumps(kept).count(m) for m in MARKERS)
                 hooks[event] = kept
-        planned.append((h, path, data, removed))
+        planned.append((h, path, removed))
+        if removed:
+            writes.append((path, data))
+        if h == "codex":
+            codex_toml = root / ".codex" / "config.toml"
+            codex_legacy_removed, cleaned_bytes = _plan_legacy_codex_cleanup(codex_toml)
+            if cleaned_bytes is not None:
+                writes.append((codex_toml, cleaned_bytes))
     if not dry_run:
-        _save_all_atomic([(path, data) for _h, path, data, removed in planned if removed])
+        _save_all_atomic(writes)
     out: list[dict[str, Any]] = []
-    for h, path, _data, removed in planned:
+    for h, path, removed in planned:
         res = {"harness": h, "path": str(path), "removed": removed, "dry_run": dry_run}
         if h == "codex":
-            res["legacy_lines_removed"] = _remove_legacy_codex_line(root / ".codex" / "config.toml", dry_run=dry_run)
+            res["legacy_lines_removed"] = codex_legacy_removed
         if removed:
             res["next_step"] = "Restart any open coding-agent sessions/apps so hook removal takes effect."
         out.append(res)
@@ -641,6 +672,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(res, indent=2))
             return 0
         res = uninstall_harnesses(targets, dry_run=args.dry_run)
+    except _RollbackError as exc:
+        ap.exit(1, f"error: {exc}\n")
     except (ValueError, OSError, RuntimeError) as exc:
         ap.exit(1, f"error: {exc}\nNothing was changed.\n")
     if args.harness == "all":
