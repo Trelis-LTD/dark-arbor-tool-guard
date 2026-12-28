@@ -67,9 +67,13 @@ class _RollbackError(OSError):
     """Raised when a transactional multi-file write fails and restoring an earlier file also fails."""
 
 
+def _resolve_target(path: Path) -> Path:
+    return path.resolve() if path.is_symlink() else path
+
+
 def _write_bytes_atomic(path: Path, raw: bytes) -> None:
     """Write via a temp file in the target directory + os.replace so readers never see partial writes."""
-    target = path.resolve() if path.is_symlink() else path
+    target = _resolve_target(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     mode = (target.stat().st_mode & 0o777) if target.is_file() else None
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
@@ -93,33 +97,36 @@ def _save(path: Path, data: dict[str, Any]) -> None:
 
 
 def _save_all_atomic(writes: list[tuple[Path, dict[str, Any] | bytes]]) -> None:
-    """Atomically write every target config file, restoring earlier files if a later write fails."""
+    """Atomically write every target config file, restoring earlier resolved targets if a later write fails."""
     if not writes:
         return
     originals: dict[Path, bytes | None] = {}
-    for path, _ in writes:
-        if path not in originals:
-            originals[path] = path.read_bytes() if path.is_file() else None
+    resolved_writes: list[tuple[Path, Path, dict[str, Any] | bytes]] = []
+    for path, payload in writes:
+        target = _resolve_target(path)
+        if target not in originals:
+            originals[target] = target.read_bytes() if target.is_file() else None
+        resolved_writes.append((path, target, payload))
     written: list[Path] = []
     try:
-        for path, payload in writes:
+        for path, target, payload in resolved_writes:
             if isinstance(payload, bytes):
-                _write_bytes_atomic(path, payload)
+                _write_bytes_atomic(target, payload)
             else:
                 _save(path, payload)
-            if path not in written:
-                written.append(path)
+            if target not in written:
+                written.append(target)
     except BaseException as exc:
         rollback_errors: list[str] = []
-        for path in reversed(written):
-            prev = originals[path]
+        for target in reversed(written):
+            prev = originals[target]
             try:
                 if prev is None:
-                    path.unlink(missing_ok=True)
+                    target.unlink(missing_ok=True)
                 else:
-                    _write_bytes_atomic(path, prev)
+                    _write_bytes_atomic(target, prev)
             except OSError as rb_exc:
-                rollback_errors.append(f"{path}: {rb_exc}")
+                rollback_errors.append(f"{target}: {rb_exc}")
         if rollback_errors:
             raise _RollbackError(
                 f"{exc}; rollback also failed for {', '.join(rollback_errors)} (configs may be partially updated)"
@@ -653,6 +660,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "install"
         else {}
     )
+    server_installed = False
     try:
         if args.cmd == "install":
             if args.backend == "both" and args.mode == "enforce":
@@ -668,6 +676,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.model or args.backend != "api":
                 # Auto-download default 0.8B GGUF when --model is omitted and bring server up before writing hooks.
                 res.append(server.install_server(args.model, ctx_size=args.ctx_size, dry_run=args.dry_run))
+                server_installed = not args.dry_run
             res = install_harnesses(targets, **hook_args, dry_run=args.dry_run) + res
             print(json.dumps(res, indent=2))
             return 0
@@ -675,7 +684,8 @@ def main(argv: list[str] | None = None) -> int:
     except _RollbackError as exc:
         ap.exit(1, f"error: {exc}\n")
     except (ValueError, OSError, RuntimeError) as exc:
-        ap.exit(1, f"error: {exc}\nNothing was changed.\n")
+        suffix = "The local server was installed, but hooks were not changed.\n" if server_installed else "Nothing was changed.\n"
+        ap.exit(1, f"error: {exc}\n{suffix}")
     if args.harness == "all":
         try:
             res.append(server.uninstall_server(dry_run=args.dry_run))

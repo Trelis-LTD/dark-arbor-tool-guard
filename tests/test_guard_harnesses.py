@@ -448,6 +448,27 @@ def test_install_and_uninstall_roll_back_earlier_files_on_write_error(tmp_path: 
     with pytest.raises(cli._RollbackError, match="rollback also failed"):
         install_harnesses(["claude", "codex"], backend="api", mode="enforce", home=tmp_path)
 
+    # Dangling symlink: rollback removes the newly created target and preserves the original symlink.
+    sym_home = tmp_path / "sym_home"
+    sym_claude = sym_home / ".claude" / "settings.json"
+    sym_target = tmp_path / "dotfiles" / "claude_settings.json"
+    sym_claude.parent.mkdir(parents=True)
+    sym_claude.symlink_to(sym_target)
+    sym_agy = sym_home / ".gemini" / "config" / "hooks.json"
+
+    def fail_on_sym_agy(path: Path, data: dict) -> None:
+        if path == sym_agy:
+            raise OSError("second harness failed")
+        orig_save(path, data)
+
+    monkeypatch.setattr(cli, "_write_bytes_atomic", orig_write_bytes)
+    monkeypatch.setattr(cli, "_save", fail_on_sym_agy)
+    with pytest.raises(OSError, match="second harness failed"):
+        install_harnesses(["claude", "antigravity"], backend="api", mode="shadow", home=sym_home)
+    assert sym_claude.is_symlink() and sym_claude.readlink() == sym_target
+    assert not sym_target.exists()
+    assert not sym_agy.exists()
+
 
 @pytest.mark.parametrize("harness,payload", [("codex", CODEX_CALL), ("antigravity", ANTIGRAVITY_CALL)])
 def test_hook_end_to_end_per_harness(tmp_path: Path, harness, payload) -> None:
