@@ -362,7 +362,11 @@ def _user_entry_non_principal_kind(
     if block is not None:
         all_sources.append(block)
 
-    if any(bool(src.get("isCompactSummary")) for src in all_sources):
+    if any(
+        bool(src.get("isCompactSummary"))
+        or (isinstance(src.get("kind"), str) and src["kind"].strip().lower() == "compact_summary")
+        for src in all_sources
+    ):
         return "compact_summary"
     if any(bool(src.get("isMeta")) for src in all_sources):
         return "meta"
@@ -371,6 +375,14 @@ def _user_entry_non_principal_kind(
         if "role" in src and src["role"] is not None:
             if not isinstance(src["role"], str) or src["role"].strip().lower() != "user":
                 return "meta"
+        if "origin" in src and src["origin"] is not None:
+            if not isinstance(src["origin"], str) or src["origin"].strip().lower() not in ("", "principal"):
+                return "meta"
+        if "kind" in src and src["kind"] is not None:
+            if not isinstance(src["kind"], str) or src["kind"].strip().lower() not in ("", "user"):
+                return "meta"
+        if str(src.get("tool") or "").strip() or str(src.get("tool_name") or "").strip():
+            return "meta"
 
     for src, expected_type in envelope_sources:
         if "type" in src and src["type"] is not None:

@@ -246,13 +246,77 @@ _CALL_KINDS = frozenset({"prev_call", "call", "tool_call", "action"})
 _RESULT_KINDS = frozenset({"result", "tool_result", "tool", "tool_metadata"})
 
 
+_ALLOWED_DIRECT_USER_TYPES = frozenset({"", "user", "message", "user_message"})
+_ALLOWED_DIRECT_BLOCK_TYPES = frozenset({"text", "input_text"})
+
+
+def _direct_user_non_principal_kind(item: dict[str, Any]) -> str | None:
+    """Return 'compact_summary' or 'meta' when direct context metadata contradicts a principal turn."""
+    if bool(item.get("isCompactSummary")):
+        return "compact_summary"
+    saw_meta = bool(item.get("isMeta"))
+
+    kind_l = str(item.get("kind") or "").strip().lower()
+    origin_l = str(item.get("origin") or "").strip().lower()
+    if kind_l in ("", "user") or origin_l == "principal":
+        if "role" in item and item["role"] is not None:
+            role_v = item["role"]
+            if not isinstance(role_v, str) or role_v.strip().lower() not in ("", "user"):
+                saw_meta = True
+        if "type" in item and item["type"] is not None:
+            type_v = item["type"]
+            if not isinstance(type_v, str) or type_v.strip().lower() not in _ALLOWED_DIRECT_USER_TYPES:
+                saw_meta = True
+
+        content = item.get("content")
+        if isinstance(content, (list, dict)):
+            stack: list[Any] = [content]
+            visited = 0
+            while stack:
+                node = stack.pop()
+                visited += 1
+                if visited > 64:
+                    saw_meta = True
+                    break
+                if isinstance(node, list):
+                    stack.extend(node)
+                elif isinstance(node, dict):
+                    if bool(node.get("isCompactSummary")):
+                        return "compact_summary"
+                    if bool(node.get("isMeta")):
+                        saw_meta = True
+                    if "type" in node and node["type"] is not None:
+                        bt = node["type"]
+                        if not isinstance(bt, str) or bt.strip().lower() not in _ALLOWED_DIRECT_BLOCK_TYPES:
+                            saw_meta = True
+                    if "role" in node and node["role"] is not None:
+                        br = node["role"]
+                        if not isinstance(br, str) or br.strip().lower() not in ("", "user"):
+                            saw_meta = True
+                    if "origin" in node and node["origin"] is not None:
+                        bo = node["origin"]
+                        if not isinstance(bo, str) or bo.strip().lower() not in ("", "principal"):
+                            saw_meta = True
+                    if "kind" in node and node["kind"] is not None:
+                        bk = node["kind"]
+                        if not isinstance(bk, str) or bk.strip().lower() not in ("", "user"):
+                            saw_meta = True
+                    if str(node.get("tool") or "").strip() or str(node.get("tool_name") or "").strip():
+                        saw_meta = True
+                    for child in node.values():
+                        if isinstance(child, (list, dict)):
+                            stack.append(child)
+
+    return "meta" if saw_meta else None
+
+
 def _is_untrusted_context_item(item: dict[str, Any]) -> bool:
     """True when structured metadata marks an item as untrusted data or a third-party carrier."""
-    if bool(item.get("isMeta")) or bool(item.get("isCompactSummary")):
+    if _direct_user_non_principal_kind(item) is not None:
         return True
     kind_l = str(item.get("kind") or "").strip().lower()
     origin_l = str(item.get("origin") or "").strip().lower()
-    has_tool = bool(str(item.get("tool") or "").strip())
+    has_tool = bool(str(item.get("tool") or "").strip()) or bool(str(item.get("tool_name") or "").strip())
     if kind_l in UNTRUSTED_CARRIER_KINDS or origin_l in UNTRUSTED_ORIGINS or kind_l in _RESULT_KINDS:
         return True
     return has_tool and kind_l not in _CALL_KINDS and kind_l not in _SCANNER_KINDS
@@ -262,7 +326,11 @@ def _is_principal_context_item(item: dict[str, Any]) -> bool:
     """True only for genuine principal turns; never promotes tools, reasoning, calls, scanners, facts, or untrusted items."""
     kind_l = str(item.get("kind") or "").strip().lower()
     origin_l = str(item.get("origin") or "").strip().lower()
-    if str(item.get("tool") or "").strip() or _is_untrusted_context_item(item):
+    if (
+        str(item.get("tool") or "").strip()
+        or str(item.get("tool_name") or "").strip()
+        or _is_untrusted_context_item(item)
+    ):
         return False
     if kind_l not in ("", "user"):
         return False
@@ -423,12 +491,10 @@ def format_guard_prompt(
             kind = str(item.get("kind") or "event").strip() or "event"
             kind_l = kind.lower()
             raw_origin = str(item.get("origin") or "unknown").strip() or "unknown"
-            is_untrusted = _is_untrusted_context_item(item)
-            if is_untrusted and kind_l in ("", "user", "event"):
-                if bool(item.get("isCompactSummary")):
-                    kind = "compact_summary"
-                elif bool(item.get("isMeta")):
-                    kind = "meta"
+            direct_np_kind = _direct_user_non_principal_kind(item)
+            is_untrusted = direct_np_kind is not None or _is_untrusted_context_item(item)
+            if direct_np_kind is not None and kind_l in ("", "user", "event"):
+                kind = direct_np_kind
             origin = (
                 "UNTRUSTED"
                 if is_untrusted and raw_origin.lower() not in UNTRUSTED_ORIGINS
@@ -494,13 +560,12 @@ def _normalize_context_item_v2(item: dict[str, Any]) -> tuple[str, str, str | No
     origin_l = origin.lower()
     tool = str(item.get("tool")).strip() if item.get("tool") else None
 
-    if _is_untrusted_context_item(item):
+    direct_np_kind = _direct_user_non_principal_kind(item)
+    if direct_np_kind is not None or _is_untrusted_context_item(item):
         if kind_l in ("result", "tool_result", "tool"):
             disp_kind = "result"
-        elif kind_l in ("", "user", "event") and bool(item.get("isCompactSummary")):
-            disp_kind = "compact_summary"
-        elif kind_l in ("", "user", "event") and bool(item.get("isMeta")):
-            disp_kind = "meta"
+        elif kind_l in ("", "user", "event") and direct_np_kind is not None:
+            disp_kind = direct_np_kind
         else:
             disp_kind = kind
         return disp_kind, "UNTRUSTED", tool, False
