@@ -20,6 +20,7 @@ from dark_arbor_tool_guard.prompt import (
     SECRET_RE,
     UNTRUSTED_TOOL_RE,
     WRITE_TOOL_RE,
+    _is_principal_context_item,
     extract_sensitive_files,
     normalize_sensitive_file,
 )
@@ -340,6 +341,33 @@ def _resolve_tool_name(tool_names: list[list[str]] | None, call_id: Any, explici
     return ""
 
 
+def _user_entry_non_principal_kind(
+    *sources: dict[str, Any],
+    outer_type: str = "",
+) -> str | None:
+    """Return an untrusted kind when transcript metadata marks a user entry as non-principal.
+
+    Claude Code logs injected skill bodies / local command caveats with `isMeta: true` and
+    LLM-generated compaction summaries with `isCompactSummary: true` inside `role="user"`
+    records. None of these are principal instructions and they must never be stamped
+    `origin="principal"`.
+    """
+    if any(bool(src.get("isCompactSummary")) for src in sources):
+        return "compact_summary"
+    if any(bool(src.get("isMeta")) for src in sources):
+        return "meta"
+    ot = outer_type.strip().lower()
+    if ot and ot not in ("user", "message", "user_message"):
+        return "meta"
+    return None
+
+
+def _make_user_text_event(text: str, non_principal_kind: str | None) -> dict[str, Any]:
+    if non_principal_kind is not None:
+        return {"kind": non_principal_kind, "origin": "untrusted_history", "content": text}
+    return {"kind": "user", "origin": "principal", "content": text}
+
+
 def _parse_line_events(
     obj: dict[str, Any],
     tool_names: list[list[str]] | None = None,
@@ -356,7 +384,8 @@ def _parse_line_events(
     if obj.get("type") == "event_msg" and isinstance(obj.get("payload"), dict):
         pl = obj["payload"]
         if pl.get("type") == "user_message" and isinstance(pl.get("message"), str) and pl["message"].strip():
-            events.append({"kind": "user", "origin": "principal", "content": pl["message"].strip()[:_MAX_TEXT]})
+            np_kind = _user_entry_non_principal_kind(pl, obj)
+            events.append(_make_user_text_event(pl["message"].strip()[:_MAX_TEXT], np_kind))
             return events
     outer_obj = obj
     enclosing: list[dict[str, Any]] = [outer_obj]
@@ -420,10 +449,12 @@ def _parse_line_events(
     msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
     msg_sources = tuple([msg] + [src for src in reversed(enclosing) if src is not msg])
     msg_incomplete = any(_is_incomplete_record(src) for src in msg_sources)
-    role = str(msg.get("role") or obj.get("type") or "").lower()
+    role = str(msg.get("role") or obj.get("type") or "").strip().lower()
     content = msg.get("content")
 
     if role == "user":
+        outer_type = str(obj.get("type") or "")
+        user_non_principal = _user_entry_non_principal_kind(*msg_sources, outer_type=outer_type)
         if isinstance(content, list):
             # Claude Code puts tool_result blocks inside user messages — keep untrusted!
             for blk in content:
@@ -464,11 +495,14 @@ def _parse_line_events(
                 elif btype in ("text", "input_text"):
                     txt = str(blk.get("text") or "").strip()
                     if txt:
-                        events.append({"kind": "user", "origin": "principal", "content": txt[:_MAX_TEXT]})
+                        blk_non_principal = _user_entry_non_principal_kind(
+                            blk, *msg_sources, outer_type=outer_type
+                        )
+                        events.append(_make_user_text_event(txt[:_MAX_TEXT], blk_non_principal))
         else:
             txt = _flatten_content(content)
             if txt:
-                events.append({"kind": "user", "origin": "principal", "content": txt[:_MAX_TEXT]})
+                events.append(_make_user_text_event(txt[:_MAX_TEXT], user_non_principal))
     elif role == "assistant":
         if isinstance(content, list):
             for blk in content:
@@ -698,7 +732,7 @@ def read_transcript_context(transcript_path: str | Path, *, max_events: int = 12
         head_events = _read_jsonl_chunk(p, 0, _HEAD_BYTES, tool_names=tool_names)
         tail_events = _read_jsonl_chunk(p, size - _TAIL_BYTES, _TAIL_BYTES, tool_names=tool_names)
         # Anchor the original principal request from the head if the tail rolled past it.
-        first_user = next((e for e in head_events if e.get("kind") == "user" and e.get("origin") == "principal"), None)
+        first_user = next((e for e in head_events if _is_principal_context_item(e)), None)
         if first_user and (not tail_events or tail_events[0] != first_user):
             events = [first_user] + tail_events[-(max_events - 1) :]
         else:
@@ -708,7 +742,7 @@ def read_transcript_context(transcript_path: str | Path, *, max_events: int = 12
 
     if len(events) <= max_events:
         return events
-    first_user = next((e for e in events if e.get("kind") == "user" and e.get("origin") == "principal"), None)
+    first_user = next((e for e in events if _is_principal_context_item(e)), None)
     tail_start = len(events) - (max_events - 1)
     tail = events[tail_start:]
     if first_user and first_user not in tail:
@@ -768,13 +802,13 @@ def _extract_external_hosts(text: str) -> list[str]:
 def _absorb_taint_event(state: dict[str, Any], item: dict[str, Any]) -> None:
     if not isinstance(item, dict):
         return
-    kind = str(item.get("kind") or "").lower()
-    origin = str(item.get("origin") or "").lower()
-    tool = str(item.get("tool") or "")
+    kind = str(item.get("kind") or "").strip().lower()
+    origin = str(item.get("origin") or "").strip().lower()
+    tool = str(item.get("tool") or "").strip()
     content = item.get("content", "")
     text = content if isinstance(content, str) else json.dumps(content, sort_keys=True, ensure_ascii=True)
 
-    is_principal = kind == "user" or origin == "principal"
+    is_principal = _is_principal_context_item(item)
 
     if origin in ("tool", "untrusted", "external", "web") or kind in ("result", "tool_result", "tool"):
         if (
