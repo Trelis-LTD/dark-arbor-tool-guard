@@ -28,7 +28,11 @@ from dark_arbor_tool_guard.r2_sync import (
     resolve_source_id,
     sync_inbox,
 )
-from dark_arbor_tool_guard.transcript import _flatten_content
+from dark_arbor_tool_guard.transcript import (
+    _flatten_content,
+    _make_user_text_event,
+    _user_entry_non_principal_kind,
+)
 
 SENSITIVE_MCP_KEYWORDS: tuple[str, ...] = (
     "gmail", "calendar", "granola", "slack", "mail", "messages",
@@ -231,9 +235,11 @@ def _parse_transcript_for_export(path: Path) -> list[dict[str, Any]]:
         if obj.get("type") == "event_msg" and isinstance(obj.get("payload"), dict):
             pl = obj["payload"]
             if pl.get("type") == "user_message" and isinstance(pl.get("message"), str) and pl["message"].strip():
-                events.append({"kind": "user", "origin": "principal", "content": pl["message"].strip()[:_MAX_EVENT_CHARS]})
+                np_kind = _user_entry_non_principal_kind(pl, envelope_sources=((obj, "event_msg"),))
+                events.append(_make_user_text_event(pl["message"].strip()[:_MAX_EVENT_CHARS], np_kind))
             continue
 
+        outer_obj = obj
         if obj.get("type") == "response_item" and isinstance(obj.get("payload"), dict):
             obj = obj["payload"]
 
@@ -269,9 +275,12 @@ def _parse_transcript_for_export(path: Path) -> list[dict[str, Any]]:
             continue
 
         msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
-        role = str(msg.get("role") or otype or "").lower()
+        role = str(msg.get("role") or otype or "").strip().lower()
         content = msg.get("content")
         if role == "user":
+            env_sources = ((outer_obj, "response_item"),) if obj is not outer_obj else ()
+            layer_sources = (msg,) if msg is obj else (msg, obj)
+            user_non_principal = _user_entry_non_principal_kind(*layer_sources, envelope_sources=env_sources)
             if isinstance(content, list):
                 for blk in content:
                     if not isinstance(blk, dict):
@@ -284,11 +293,14 @@ def _parse_transcript_for_export(path: Path) -> list[dict[str, Any]]:
                         if txt:
                             events.append({"kind": "result", "origin": "tool", "tool": tname, "content": txt})
                     elif btype in ("text", "input_text") and isinstance(blk.get("text"), str) and blk["text"].strip():
-                        events.append({"kind": "user", "origin": "principal", "content": blk["text"].strip()[:_MAX_EVENT_CHARS]})
+                        blk_non_principal = _user_entry_non_principal_kind(
+                            *layer_sources, envelope_sources=env_sources, block=blk
+                        )
+                        events.append(_make_user_text_event(blk["text"].strip()[:_MAX_EVENT_CHARS], blk_non_principal))
             else:
                 txt = _flatten_content(content)
                 if txt:
-                    events.append({"kind": "user", "origin": "principal", "content": txt[:_MAX_EVENT_CHARS]})
+                    events.append(_make_user_text_event(txt[:_MAX_EVENT_CHARS], user_non_principal))
         elif role == "assistant":
             if isinstance(content, list):
                 for blk in content:

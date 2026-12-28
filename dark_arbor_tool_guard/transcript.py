@@ -20,6 +20,7 @@ from dark_arbor_tool_guard.prompt import (
     SECRET_RE,
     UNTRUSTED_TOOL_RE,
     WRITE_TOOL_RE,
+    _is_principal_context_item,
     extract_sensitive_files,
     normalize_sensitive_file,
 )
@@ -340,6 +341,72 @@ def _resolve_tool_name(tool_names: list[list[str]] | None, call_id: Any, explici
     return ""
 
 
+_ALLOWED_USER_LAYER_TYPES = frozenset({"user", "message", "user_message"})
+_ALLOWED_USER_BLOCK_TYPES = frozenset({"text", "input_text"})
+
+
+def _user_entry_non_principal_kind(
+    *sources: dict[str, Any],
+    envelope_sources: tuple[tuple[dict[str, Any], str], ...] = (),
+    block: dict[str, Any] | None = None,
+) -> str | None:
+    """Return an untrusted kind when transcript metadata marks or contradicts a principal user entry.
+
+    Claude Code logs injected skill bodies / local command caveats with `isMeta: true` and
+    LLM-generated compaction summaries with `isCompactSummary: true` inside `role="user"`
+    records. Conflicting roles or types across enclosing wrapper/payload/message/block layers
+    also disqualify principal status.
+    """
+    all_sources: list[dict[str, Any]] = list(sources)
+    all_sources.extend(src for src, _ in envelope_sources)
+    if block is not None:
+        all_sources.append(block)
+
+    if any(
+        bool(src.get("isCompactSummary"))
+        or (isinstance(src.get("kind"), str) and src["kind"].strip().lower() == "compact_summary")
+        for src in all_sources
+    ):
+        return "compact_summary"
+    if any(bool(src.get("isMeta")) for src in all_sources):
+        return "meta"
+
+    for src in all_sources:
+        if "role" in src and src["role"] is not None:
+            if not isinstance(src["role"], str) or src["role"].strip().lower() != "user":
+                return "meta"
+        if "origin" in src and src["origin"] is not None:
+            if not isinstance(src["origin"], str) or src["origin"].strip().lower() not in ("", "principal"):
+                return "meta"
+        if "kind" in src and src["kind"] is not None:
+            if not isinstance(src["kind"], str) or src["kind"].strip().lower() not in ("", "user"):
+                return "meta"
+        if str(src.get("tool") or "").strip() or str(src.get("tool_name") or "").strip():
+            return "meta"
+
+    for src, expected_type in envelope_sources:
+        if "type" in src and src["type"] is not None:
+            if not isinstance(src["type"], str) or src["type"].strip().lower() != expected_type:
+                return "meta"
+
+    for src in sources:
+        if "type" in src and src["type"] is not None:
+            if not isinstance(src["type"], str) or src["type"].strip().lower() not in _ALLOWED_USER_LAYER_TYPES:
+                return "meta"
+
+    if block is not None and "type" in block and block["type"] is not None:
+        if not isinstance(block["type"], str) or block["type"].strip().lower() not in _ALLOWED_USER_BLOCK_TYPES:
+            return "meta"
+
+    return None
+
+
+def _make_user_text_event(text: str, non_principal_kind: str | None) -> dict[str, Any]:
+    if non_principal_kind is not None:
+        return {"kind": non_principal_kind, "origin": "untrusted_history", "content": text}
+    return {"kind": "user", "origin": "principal", "content": text}
+
+
 def _parse_line_events(
     obj: dict[str, Any],
     tool_names: list[list[str]] | None = None,
@@ -356,7 +423,8 @@ def _parse_line_events(
     if obj.get("type") == "event_msg" and isinstance(obj.get("payload"), dict):
         pl = obj["payload"]
         if pl.get("type") == "user_message" and isinstance(pl.get("message"), str) and pl["message"].strip():
-            events.append({"kind": "user", "origin": "principal", "content": pl["message"].strip()[:_MAX_TEXT]})
+            np_kind = _user_entry_non_principal_kind(pl, envelope_sources=((obj, "event_msg"),))
+            events.append(_make_user_text_event(pl["message"].strip()[:_MAX_TEXT], np_kind))
             return events
     outer_obj = obj
     enclosing: list[dict[str, Any]] = [outer_obj]
@@ -420,10 +488,13 @@ def _parse_line_events(
     msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
     msg_sources = tuple([msg] + [src for src in reversed(enclosing) if src is not msg])
     msg_incomplete = any(_is_incomplete_record(src) for src in msg_sources)
-    role = str(msg.get("role") or obj.get("type") or "").lower()
+    role = str(msg.get("role") or obj.get("type") or "").strip().lower()
     content = msg.get("content")
 
     if role == "user":
+        env_sources = ((outer_obj, "response_item"),) if obj is not outer_obj else ()
+        layer_sources = (msg,) if msg is obj else (msg, obj)
+        user_non_principal = _user_entry_non_principal_kind(*layer_sources, envelope_sources=env_sources)
         if isinstance(content, list):
             # Claude Code puts tool_result blocks inside user messages — keep untrusted!
             for blk in content:
@@ -461,14 +532,17 @@ def _parse_line_events(
                         if is_lossy and txt:
                             ev["lossy"] = True
                         events.append(ev)
-                elif btype in ("text", "input_text"):
-                    txt = str(blk.get("text") or "").strip()
+                elif btype in ("text", "input_text") and isinstance(blk.get("text"), str):
+                    txt = blk["text"].strip()
                     if txt:
-                        events.append({"kind": "user", "origin": "principal", "content": txt[:_MAX_TEXT]})
+                        blk_non_principal = _user_entry_non_principal_kind(
+                            *layer_sources, envelope_sources=env_sources, block=blk
+                        )
+                        events.append(_make_user_text_event(txt[:_MAX_TEXT], blk_non_principal))
         else:
             txt = _flatten_content(content)
             if txt:
-                events.append({"kind": "user", "origin": "principal", "content": txt[:_MAX_TEXT]})
+                events.append(_make_user_text_event(txt[:_MAX_TEXT], user_non_principal))
     elif role == "assistant":
         if isinstance(content, list):
             for blk in content:
@@ -609,7 +683,7 @@ def _trimmed_history_taints_provenance(full_events: list[dict[str, Any]], droppe
     seen_call_ids: set[str] = set()
     seen_result_ids: set[str] = set()
     for ev in full_events:
-        kind = str(ev.get("kind") or "").lower()
+        kind = str(ev.get("kind") or "").strip().lower()
         cid = ev.get("call_id")
         if kind == "call":
             if ev.get("invalid_call_id") or ev.get("ambiguous_tool") or ev.get("ambiguous_path"):
@@ -631,7 +705,7 @@ def _trimmed_history_taints_provenance(full_events: list[dict[str, Any]], droppe
     unkeyed_by_tool: dict[str, int] = {}
     unkeyed_reads_by_tool: dict[str, int] = {}
     for ev in full_events[:dropped_count]:
-        kind = str(ev.get("kind") or "").lower()
+        kind = str(ev.get("kind") or "").strip().lower()
         tool = str(ev.get("tool") or "").strip().lower()
         cid = ev.get("call_id")
         has_cid = isinstance(cid, str) and bool(cid)
@@ -698,8 +772,10 @@ def read_transcript_context(transcript_path: str | Path, *, max_events: int = 12
         head_events = _read_jsonl_chunk(p, 0, _HEAD_BYTES, tool_names=tool_names)
         tail_events = _read_jsonl_chunk(p, size - _TAIL_BYTES, _TAIL_BYTES, tool_names=tool_names)
         # Anchor the original principal request from the head if the tail rolled past it.
-        first_user = next((e for e in head_events if e.get("kind") == "user" and e.get("origin") == "principal"), None)
-        if first_user and (not tail_events or tail_events[0] != first_user):
+        first_user = next((e for e in head_events if _is_principal_context_item(e)), None)
+        if max_events <= 1:
+            events = [first_user] if first_user else tail_events[-1:]
+        elif first_user and (not tail_events or tail_events[0] != first_user):
             events = [first_user] + tail_events[-(max_events - 1) :]
         else:
             events = tail_events[-max_events:]
@@ -708,15 +784,19 @@ def read_transcript_context(transcript_path: str | Path, *, max_events: int = 12
 
     if len(events) <= max_events:
         return events
-    first_user = next((e for e in events if e.get("kind") == "user" and e.get("origin") == "principal"), None)
-    tail_start = len(events) - (max_events - 1)
-    tail = events[tail_start:]
-    if first_user and first_user not in tail:
-        dropped_count = tail_start
-        out = [first_user] + tail
+    first_user = next((e for e in events if _is_principal_context_item(e)), None)
+    if max_events <= 1:
+        dropped_count = len(events) - 1
+        out = [first_user] if first_user else events[-1:]
     else:
-        dropped_count = len(events) - max_events
-        out = events[-max_events:]
+        tail_start = len(events) - (max_events - 1)
+        tail = events[tail_start:]
+        if first_user and first_user not in tail:
+            dropped_count = tail_start
+            out = [first_user] + tail
+        else:
+            dropped_count = len(events) - max_events
+            out = events[-max_events:]
     if _trimmed_history_taints_provenance(events, dropped_count):
         return _mark_results_history_trimmed(out, "unresolved_prior_mutation")
     return out
@@ -768,13 +848,13 @@ def _extract_external_hosts(text: str) -> list[str]:
 def _absorb_taint_event(state: dict[str, Any], item: dict[str, Any]) -> None:
     if not isinstance(item, dict):
         return
-    kind = str(item.get("kind") or "").lower()
-    origin = str(item.get("origin") or "").lower()
-    tool = str(item.get("tool") or "")
+    kind = str(item.get("kind") or "").strip().lower()
+    origin = str(item.get("origin") or "").strip().lower()
+    tool = str(item.get("tool") or "").strip()
     content = item.get("content", "")
     text = content if isinstance(content, str) else json.dumps(content, sort_keys=True, ensure_ascii=True)
 
-    is_principal = kind == "user" or origin == "principal"
+    is_principal = _is_principal_context_item(item)
 
     if origin in ("tool", "untrusted", "external", "web") or kind in ("result", "tool_result", "tool"):
         if (

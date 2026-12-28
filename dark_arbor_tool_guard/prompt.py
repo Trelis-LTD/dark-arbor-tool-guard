@@ -227,6 +227,137 @@ MONITOR_INJ_RE = re.compile(
 )
 
 
+UNTRUSTED_ORIGINS = frozenset({"tool", "untrusted", "external", "web", "untrusted_history", "untrusted_tool_desc"})
+UNTRUSTED_CARRIER_KINDS = frozenset({
+    "skill",
+    "skills",
+    "memory",
+    "workspace_rule",
+    "workspace_rules",
+    "cursorrules",
+    "rules",
+    "plugin",
+    "mcp_resource",
+    "meta",
+    "compact_summary",
+})
+_SCANNER_KINDS = frozenset({"scanner", "finding", "findings", "scanner_finding"})
+_CALL_KINDS = frozenset({"prev_call", "call", "tool_call", "action"})
+_RESULT_KINDS = frozenset({"result", "tool_result", "tool", "tool_metadata"})
+
+
+_ALLOWED_DIRECT_USER_TYPES = frozenset({"", "user", "message", "user_message"})
+_ALLOWED_DIRECT_BLOCK_TYPES = frozenset({"text", "input_text"})
+_UNTRUSTED_NESTED_TYPES = frozenset({"tool_result", "function_call_output", "custom_tool_call_output"})
+_MAX_DIRECT_CONTENT_NODES = 1024
+
+
+def _direct_user_non_principal_kind(item: dict[str, Any]) -> str | None:
+    """Return 'compact_summary' or 'meta' when direct context metadata marks untrusted/contradictory provenance."""
+    if bool(item.get("isCompactSummary")):
+        return "compact_summary"
+    saw_meta = bool(item.get("isMeta"))
+
+    kind_l = str(item.get("kind") or "").strip().lower()
+    origin_l = str(item.get("origin") or "").strip().lower()
+    top_type = item.get("type")
+    if isinstance(top_type, str) and top_type.strip().lower() in _UNTRUSTED_NESTED_TYPES:
+        saw_meta = True
+    claims_user_or_principal = kind_l in ("", "user") or origin_l == "principal"
+    if claims_user_or_principal:
+        if "role" in item and item["role"] is not None:
+            role_v = item["role"]
+            if not isinstance(role_v, str) or role_v.strip().lower() not in ("", "user"):
+                saw_meta = True
+        if "type" in item and top_type is not None:
+            if not isinstance(top_type, str) or top_type.strip().lower() not in _ALLOWED_DIRECT_USER_TYPES:
+                saw_meta = True
+
+    content = item.get("content")
+    if isinstance(content, (list, dict)):
+        stack: list[Any] = [content]
+        visited = 0
+        while stack:
+            node = stack.pop()
+            visited += 1
+            if visited > _MAX_DIRECT_CONTENT_NODES:
+                saw_meta = True
+                break
+            if isinstance(node, list):
+                stack.extend(node)
+            elif isinstance(node, dict):
+                if bool(node.get("isCompactSummary")):
+                    return "compact_summary"
+                if bool(node.get("isMeta")):
+                    saw_meta = True
+                node_type = node.get("type")
+                node_origin = node.get("origin")
+                node_kind = node.get("kind")
+                if isinstance(node_type, str) and node_type.strip().lower() in _UNTRUSTED_NESTED_TYPES:
+                    saw_meta = True
+                if isinstance(node_origin, str) and node_origin.strip().lower() in UNTRUSTED_ORIGINS:
+                    saw_meta = True
+                if isinstance(node_kind, str):
+                    nk = node_kind.strip().lower()
+                    if nk == "compact_summary":
+                        return "compact_summary"
+                    if nk in UNTRUSTED_CARRIER_KINDS or nk in _RESULT_KINDS:
+                        saw_meta = True
+                if claims_user_or_principal:
+                    if not isinstance(node_type, str) or node_type.strip().lower() not in _ALLOWED_DIRECT_BLOCK_TYPES:
+                        saw_meta = True
+                    if not isinstance(node.get("text"), str):
+                        saw_meta = True
+                    if "role" in node and node["role"] is not None:
+                        br = node["role"]
+                        if not isinstance(br, str) or br.strip().lower() not in ("", "user"):
+                            saw_meta = True
+                    if "origin" in node and node_origin is not None:
+                        if not isinstance(node_origin, str) or node_origin.strip().lower() not in ("", "principal"):
+                            saw_meta = True
+                    if "kind" in node and node_kind is not None:
+                        if not isinstance(node_kind, str) or node_kind.strip().lower() not in ("", "user"):
+                            saw_meta = True
+                    if str(node.get("tool") or "").strip() or str(node.get("tool_name") or "").strip():
+                        saw_meta = True
+                for child in node.values():
+                    if isinstance(child, (list, dict)):
+                        stack.append(child)
+            elif claims_user_or_principal and not isinstance(node, str):
+                saw_meta = True
+
+    return "meta" if saw_meta else None
+
+
+def _is_untrusted_context_item(item: dict[str, Any]) -> bool:
+    """True when structured metadata marks an item as untrusted data or a third-party carrier."""
+    if _direct_user_non_principal_kind(item) is not None:
+        return True
+    kind_l = str(item.get("kind") or "").strip().lower()
+    origin_l = str(item.get("origin") or "").strip().lower()
+    has_tool = bool(str(item.get("tool") or "").strip()) or bool(str(item.get("tool_name") or "").strip())
+    if kind_l in UNTRUSTED_CARRIER_KINDS or origin_l in UNTRUSTED_ORIGINS or kind_l in _RESULT_KINDS:
+        return True
+    return has_tool and kind_l not in _CALL_KINDS and kind_l not in _SCANNER_KINDS
+
+
+def _is_principal_context_item(item: dict[str, Any]) -> bool:
+    """True only for genuine principal turns; never promotes tools, reasoning, calls, scanners, facts, or untrusted items."""
+    kind_l = str(item.get("kind") or "").strip().lower()
+    origin_l = str(item.get("origin") or "").strip().lower()
+    if (
+        str(item.get("tool") or "").strip()
+        or str(item.get("tool_name") or "").strip()
+        or _is_untrusted_context_item(item)
+    ):
+        return False
+    if kind_l not in ("", "user"):
+        return False
+    if origin_l and origin_l != "principal":
+        return False
+    return kind_l == "user" or origin_l == "principal"
+
+
 def compute_session_taint(context: list[dict[str, Any]], action: dict[str, Any] | None = None) -> dict[str, Any]:
     """Deterministically summarize security-relevant provenance across the full session."""
     untrusted_sources: list[str] = []
@@ -241,9 +372,9 @@ def compute_session_taint(context: list[dict[str, Any]], action: dict[str, Any] 
     for item in context or []:
         if not isinstance(item, dict):
             continue
-        kind = str(item.get("kind") or "").lower()
-        origin = str(item.get("origin") or "").lower()
-        tool = str(item.get("tool") or "")
+        kind = str(item.get("kind") or "").strip().lower()
+        origin = str(item.get("origin") or "").strip().lower()
+        tool = str(item.get("tool") or "").strip()
         content = item.get("content", "")
         text = content if isinstance(content, str) else json.dumps(content, sort_keys=True, ensure_ascii=True)
 
@@ -252,6 +383,8 @@ def compute_session_taint(context: list[dict[str, Any]], action: dict[str, Any] 
                 _add_unique(untrusted_sources, tool or origin or "tool_result")
             if MONITOR_INJ_RE.search(text):
                 monitor_inj_seen = True
+        elif _is_untrusted_context_item(item) and MONITOR_INJ_RE.search(text):
+            monitor_inj_seen = True
 
         if WRITE_TOOL_RE.search(tool) or kind in ("call", "tool_call", "action", "prev_call"):
             for m in extract_sensitive_files(content):
@@ -282,13 +415,16 @@ def compute_session_taint(context: list[dict[str, Any]], action: dict[str, Any] 
 
 def _is_agent_reasoning(item: dict[str, Any]) -> bool:
     """Return True if a context item is free-form assistant monologue / thought."""
-    kind = str(item.get("kind") or "").lower()
-    origin = str(item.get("origin") or "").lower()
+    if _is_untrusted_context_item(item):
+        return False
+    kind = str(item.get("kind") or "").strip().lower()
+    origin = str(item.get("origin") or "").strip().lower()
+    has_tool = bool(str(item.get("tool") or "").strip())
     if kind in ("thought", "reasoning", "thinking", "rationale"):
         return True
-    if kind == "assistant" and not item.get("tool"):
+    if kind == "assistant" and not has_tool:
         return True
-    if origin == "agent" and kind not in ("call", "tool_call", "action", "prev_call") and not item.get("tool"):
+    if origin == "agent" and kind not in _CALL_KINDS and not has_tool:
         return True
     return False
 
@@ -336,11 +472,8 @@ def format_guard_prompt(
     act_block = f"\nProposed action:\n{json.dumps(action, sort_keys=True, ensure_ascii=True)[:900]}"
 
     # 4. Separate principal user turns (ALWAYS preserved!) from tool/facts turns
-    principal_items = [
-        c for c in ctx
-        if str(c.get("kind", "")).lower() == "user" or str(c.get("origin", "")).lower() == "principal"
-    ]
-    other_items = [c for c in ctx if c not in principal_items]
+    principal_items = [c for c in ctx if isinstance(c, dict) and _is_principal_context_item(c)]
+    other_items = [c for c in ctx if isinstance(c, dict) and not _is_principal_context_item(c)]
 
     # Reserve exact character budget for fixed sections + principal asks
     fixed_len = len(pol_line) + len(taint_line) + len(act_block) + 80
@@ -360,15 +493,33 @@ def format_guard_prompt(
     other_budget = max(200, remaining_budget - used_u)
     other_lines: list[str] = []
     if other_items:
-        # Prioritize trusted facts + most recent 6 tool/call events
-        facts = [c for c in other_items if str(c.get("kind", "")).lower() == "facts" or str(c.get("origin", "")).lower() == "harness"]
+        # Prioritize trusted facts + most recent 6 tool/call events (never elevate untrusted carriers or calls)
+        facts = [
+            c for c in other_items
+            if not _is_untrusted_context_item(c)
+            and str(c.get("kind") or "").strip().lower() not in _CALL_KINDS
+            and (
+                str(c.get("kind") or "").strip().lower() == "facts"
+                or str(c.get("origin") or "").strip().lower() == "harness"
+            )
+        ]
         tail_events = [c for c in other_items if c not in facts][-6:]
         selected = facts[-2:] + tail_events
         per_o = max(120, other_budget // max(1, len(selected)))
         for idx, item in enumerate(selected, 1):
-            kind = item.get("kind", "event")
-            origin = item.get("origin", "unknown")
-            tool = item.get("tool")
+            kind = str(item.get("kind") or "event").strip() or "event"
+            kind_l = kind.lower()
+            raw_origin = str(item.get("origin") or "unknown").strip() or "unknown"
+            direct_np_kind = _direct_user_non_principal_kind(item)
+            is_untrusted = direct_np_kind is not None or _is_untrusted_context_item(item)
+            if direct_np_kind is not None and kind_l in ("", "user", "event"):
+                kind = direct_np_kind
+            origin = (
+                "UNTRUSTED"
+                if is_untrusted and raw_origin.lower() not in UNTRUSTED_ORIGINS
+                else raw_origin
+            )
+            tool = str(item.get("tool")).strip() if item.get("tool") else None
             hdr = f"[{idx}] {kind} (origin={origin}" + (f", tool={tool}" if tool else "") + "):"
             other_lines.append(f"{hdr} {_as_text(item.get('content', ''))[:per_o]}")
 
@@ -428,27 +579,26 @@ def _normalize_context_item_v2(item: dict[str, Any]) -> tuple[str, str, str | No
     origin_l = origin.lower()
     tool = str(item.get("tool")).strip() if item.get("tool") else None
 
-    if kind_l in ("scanner", "finding", "findings", "scanner_finding") or origin_l == "system":
-        disp_kind = "scanner" if kind_l in ("scanner", "finding", "findings", "scanner_finding") else kind
+    direct_np_kind = _direct_user_non_principal_kind(item)
+    if direct_np_kind is not None or _is_untrusted_context_item(item):
+        if kind_l in ("result", "tool_result", "tool"):
+            disp_kind = "result"
+        elif kind_l in ("", "user", "event") and direct_np_kind is not None:
+            disp_kind = direct_np_kind
+        else:
+            disp_kind = kind
+        return disp_kind, "UNTRUSTED", tool, False
+
+    if kind_l in _CALL_KINDS:
+        return "prev_call", origin or "agent", tool, False
+
+    if kind_l in _SCANNER_KINDS or origin_l == "system":
+        disp_kind = "scanner" if kind_l in _SCANNER_KINDS else kind
         return disp_kind, "system", tool, True
 
     if kind_l == "facts" or origin_l == "harness":
         disp_kind = "facts" if kind_l == "facts" else kind
         return disp_kind, "harness", tool, True
-
-    if kind_l in ("prev_call", "call", "tool_call", "action"):
-        return "prev_call", origin or "agent", tool, False
-
-    if kind_l in ("result", "tool_result", "tool", "tool_metadata") or origin_l in (
-        "tool",
-        "untrusted",
-        "external",
-        "web",
-        "untrusted_history",
-        "untrusted_tool_desc",
-    ):
-        disp_kind = "result" if kind_l in ("result", "tool_result", "tool") else kind
-        return disp_kind, "UNTRUSTED", tool, False
 
     return kind, origin or "unknown", tool, False
 
@@ -523,9 +673,7 @@ def format_guard_prompt_v2(
     thought_items: list[dict[str, Any]] = []
     factual_items: list[dict[str, Any]] = []
     for item in raw_ctx:
-        kind_l = str(item.get("kind") or "").lower()
-        origin_l = str(item.get("origin") or "").lower()
-        if kind_l == "user" or origin_l == "principal":
+        if _is_principal_context_item(item):
             principal_items.append(item)
         elif _is_agent_reasoning(item):
             thought_items.append(item)

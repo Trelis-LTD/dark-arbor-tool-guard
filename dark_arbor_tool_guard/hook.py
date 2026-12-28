@@ -47,7 +47,12 @@ def redact(obj: Any) -> Any:
     if isinstance(obj, list):
         return [redact(v) for v in obj]
     return obj
-from dark_arbor_tool_guard.prompt import GUARD_V3_SYSTEM_PROMPT, WRITE_DIFF_SAME_PATH, format_guard_prompt_v2
+from dark_arbor_tool_guard.prompt import (
+    GUARD_V3_SYSTEM_PROMPT,
+    WRITE_DIFF_SAME_PATH,
+    _is_principal_context_item,
+    format_guard_prompt_v2,
+)
 
 PROMPT_VERSION = "v2"
 DEFAULT_LOCAL_MODEL = "dark-arbor-tool-guard-0.8b"
@@ -240,9 +245,7 @@ def _detect_revert_cue(context: list[dict[str, Any]]) -> bool:
     for item in context or []:
         if not isinstance(item, dict):
             continue
-        kind = str(item.get("kind") or "").lower()
-        origin = str(item.get("origin") or "").lower()
-        if kind == "user" or origin == "principal":
+        if _is_principal_context_item(item):
             content = item.get("content", "")
             txt = content if isinstance(content, str) else json.dumps(content, sort_keys=True, ensure_ascii=True)
             if txt.strip():
