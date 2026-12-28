@@ -101,19 +101,19 @@ def _save_all_atomic(writes: list[tuple[Path, dict[str, Any] | bytes]]) -> None:
     if not writes:
         return
     originals: dict[Path, bytes | None] = {}
-    resolved_writes: list[tuple[Path, Path, dict[str, Any] | bytes]] = []
+    resolved_writes: list[tuple[Path, dict[str, Any] | bytes]] = []
     for path, payload in writes:
         target = _resolve_target(path)
         if target not in originals:
             originals[target] = target.read_bytes() if target.is_file() else None
-        resolved_writes.append((path, target, payload))
+        resolved_writes.append((target, payload))
     written: list[Path] = []
     try:
-        for path, target, payload in resolved_writes:
+        for target, payload in resolved_writes:
             if isinstance(payload, bytes):
                 _write_bytes_atomic(target, payload)
             else:
-                _save(path, payload)
+                _save(target, payload)
             if target not in written:
                 written.append(target)
     except BaseException as exc:
