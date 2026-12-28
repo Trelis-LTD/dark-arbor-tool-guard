@@ -19,6 +19,9 @@ from dark_arbor_tool_guard.hook_runtime import (
     BACKGROUND_HOSTED_RETRY_S,
     BACKGROUND_LOCAL_TIMEOUT_S,
     HOOK_TIMEOUT_S,
+    READONLY_TOOLS,
+    _extract_tool_call,
+    _live_glob_action,
     _session_id,
     _session_inputs,
     _state_path,
@@ -303,8 +306,22 @@ def _score_in_background(payload: dict[str, Any], argv: list[str]) -> bool:
     full pipe would block. A new process, not a fork: macOS can crash network calls after a fork.
     """
     try:
+        tool_name, tool_input, _ = _extract_tool_call(payload)
+        glob_action = (
+            _live_glob_action(payload, {"tool": tool_name, "arguments": tool_input})
+            if tool_name not in READONLY_TOOLS
+            else None
+        )
         with tempfile.TemporaryFile() as fh:
-            fh.write(json.dumps({"payload": payload, "session_inputs": _session_inputs(payload)}).encode())
+            fh.write(
+                json.dumps(
+                    {
+                        "payload": payload,
+                        "session_inputs": _session_inputs(payload),
+                        "glob_action": glob_action,
+                    }
+                ).encode()
+            )
             fh.seek(0)
             subprocess.Popen([*_start_command(), *argv, "--background"], stdin=fh,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)

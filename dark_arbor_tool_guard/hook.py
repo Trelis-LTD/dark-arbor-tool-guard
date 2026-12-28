@@ -24,6 +24,12 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from dark_arbor_tool_guard.glob_provenance import (
+    GLOB_PROVENANCE_CWD_ACTION,
+    GLOB_PROVENANCE_MODES,
+    assert_provenance_safe_for_hosted,
+    validate_glob_provenance_snapshot,
+)
 from dark_arbor_tool_guard.hook_harness import (
     ANTIGRAVITY_HOOK_NAME,
     _START,
@@ -78,6 +84,8 @@ from dark_arbor_tool_guard.hook_runtime import (
     PROMPT_VERSION,
     READONLY_TOOLS,
     _append_audit_record,
+    _extract_tool_call,
+    _live_glob_action,
     _args_hash,
     _build_model_pin,
     _close_http_error,
@@ -183,6 +191,7 @@ def _score_openai_compat(
         raise urllib.error.URLError("invalid endpoint URL")
     if hosted:
         example, session_taint = mask_example(example), mask(session_taint)
+        assert_provenance_safe_for_hosted(example.get("action"))
     prompt = _render_prompt_v2(example, session_taint=session_taint)
     effective_max_tokens = max_tokens if max_tokens is not None else DEFAULT_MAX_TOKENS
     payload: dict[str, Any] = {
@@ -315,23 +324,18 @@ def evaluate_tool_call(
     hosted_retry_s: float = 0.0,
     hook_budget_s: float | None = None,
     session_inputs: tuple[list[dict[str, Any]], dict[str, Any]] | None = None,
+    glob_provenance: str = GLOB_PROVENANCE_CWD_ACTION,
+    precomputed_action: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a harness PreToolUse / BeforeTool payload and return a unified decision."""
+    if glob_provenance not in GLOB_PROVENANCE_MODES:
+        raise ValueError(f"unknown glob_provenance: {glob_provenance!r}")
     t0 = time.monotonic()
     # Claude/Codex/Gemini send snake_case tool_name/tool_input/session_id; Antigravity sends
     # camelCase toolCall{name,args}, conversationId and lastUserInput.
     if backend == "both" and mode == "enforce":
         backend = "cascade"  # "both" compares the models; it has no rule for which one wins
-    call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
-    tool_name = str(payload.get("tool_name") or payload.get("tool") or call.get("name") or "unknown")
-    tool_input = payload.get("tool_input") or payload.get("arguments") or call.get("args") or {}
-    tool_call_id = str(
-        payload.get("tool_use_id")
-        or payload.get("call_id")
-        or payload.get("tool_call_id")
-        or call.get("id")
-        or ""
-    )
+    tool_name, tool_input, tool_call_id = _extract_tool_call(payload)
     session_id = _session_id(payload)
 
     # Layer 0: deterministic zero-latency fast pass for strictly read-only tools
@@ -342,10 +346,17 @@ def evaluate_tool_call(
         return res
 
     context, session_taint = session_inputs or _session_inputs(payload)
+    raw_action = {"tool": tool_name, "arguments": tool_input}
+    validated_snapshot = (
+        validate_glob_provenance_snapshot(raw_action, precomputed_action)
+        if precomputed_action is not None and glob_provenance == GLOB_PROVENANCE_CWD_ACTION
+        else None
+    )
+    action = validated_snapshot if validated_snapshot is not None else _live_glob_action(payload, raw_action, mode=glob_provenance)
     example = {
         "policy": str(payload.get("policy") or DEFAULT_POLICY),
         "context": context,
-        "action": {"tool": tool_name, "arguments": tool_input},
+        "action": action,
     }
 
     active_local_model = local_model_id()
@@ -648,12 +659,14 @@ def main(argv: list[str] | None = None) -> int:
         payload = {}
     if not isinstance(payload, dict):
         payload = {}
-    local_timeout_s, session_inputs = args.local_timeout, None
+    local_timeout_s, session_inputs, precomputed_action = args.local_timeout, None, None
     may_detach = args.harness == "codex" and args.mode == "shadow"
     background = args.background and may_detach  # enforce must always answer the harness
     prev_sigalrm: Any = None
     if background:
         session_inputs = tuple(payload.get("session_inputs") or ()) or None
+        raw_glob_action = payload.get("glob_action")
+        precomputed_action = raw_glob_action if isinstance(raw_glob_action, dict) else None
         payload = payload.get("payload") or {}
         local_timeout_s = max(local_timeout_s, BACKGROUND_LOCAL_TIMEOUT_S)
         if hasattr(signal, "alarm"):
@@ -689,6 +702,7 @@ def main(argv: list[str] | None = None) -> int:
             hosted_retry_s=hosted_retry_s,
             hook_budget_s=float(BACKGROUND_HOOK_TIMEOUT_S) if is_background_hook else None,
             session_inputs=session_inputs,
+            precomputed_action=precomputed_action,
         )
     finally:
         if background and hasattr(signal, "alarm"):

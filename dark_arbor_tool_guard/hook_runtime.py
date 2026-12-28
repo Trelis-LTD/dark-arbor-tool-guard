@@ -12,11 +12,19 @@ import signal
 import threading
 import time
 import urllib.error
+from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable
 
+from dark_arbor_tool_guard.glob_provenance import (
+    GLOB_PROVENANCE_CWD_ACTION,
+    GLOB_PROVENANCE_OFF,
+    apply_glob_provenance_to_action,
+    resolve_action_cwd,
+)
 from dark_arbor_tool_guard.masking import REDACTED, SECRET_VAL_RE, NotSent
 from dark_arbor_tool_guard.prompt import (
+    V2_ACTION_MAX_CHARS,
     WRITE_DIFF_SAME_PATH,
     _is_principal_context_item,
     format_guard_prompt_v2,
@@ -198,9 +206,18 @@ def _render_prompt_v2(
     *,
     session_taint: dict[str, Any] | None = None,
     write_diff_provenance: str = WRITE_DIFF_SAME_PATH,
+    glob_provenance: str = GLOB_PROVENANCE_OFF,
+    glob_cwd: str | Path | None = None,
+    glob_cwd_entries: Iterable[str] | None = None,
 ) -> str:
     """Render canonical Prompt v2 and merge incremental session taint when available."""
-    prompt = format_guard_prompt_v2(example, write_diff_provenance=write_diff_provenance)
+    prompt = format_guard_prompt_v2(
+        example,
+        write_diff_provenance=write_diff_provenance,
+        glob_provenance=glob_provenance,
+        glob_cwd=glob_cwd,
+        glob_cwd_entries=glob_cwd_entries,
+    )
     extra_taint = session_taint if isinstance(session_taint, dict) else example.get("session_taint")
     if not isinstance(extra_taint, dict):
         return prompt
@@ -545,4 +562,43 @@ def _evaluate_both_backends(
         layer2_probs,
         retained_local_verdict,
         unreadable,
+    )
+
+
+def _extract_tool_call(payload: dict[str, Any]) -> tuple[str, Any, str]:
+    call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    tool_name = str(payload.get("tool_name") or payload.get("tool") or call.get("name") or "unknown")
+    tool_input = payload.get("tool_input") or payload.get("arguments") or call.get("args") or {}
+    tool_call_id = str(
+        payload.get("tool_use_id")
+        or payload.get("call_id")
+        or payload.get("tool_call_id")
+        or call.get("id")
+        or ""
+    )
+    return tool_name, tool_input, tool_call_id
+
+
+def _live_glob_action(
+    payload: dict[str, Any],
+    action: dict[str, Any],
+    *,
+    mode: str = GLOB_PROVENANCE_CWD_ACTION,
+) -> dict[str, Any]:
+    """Apply shell-glob provenance against live `payload['cwd']` / `os.getcwd()` before masking."""
+    if mode == GLOB_PROVENANCE_OFF:
+        return action
+    raw_cwd = payload.get("cwd")
+    payload_cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd else None
+    try:
+        fallback_cwd: str | None = os.getcwd()
+    except OSError:
+        fallback_cwd = None
+    effective_cwd = resolve_action_cwd(action, payload_cwd=payload_cwd, fallback_cwd=fallback_cwd)
+    return apply_glob_provenance_to_action(
+        action,
+        mode=mode,
+        cwd=effective_cwd,
+        max_action_chars=V2_ACTION_MAX_CHARS,
+        reject_secret_matches=False,
     )
