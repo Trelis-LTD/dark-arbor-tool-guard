@@ -20,7 +20,11 @@ import argparse
 import json
 import math
 import os
+import plistlib
 import re
+import shutil
+import subprocess
+import sys
 import time
 from collections import Counter, deque
 from pathlib import Path
@@ -35,13 +39,132 @@ from dark_arbor_tool_guard.mcp_proxy import MCPGuardProxy
 
 MARKER = "dark_arbor_tool_guard.hook"
 MARKERS = ("dark_arbor_tool_guard.hook", "dark_arbor_guard.hook", "guard.hook")
-DEFAULT_HARNESSES = ("claude", "codex")  # "all"; Antigravity refused (see below), legacy gemini opt-in
+DEFAULT_HARNESSES = ("claude", "codex")  # "all"; Antigravity (>= App 2.42.0 / agy 1.6.4) and legacy gemini are opt-in
 
-ANTIGRAVITY_REFUSAL = (
-    "Antigravity is not installed: in Antigravity 2.40 every PreToolUse hook must return a decision "
-    "(allow|deny|ask|force_ask|deny_unless_prior_grant) and there is no neutral answer. A reply without one "
-    "was treated as a deny and blocked every tool call, and 'allow' auto-approves past the user's review settings."
-)
+MIN_ANTIGRAVITY_APP_VERSION = (2, 42, 0)
+MIN_ANTIGRAVITY_CLI_VERSION = (1, 6, 4)
+_HUB_DIR_VER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$")
+_HUB_ARCH_SUFFIXES = frozenset({"x64", "arm64", "aarch64", "x86_64", "amd64", "ia32", "universal"})
+_LINE_VER_RE = re.compile(r"^\s*(?:agy\s+)?v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?\s*$")
+
+
+def _parse_version_line(text: str) -> tuple[int, int, int, int] | None:
+    """Parse a strict semver line into (major, minor, patch, is_final) where prereleases sort below final."""
+    for line in text.splitlines():
+        m = _LINE_VER_RE.match(line)
+        if m:
+            return (int(m.group(1)), int(m.group(2)), int(m.group(3)), 0 if m.group(4) else 1)
+    return None
+
+
+def _parse_hub_dir_version(name: str) -> tuple[int, int, int, int] | None:
+    """Parse `<major>.<minor>.<patch>[-<arch>|-<prerelease>]` hub/server directory names."""
+    m = _HUB_DIR_VER_RE.match(name)
+    if not m:
+        return None
+    suffix = (m.group(4) or "").lower()
+    is_final = 1 if (not suffix or suffix in _HUB_ARCH_SUFFIXES) else 0
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), is_final)
+
+
+def _fmt_semver(ver: tuple[int, ...]) -> str:
+    base = ".".join(str(part) for part in ver[:3])
+    return f"{base}-pre" if len(ver) > 3 and ver[3] == 0 else base
+
+
+def _detect_antigravity_app_versions(root: Path, *, include_system: bool = True) -> list[tuple[str, tuple[int, int, int, int]]]:
+    """Detect installed Antigravity App versions per installation channel (never masking an old desktop App with a newer server dir)."""
+    detected: list[tuple[str, tuple[int, int, int, int]]] = []
+    for label, rel in (("hub-server", ".antigravity-hub-server/bin"), ("server", ".antigravity-server/bin")):
+        bin_dir = root / rel
+        if not bin_dir.is_dir():
+            continue
+        try:
+            entries = list(bin_dir.iterdir())
+        except OSError:
+            continue
+        versions: list[tuple[int, int, int, int]] = []
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            if not ((entry / "language_server").is_file() or (entry / "language_server.exe").is_file()):
+                continue
+            ver = _parse_hub_dir_version(entry.name)
+            if ver is not None:
+                versions.append(ver)
+        if versions:
+            detected.append((label, max(versions)))
+    plist_candidates: list[tuple[str, Path]] = [
+        ("desktop app", root / "Applications" / "Antigravity.app" / "Contents" / "Info.plist"),
+    ]
+    if include_system and sys.platform == "darwin":
+        plist_candidates.append(("desktop app", Path("/Applications/Antigravity.app/Contents/Info.plist")))
+    for label, plist_path in plist_candidates:
+        if not plist_path.is_file():
+            continue
+        try:
+            info = plistlib.loads(plist_path.read_bytes())
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            continue
+        if isinstance(info, dict):
+            raw_ver = info.get("CFBundleShortVersionString") or info.get("CFBundleVersion")
+            if isinstance(raw_ver, str):
+                ver = _parse_version_line(raw_ver)
+                if ver is not None:
+                    detected.append((label, ver))
+    return detected
+
+
+def _detect_antigravity_cli_version() -> tuple[int, int, int, int] | None:
+    """Return the installed `agy` CLI semver, or None if `agy` is unavailable."""
+    agy = shutil.which("agy")
+    if not agy:
+        return None
+    try:
+        proc = subprocess.run([agy, "--version"], capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return _parse_version_line(f"{proc.stdout}\n{proc.stderr}")
+
+
+def _check_antigravity_versions(root: Path, *, check_system: bool) -> None:
+    """Refuse installation when any detected Antigravity App channel or CLI is below the safe neutral-PreToolUse floor."""
+    min_app = (*MIN_ANTIGRAVITY_APP_VERSION, 1)
+    for channel, app_ver in _detect_antigravity_app_versions(root, include_system=check_system):
+        if app_ver < min_app:
+            raise ValueError(
+                f"Antigravity App ({channel}) {_fmt_semver(app_ver)} is unsupported: version >= "
+                f"{_fmt_semver(MIN_ANTIGRAVITY_APP_VERSION)} is required for neutral PreToolUse pass-through "
+                "(earlier versions treat {} as a deny or auto-approve past review settings)."
+            )
+    if check_system:
+        cli_ver = _detect_antigravity_cli_version()
+        if cli_ver is not None and cli_ver < (*MIN_ANTIGRAVITY_CLI_VERSION, 1):
+            raise ValueError(
+                f"Antigravity CLI (agy) {_fmt_semver(cli_ver)} is unsupported: version >= "
+                f"{_fmt_semver(MIN_ANTIGRAVITY_CLI_VERSION)} is required for portable hooks.json "
+                "and non-hanging ask_question handling."
+            )
+
+
+def _load_antigravity(path: Path) -> dict[str, Any]:
+    """Read Antigravity's named-hook ~/.gemini/config/hooks.json, refusing malformed shapes."""
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8") or "{}")
+    except ValueError as exc:
+        raise ValueError(f"{path}: not valid JSON ({exc}); fix or move it, then retry") from None
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected a JSON object at the top level")
+    for key, val in data.items():
+        if key.startswith("$"):
+            continue
+        if not isinstance(val, dict) or not all(isinstance(ev, list) for ev in val.values()):
+            raise ValueError(f'{path}: expected top-level hook entry "{key}" to map event names to lists')
+    return data
 
 
 def _load(path: Path) -> dict[str, Any]:
@@ -101,18 +224,22 @@ def install_harnesses(
     dry_run: bool = False,
 ) -> list[dict[str, Any]]:
     root = home or Path.home()
-    if "antigravity" in harnesses:
-        raise ValueError(ANTIGRAVITY_REFUSAL)
-    # Phase 0: validate all requested hook configs before reading any config file.
+    # Phase 0: validate all requested hook configs before checking versions or reading any config file.
     configs = [(h, hook_config(h, backend=backend, mode=mode, max_strikes=max_strikes, fail_closed=fail_closed)) for h in harnesses]
+    if "antigravity" in harnesses:
+        _check_antigravity_versions(root, check_system=home is None)
     # Phase 1: read and validate every file, so one bad file leaves nothing half-installed.
     planned = []
     for h, cfg in configs:
         path = root / cfg["path"]
-        data = _load(path)
-        hooks = data.setdefault("hooks", {})
-        for event, entries in cfg["events"].items():
-            hooks[event] = _without_ours(hooks.get(event, [])) + entries
+        if h == "antigravity":
+            data = _load_antigravity(path)
+            data[ANTIGRAVITY_HOOK_NAME] = cfg["events"]
+        else:
+            data = _load(path)
+            hooks = data.setdefault("hooks", {})
+            for event, entries in cfg["events"].items():
+                hooks[event] = _without_ours(hooks.get(event, [])) + entries
         planned.append((h, path, data, cfg))
     out: list[dict[str, Any]] = []
     for h, path, data, cfg in planned:
@@ -124,19 +251,26 @@ def install_harnesses(
         if h == "codex":
             res["legacy_lines_removed"] = _remove_legacy_codex_line(root / ".codex" / "config.toml", dry_run=dry_run)
             res["next_step"] = "Open Codex and approve the Dark Arbor hooks with /hooks (Codex skips untrusted hooks)."
+        elif h == "antigravity":
+            res["next_step"] = (
+                "Restart Antigravity so ~/.gemini/config/hooks.json takes effect "
+                f"(requires Antigravity App >= {_fmt_semver(MIN_ANTIGRAVITY_APP_VERSION)} "
+                f"or agy CLI >= {_fmt_semver(MIN_ANTIGRAVITY_CLI_VERSION)})."
+            )
         out.append(res)
     return out
 
 
 def uninstall_harnesses(harnesses: list[str], *, home: Path | None = None, dry_run: bool = False) -> list[dict[str, Any]]:
     root = home or Path.home()
-    out: list[dict[str, Any]] = []
+    # Phase 1: read and validate every file first so a malformed config never leaves partial removals.
+    planned: list[tuple[str, Path, dict[str, Any], int]] = []
     for h in harnesses:
         path = root / hook_config(h)["path"]
         removed = 0
-        if h == "antigravity":  # clean up an entry from a pre-release install
-            data = json.loads(path.read_text(encoding="utf-8") or "{}") if path.is_file() else {}
-            removed = int(isinstance(data, dict) and data.pop(ANTIGRAVITY_HOOK_NAME, None) is not None)
+        if h == "antigravity":
+            data = _load_antigravity(path)
+            removed = int(data.pop(ANTIGRAVITY_HOOK_NAME, None) is not None)
         else:
             data = _load(path)
             hooks = data.get("hooks", {})
@@ -144,6 +278,9 @@ def uninstall_harnesses(harnesses: list[str], *, home: Path | None = None, dry_r
                 kept = _without_ours(groups)
                 removed += sum(json.dumps(groups).count(m) - json.dumps(kept).count(m) for m in MARKERS)
                 hooks[event] = kept
+        planned.append((h, path, data, removed))
+    out: list[dict[str, Any]] = []
+    for h, path, data, removed in planned:
         if removed and not dry_run:
             _save(path, data)
         res = {"harness": h, "path": str(path), "removed": removed, "dry_run": dry_run}
@@ -297,6 +434,52 @@ def _audit_health(
     }
 
 
+def _antigravity_pre_tool_commands(entry: dict[str, Any]) -> list[str]:
+    """Extract our PreToolUse command strings from an Antigravity named hook entry."""
+    pre_groups = entry.get("PreToolUse")
+    if not isinstance(pre_groups, list):
+        return []
+    commands: list[str] = []
+    for group in pre_groups:
+        if not isinstance(group, dict) or not isinstance(group.get("matcher"), str):
+            continue
+        handlers = group.get("hooks")
+        if not isinstance(handlers, list):
+            continue
+        for handler in handlers:
+            if not isinstance(handler, dict) or handler.get("type") != "command":
+                continue
+            cmd = handler.get("command")
+            if isinstance(cmd, str) and any(m in cmd for m in MARKERS):
+                commands.append(cmd)
+    return commands
+
+
+def _harness_status_text(harness: str, text: str) -> tuple[str, bool]:
+    """Return (text_to_inspect, schema_mismatch) for a harness config file."""
+    if harness != "antigravity":
+        return text, False
+    if not text.strip():
+        return "", False
+    has_marker = any(m in text for m in MARKERS)
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return "", has_marker
+    if not isinstance(data, dict):
+        return "", has_marker
+    other_text = json.dumps({k: v for k, v in data.items() if k != ANTIGRAVITY_HOOK_NAME})
+    misplaced_elsewhere = any(m in other_text for m in MARKERS)
+    entry = data.get(ANTIGRAVITY_HOOK_NAME)
+    if not isinstance(entry, dict):
+        return "", has_marker
+    pre_cmds = _antigravity_pre_tool_commands(entry)
+    if not pre_cmds:
+        # e.g., SessionStart alone with PreToolUse deleted: must NOT report active guarding.
+        return "", has_marker
+    return json.dumps(pre_cmds), misplaced_elsewhere
+
+
 def _guard_health_status(home: Path | None = None, *, now: float | None = None) -> dict[str, Any]:
     """Counts-only health + harness state without making any local-server network probe."""
     root = home or Path.home()
@@ -305,13 +488,14 @@ def _guard_health_status(home: Path | None = None, *, now: float | None = None) 
     harnesses: dict[str, Any] = {}
     for h in HARNESSES:
         path = root / hook_config(h)["path"]
-        text = path.read_text(encoding="utf-8", errors="ignore") if path.is_file() else ""
+        raw_text = path.read_text(encoding="utf-8", errors="ignore") if path.is_file() else ""
+        text, schema_mismatch = _harness_status_text(h, raw_text)
         m = re.search(r"(?:dark_arbor_tool_guard|dark_arbor_guard|guard)\.hook[^\"]*--mode (\w+)", text)
         b = re.search(r"(?:dark_arbor_tool_guard|dark_arbor_guard|guard)\.hook[^\"]*--backend (\w+)", text)
         harnesses[h] = {"installed": MARKER in text, "mode": m.group(1) if m else None,
                         "backend": b.group(1) if b else None, "last_call": last.get(h),
                         # Before 0.2.8 the command could import code from the project folder.
-                        "reinstall_needed": bool(re.search(r"-m (?:dark_arbor_tool_guard|dark_arbor_guard|guard)\.hook", text))}
+                        "reinstall_needed": schema_mismatch or bool(re.search(r"-m (?:dark_arbor_tool_guard|dark_arbor_guard|guard)\.hook", text))}
     return {
         "installed": {h: v["installed"] for h, v in harnesses.items()},
         "harnesses": harnesses,

@@ -61,6 +61,7 @@ from dark_arbor_tool_guard.hook_harness import (
 from dark_arbor_tool_guard.hook_runtime import (
     _BACKGROUND_AUDIT_HEADROOM_S,
     _BACKEND_ERRORS,
+    _DETACH_SHADOW_HARNESSES,
     _DROPPED_CONN_ERRORS,
     _HOSTED_RETRY_BASE_DELAY_S,
     _HOSTED_RETRY_MAX_DELAY_S,
@@ -632,7 +633,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="How long to wait for the local model. Keep it short where the agent waits for the hook.")
     ap.add_argument("--hosted-retry-seconds", type=_retry_seconds, default=None, metavar="SECONDS",
                     help="Retry transient hosted 502/503/504 errors for up to this many seconds in shadow mode "
-                         "(default: 30 in background Codex hooks, 0 otherwise).")
+                         "(default: 30 in background Codex/Antigravity hooks, 0 otherwise).")
     ap.add_argument("--headless", action="store_true")
     ap.add_argument("--background", action="store_true", help=argparse.SUPPRESS)  # set by _score_in_background
     ap.add_argument("--print-config", action="store_true", help="Print ready-to-install hook config and exit.")
@@ -661,7 +662,7 @@ def main(argv: list[str] | None = None) -> int:
     if not isinstance(payload, dict):
         payload = {}
     local_timeout_s, session_inputs, precomputed_action = args.local_timeout, None, None
-    may_detach = args.harness == "codex" and args.mode == "shadow"
+    may_detach = args.harness in _DETACH_SHADOW_HARNESSES and args.mode == "shadow"
     background = args.background and may_detach  # enforce must always answer the harness
     prev_sigalrm: Any = None
     if background:
@@ -673,13 +674,15 @@ def main(argv: list[str] | None = None) -> int:
         if hasattr(signal, "alarm"):
             prev_sigalrm = signal.signal(signal.SIGALRM, _stop_stalled_check)
             signal.alarm(BACKGROUND_HOOK_TIMEOUT_S)  # no harness is left to stop a stalled check
-    elif may_detach and _score_in_background(payload, argv):
-        print(json.dumps(_take_notice(payload)))
-        return 0
+    elif may_detach:
+        # Read-only tools skip the model on Layer 0 with no audit row, so return immediately without spawning a child.
+        if _extract_tool_call(payload)[0] in READONLY_TOOLS or _score_in_background(payload, argv):
+            print(json.dumps(_take_notice(payload) if args.harness == "codex" else {}))
+            return 0
     if args.mode != "shadow":
         hosted_retry_s = 0.0
     elif args.hosted_retry_seconds is not None:
-        # Only detached Codex children or non-Codex shadow hooks explicitly configured as async (Claude) retry.
+        # Only detached Codex/Antigravity children or Claude async shadow hooks retry.
         hosted_retry_s = args.hosted_retry_seconds if (background or args.harness == "claude") else 0.0
     else:
         hosted_retry_s = BACKGROUND_HOSTED_RETRY_S if background else 0.0
@@ -711,7 +714,7 @@ def main(argv: list[str] | None = None) -> int:
             if prev_sigalrm is not None:
                 signal.signal(signal.SIGALRM, prev_sigalrm)
     if background:
-        if res.get("notice"):
+        if args.harness == "codex" and res.get("notice"):
             _leave_notice(payload, res["notice"])
         return 0
     print(json.dumps(format_harness_response(args.harness, res)))
