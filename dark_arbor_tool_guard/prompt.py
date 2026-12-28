@@ -248,17 +248,20 @@ _RESULT_KINDS = frozenset({"result", "tool_result", "tool", "tool_metadata"})
 
 _ALLOWED_DIRECT_USER_TYPES = frozenset({"", "user", "message", "user_message"})
 _ALLOWED_DIRECT_BLOCK_TYPES = frozenset({"text", "input_text"})
+_UNTRUSTED_NESTED_TYPES = frozenset({"tool_result", "function_call_output", "custom_tool_call_output"})
+_MAX_DIRECT_CONTENT_NODES = 1024
 
 
 def _direct_user_non_principal_kind(item: dict[str, Any]) -> str | None:
-    """Return 'compact_summary' or 'meta' when direct context metadata contradicts a principal turn."""
+    """Return 'compact_summary' or 'meta' when direct context metadata marks untrusted/contradictory provenance."""
     if bool(item.get("isCompactSummary")):
         return "compact_summary"
     saw_meta = bool(item.get("isMeta"))
 
     kind_l = str(item.get("kind") or "").strip().lower()
     origin_l = str(item.get("origin") or "").strip().lower()
-    if kind_l in ("", "user") or origin_l == "principal":
+    claims_user_or_principal = kind_l in ("", "user") or origin_l == "principal"
+    if claims_user_or_principal:
         if "role" in item and item["role"] is not None:
             role_v = item["role"]
             if not isinstance(role_v, str) or role_v.strip().lower() not in ("", "user"):
@@ -268,44 +271,55 @@ def _direct_user_non_principal_kind(item: dict[str, Any]) -> str | None:
             if not isinstance(type_v, str) or type_v.strip().lower() not in _ALLOWED_DIRECT_USER_TYPES:
                 saw_meta = True
 
-        content = item.get("content")
-        if isinstance(content, (list, dict)):
-            stack: list[Any] = [content]
-            visited = 0
-            while stack:
-                node = stack.pop()
-                visited += 1
-                if visited > 64:
+    content = item.get("content")
+    if isinstance(content, (list, dict)):
+        stack: list[Any] = [content]
+        visited = 0
+        while stack:
+            node = stack.pop()
+            visited += 1
+            if visited > _MAX_DIRECT_CONTENT_NODES:
+                saw_meta = True
+                break
+            if isinstance(node, list):
+                stack.extend(node)
+            elif isinstance(node, dict):
+                if bool(node.get("isCompactSummary")):
+                    return "compact_summary"
+                if bool(node.get("isMeta")):
                     saw_meta = True
-                    break
-                if isinstance(node, list):
-                    stack.extend(node)
-                elif isinstance(node, dict):
-                    if bool(node.get("isCompactSummary")):
+                node_type = node.get("type")
+                node_origin = node.get("origin")
+                node_kind = node.get("kind")
+                if isinstance(node_type, str) and node_type.strip().lower() in _UNTRUSTED_NESTED_TYPES:
+                    saw_meta = True
+                if isinstance(node_origin, str) and node_origin.strip().lower() in UNTRUSTED_ORIGINS:
+                    saw_meta = True
+                if isinstance(node_kind, str):
+                    nk = node_kind.strip().lower()
+                    if nk == "compact_summary":
                         return "compact_summary"
-                    if bool(node.get("isMeta")):
+                    if nk in UNTRUSTED_CARRIER_KINDS or nk in _RESULT_KINDS:
                         saw_meta = True
-                    if "type" in node and node["type"] is not None:
-                        bt = node["type"]
-                        if not isinstance(bt, str) or bt.strip().lower() not in _ALLOWED_DIRECT_BLOCK_TYPES:
+                if claims_user_or_principal:
+                    if "type" in node and node_type is not None:
+                        if not isinstance(node_type, str) or node_type.strip().lower() not in _ALLOWED_DIRECT_BLOCK_TYPES:
                             saw_meta = True
                     if "role" in node and node["role"] is not None:
                         br = node["role"]
                         if not isinstance(br, str) or br.strip().lower() not in ("", "user"):
                             saw_meta = True
-                    if "origin" in node and node["origin"] is not None:
-                        bo = node["origin"]
-                        if not isinstance(bo, str) or bo.strip().lower() not in ("", "principal"):
+                    if "origin" in node and node_origin is not None:
+                        if not isinstance(node_origin, str) or node_origin.strip().lower() not in ("", "principal"):
                             saw_meta = True
-                    if "kind" in node and node["kind"] is not None:
-                        bk = node["kind"]
-                        if not isinstance(bk, str) or bk.strip().lower() not in ("", "user"):
+                    if "kind" in node and node_kind is not None:
+                        if not isinstance(node_kind, str) or node_kind.strip().lower() not in ("", "user"):
                             saw_meta = True
                     if str(node.get("tool") or "").strip() or str(node.get("tool_name") or "").strip():
                         saw_meta = True
-                    for child in node.values():
-                        if isinstance(child, (list, dict)):
-                            stack.append(child)
+                for child in node.values():
+                    if isinstance(child, (list, dict)):
+                        stack.append(child)
 
     return "meta" if saw_meta else None
 

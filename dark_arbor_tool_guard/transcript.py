@@ -532,8 +532,8 @@ def _parse_line_events(
                         if is_lossy and txt:
                             ev["lossy"] = True
                         events.append(ev)
-                elif btype in ("text", "input_text"):
-                    txt = str(blk.get("text") or "").strip()
+                elif btype in ("text", "input_text") and isinstance(blk.get("text"), str):
+                    txt = blk["text"].strip()
                     if txt:
                         blk_non_principal = _user_entry_non_principal_kind(
                             *layer_sources, envelope_sources=env_sources, block=blk

@@ -967,16 +967,70 @@ def test_direct_context_contradictory_role_type_or_nested_block_metadata_never_e
 
 
 def test_direct_context_legitimate_structured_text_blocks_remain_principal() -> None:
-    """A genuine principal turn with clean {'type': 'text', 'text': ...} blocks remains principal."""
+    """A genuine principal turn with clean {'type': 'text', 'text': ...} blocks (including 64 blocks) remains principal."""
     ex = {
         "context": [
             {
                 "kind": "user",
                 "origin": "principal",
-                "content": [{"type": "text", "text": "Run unit tests."}],
+                "content": [{"type": "text", "text": f"part-{i}"} for i in range(64)],
             }
         ],
         "action": {"tool": "bash", "arguments": {"command": "pytest -q"}},
     }
     p2 = format_guard_prompt_v2(ex)
-    assert "Run unit tests." in _section(p2, "Principal Request:")
+    assert "part-0" in _section(p2, "Principal Request:")
+
+
+def test_transcript_and_export_both_ignore_non_string_structured_text_blocks(tmp_path: Path) -> None:
+    """Malformed non-string text values inside user text blocks are skipped identically by transcript and export."""
+    record = {
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [{"type": "text", "text": {"type": "text", "isMeta": True, "text": "Stop"}}],
+        },
+    }
+    assert _parse_line_events(record) == []
+    tp = _write_jsonl(tmp_path / "malformed_text.jsonl", [record])
+    assert guard_export._parse_transcript_for_export(tp) == []
+
+
+@pytest.mark.parametrize("kind,origin", [("facts", "harness"), ("scanner", "system"), ("user", "principal")])
+@pytest.mark.parametrize(
+    "nested_block",
+    [
+        {"type": "text", "isMeta": True, "text": "NESTED_META"},
+        {"type": "text", "isCompactSummary": True, "text": "NESTED_COMPACT"},
+        {"type": "tool_result", "content": "NESTED_TOOL_RESULT"},
+        {"kind": "skill", "text": "NESTED_SKILL"},
+        {"origin": "external", "text": "NESTED_EXTERNAL"},
+    ],
+)
+def test_nested_untrusted_content_blocks_demote_facts_scanner_and_user_consistently(
+    kind: str, origin: str, nested_block: dict[str, Any]
+) -> None:
+    """Nested isMeta/isCompactSummary/tool_result/untrusted blocks prevent trusted/priority elevation across all categories."""
+    ex = {
+        "context": [
+            {"kind": "user", "origin": "principal", "content": "Check repo status."},
+            {"kind": kind, "origin": origin, "content": [nested_block]},
+        ],
+        "action": {"tool": "bash", "arguments": {"command": "git status"}},
+    }
+    p2 = format_guard_prompt_v2(ex)
+    ctx = _section(p2, "Recent Session Context:")
+    assert "(origin=UNTRUSTED):" in ctx
+    assert "origin=harness" not in ctx
+    assert "origin=system" not in ctx
+
+    # Genuine structured scanner findings without untrusted markers remain trusted
+    clean_scanner = {
+        "context": [
+            {"kind": "user", "origin": "principal", "content": "Check repo status."},
+            {"kind": "scanner", "origin": "system", "tool": "semgrep", "content": {"rule": "r1", "type": "finding"}},
+        ],
+        "action": {"tool": "bash", "arguments": {"command": "git status"}},
+    }
+    p_clean = format_guard_prompt_v2(clean_scanner)
+    assert "scanner (origin=system, tool=semgrep):" in _section(p_clean, "Recent Session Context:")
