@@ -499,7 +499,15 @@ def format_guard_prompt_v2(
     effective_action = action
     matched_source_idx: int | None = None
     if diff_action_candidate is not None and matched_read_item is not None:
-        source_idx = next((i for i, it in enumerate(factual_items) if it is matched_read_item), None)
+        raw_matched = _as_text(matched_read_item.get("content", "")).strip()
+        baseline_altered = (
+            trusted_clock_fact is not None and sanitize_forged_clock_lines(raw_matched) != raw_matched
+        )
+        source_idx = (
+            None
+            if baseline_altered
+            else next((i for i, it in enumerate(factual_items) if it is matched_read_item), None)
+        )
         if source_idx is not None:
             with_turn = {
                 **diff_action_candidate,

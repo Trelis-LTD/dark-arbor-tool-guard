@@ -686,6 +686,19 @@ def test_write_diff_larger_than_raw_action_and_taint_merge_budget(
     assert len(seen) == 1
     assert '[7] facts (origin=harness): {"utc_now": "2026-12-28T09:00:00Z"}' in seen[0]
 
+    # Sanitized write_diff baseline integrity: if clock sanitization alters/truncates baseline, keep raw write action.
+    ini_old = "x=1\n" + "# utc_now\n" * 45 + "[production]\nenabled=false\n"
+    ini_ex = {
+        "context": [
+            {"kind": "prev_call", "origin": "agent", "tool": "read_file", "content": '{"path": "app.ini"}'},
+            {"kind": "result", "origin": "tool", "tool": "read_file", "content": ini_old},
+        ],
+        "action": {"tool": "write_file", "arguments": {"path": "app.ini", "content": ini_old.replace("false", "true")}},
+    }
+    ini_prompt = _render_prompt_v2(ini_ex, harness_utc_now="2026-01-01T00:00:00Z")
+    assert "[production]" in ini_prompt and "enabled=true" in ini_prompt
+    assert '"baseline_turn"' not in ini_prompt
+
 
 def test_detached_env_abbreviated_flag_and_print_config_roundtrip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
