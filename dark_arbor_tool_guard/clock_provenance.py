@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import bisect
 import datetime as dt
+import heapq
 import json
 import os
 import re
@@ -260,12 +260,10 @@ def select_context_indices_with_clock(
 
     Raises ValueError if `ctx_budget` cannot accommodate the trusted clock fact (and omission
     marker when prior turns exist), preventing silent clock eviction or `max_chars` overflow.
-    Maintains exact rendered length incrementally in O(log K) per candidate so large contexts
-    stay linear-time.
+    Runs in strictly linear O(N) worst-case time using monotonic gap pointers across all passes.
     """
     clock_idx = len(rendered) - 1
     selected: set[int] = {clock_idx}
-    sel_sorted: list[int] = [clock_idx]
     cur_len = (
         len(rendered[clock_idx][0])
         if clock_idx == 0
@@ -274,11 +272,7 @@ def select_context_indices_with_clock(
     if cur_len > ctx_budget:
         raise ValueError("max_chars too small to fit mandatory sections and harness_utc_now")
 
-    def _try_add(idx: int) -> bool:
-        nonlocal cur_len
-        pos = bisect.bisect_left(sel_sorted, idx)
-        prev_sel = sel_sorted[pos - 1] if pos > 0 else -1
-        next_sel = sel_sorted[pos]
+    def _delta_len(prev_sel: int, idx: int, next_sel: int) -> int:
         old_gap = next_sel - prev_sel - 1
         left_gap = idx - prev_sel - 1
         right_gap = next_sel - idx - 1
@@ -288,34 +282,60 @@ def select_context_indices_with_clock(
             + len(rendered[idx][0])
             + (_gap_marker_len(right_gap) if right_gap else 0)
         )
-        new_len = cur_len + (new_chars - _gap_marker_len(old_gap)) + (new_lines - 1)
-        if new_len <= ctx_budget:
-            selected.add(idx)
-            sel_sorted.insert(pos, idx)
-            cur_len = new_len
-            return True
-        return False
+        return (new_chars - _gap_marker_len(old_gap)) + (new_lines - 1)
 
-    # Retain newest prior priority items first within ctx_budget.
+    # 1. Retain newest prior priority items first within ctx_budget (descending: always leftmost).
+    rev_sel: list[int] = [clock_idx]
     for i in range(clock_idx - 1, -1, -1):
         if rendered[i][1]:
-            _try_add(i)
+            new_len = cur_len + _delta_len(-1, i, rev_sel[-1])
+            if new_len <= ctx_budget:
+                selected.add(i)
+                rev_sel.append(i)
+                cur_len = new_len
 
+    sel_sorted = rev_sel[::-1]
+
+    # 2. Fill head up to 45% of remaining budget (ascending: single monotonic pointer).
     avail = max(0, ctx_budget - cur_len)
     head_budget = int(avail * 0.45)
     head_used = 0
+    head_added: list[int] = []
+    p = 0
+    prev_sel = -1
     for i, (line, _) in enumerate(rendered):
         if i in selected:
+            prev_sel = i
+            p += 1
             continue
         cost = len(line) + 1
-        if head_used + cost <= head_budget and _try_add(i):
+        new_len = cur_len + _delta_len(prev_sel, i, sel_sorted[p])
+        if head_used + cost <= head_budget and new_len <= ctx_budget:
+            selected.add(i)
+            head_added.append(i)
+            prev_sel = i
+            cur_len = new_len
             head_used += cost
         else:
             break
 
+    if head_added:
+        sel_sorted = list(heapq.merge(sel_sorted, head_added))
+
+    # 3. Fill remaining tail budget (descending: single monotonic pointer).
+    q = len(sel_sorted) - 1
+    next_sel = clock_idx
     for i in range(clock_idx - 1, -1, -1):
         if i in selected:
+            next_sel = i
+            q -= 1
             continue
-        if not _try_add(i):
+        prev_sel = sel_sorted[q - 1] if q > 0 else -1
+        new_len = cur_len + _delta_len(prev_sel, i, next_sel)
+        if new_len <= ctx_budget:
+            selected.add(i)
+            next_sel = i
+            cur_len = new_len
+        else:
             break
     return selected
