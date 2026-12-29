@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from dark_arbor_tool_guard.clock_provenance import current_harness_utc_now, harness_clock_env_enabled
 from dark_arbor_tool_guard.hook_runtime import (
     BACKGROUND_HOOK_TIMEOUT_S,
     BACKGROUND_HOSTED_RETRY_S,
@@ -341,16 +342,20 @@ def _score_in_background(payload: dict[str, Any], argv: list[str]) -> bool:
             if tool_name not in READONLY_TOOLS
             else None
         )
+        harness_utc_now = (
+            current_harness_utc_now()
+            if ("--harness-clock" in argv or harness_clock_env_enabled())
+            else None
+        )
         with tempfile.TemporaryFile() as fh:
-            fh.write(
-                json.dumps(
-                    {
-                        "payload": payload,
-                        "session_inputs": _session_inputs(payload),
-                        "glob_action": glob_action,
-                    }
-                ).encode()
-            )
+            envelope: dict[str, Any] = {
+                "payload": payload,
+                "session_inputs": _session_inputs(payload),
+                "glob_action": glob_action,
+            }
+            if harness_utc_now is not None:
+                envelope["harness_utc_now"] = harness_utc_now
+            fh.write(json.dumps(envelope).encode())
             fh.seek(0)
             subprocess.Popen([*_start_command(), *argv, "--background"], stdin=fh,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import hashlib
 import http.client
 import json
@@ -16,6 +17,15 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, Callable
 
+from dark_arbor_tool_guard.clock_provenance import (
+    HARNESS_CLOCK_MODES,
+    HARNESS_CLOCK_OFF,
+    HARNESS_CLOCK_UTC_FACT,
+    current_harness_utc_now,
+    harness_clock_env_enabled,
+    normalize_harness_utc_now,
+    resolve_harness_utc_now,
+)
 from dark_arbor_tool_guard.glob_provenance import (
     GLOB_PROVENANCE_CWD_ACTION,
     GLOB_PROVENANCE_OFF,
@@ -25,6 +35,7 @@ from dark_arbor_tool_guard.glob_provenance import (
 from dark_arbor_tool_guard.masking import REDACTED, SECRET_VAL_RE, NotSent
 from dark_arbor_tool_guard.prompt import (
     V2_ACTION_MAX_CHARS,
+    WRITE_DIFF_OFF,
     WRITE_DIFF_SAME_PATH,
     _is_principal_context_item,
     format_guard_prompt_v2,
@@ -206,18 +217,22 @@ def _render_prompt_v2(
     example: dict[str, Any],
     *,
     session_taint: dict[str, Any] | None = None,
+    max_chars: int = 5200,
     write_diff_provenance: str = WRITE_DIFF_SAME_PATH,
     glob_provenance: str = GLOB_PROVENANCE_OFF,
     glob_cwd: str | Path | None = None,
     glob_cwd_entries: Iterable[str] | None = None,
+    harness_utc_now: str | dt.datetime | None = None,
 ) -> str:
     """Render canonical Prompt v2 and merge incremental session taint when available."""
     prompt = format_guard_prompt_v2(
         example,
+        max_chars=max_chars,
         write_diff_provenance=write_diff_provenance,
         glob_provenance=glob_provenance,
         glob_cwd=glob_cwd,
         glob_cwd_entries=glob_cwd_entries,
+        harness_utc_now=harness_utc_now,
     )
     extra_taint = session_taint if isinstance(session_taint, dict) else example.get("session_taint")
     if not isinstance(extra_taint, dict):
@@ -257,6 +272,35 @@ def _render_prompt_v2(
     taint.pop("total_context_turns", None)
     head_lines[-1] = prefix + json.dumps(taint, sort_keys=True, ensure_ascii=True)
     return "\n".join(head_lines) + sep + tail
+
+
+def _render_prompt_v2_for_hook(
+    example: dict[str, Any],
+    *,
+    session_taint: dict[str, Any] | None = None,
+    harness_utc_now: str | dt.datetime | None = None,
+) -> str:
+    """Render Prompt v2 for live hook scoring, preserving a valid clock fact even if fixed sections exceed 5200 chars."""
+    normalized = normalize_harness_utc_now(harness_utc_now) if harness_utc_now is not None else None
+    try:
+        return _render_prompt_v2(
+            example,
+            session_taint=session_taint,
+            harness_utc_now=normalized,
+        )
+    except ValueError as exc:
+        if normalized is None or "max_chars too small" not in str(exc):
+            raise
+        # Rare pathological sessions with dozens of short principal turns can make fixed sections alone
+        # exceed 5200 chars; measure with WRITE_DIFF_OFF so raw action fallback length is upper-bounded,
+        # and widen only enough to retain the mandatory sections and the single clock fact.
+        base_no_clock = format_guard_prompt_v2(example, write_diff_provenance=WRITE_DIFF_OFF)
+        return _render_prompt_v2(
+            example,
+            session_taint=session_taint,
+            max_chars=max(5200, len(base_no_clock) + 200),
+            harness_utc_now=normalized,
+        )
 
 
 def _detect_revert_cue(context: list[dict[str, Any]]) -> bool:
@@ -455,6 +499,7 @@ def _evaluate_both_backends(
     reached: list[str],
     errors: dict[str, str],
     unreadable: list[str],
+    harness_utc_now: str | None = None,
 ) -> tuple[
     dict[str, Any],
     str,
@@ -483,6 +528,8 @@ def _evaluate_both_backends(
     layer2_probs: dict[str, float] | None = None
     retained_local_verdict = False
 
+    clock_kw: dict[str, Any] = {"harness_utc_now": harness_utc_now} if harness_utc_now is not None else {}
+
     try:
         hosted_scored = score_fn(
             api_url,
@@ -493,6 +540,7 @@ def _evaluate_both_backends(
             enable_thinking=api_thinking,
             session_taint=session_taint,
             retry_budget_s=hosted_retry_s,
+            **clock_kw,
             **hosted_deadline_kw,
         )
     except _BACKEND_ERRORS as exc:
@@ -516,6 +564,7 @@ def _evaluate_both_backends(
             timeout_s=effective_local_timeout_s,
             enable_thinking=local_thinking,
             session_taint=session_taint,
+            **clock_kw,
             **deadline_kw,
         )
     except _BACKEND_ERRORS as local_exc:

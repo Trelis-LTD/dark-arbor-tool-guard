@@ -14,6 +14,7 @@ Includes:
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import random
 import signal
@@ -24,6 +25,14 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from dark_arbor_tool_guard.clock_provenance import (
+    HARNESS_CLOCK_MODES,
+    HARNESS_CLOCK_OFF,
+    HARNESS_CLOCK_UTC_FACT,
+    harness_clock_env_enabled,
+    normalize_harness_utc_now,
+    resolve_harness_utc_now,
+)
 from dark_arbor_tool_guard.glob_provenance import (
     GLOB_PROVENANCE_CWD_ACTION,
     GLOB_PROVENANCE_MODES,
@@ -99,6 +108,7 @@ from dark_arbor_tool_guard.hook_runtime import (
     _is_retryable_hosted_error,
     _read_response_with_deadline,
     _render_prompt_v2,
+    _render_prompt_v2_for_hook,
     _session_id,
     _session_inputs,
     _set_response_timeout,
@@ -181,6 +191,7 @@ def _score_openai_compat(
     hosted: bool = False,
     retry_budget_s: float = 0.0,
     deadline: float | None = None,
+    harness_utc_now: str | dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Query a local llama-server or hosted OpenAI-compatible endpoint for calibrated probs.
 
@@ -191,10 +202,17 @@ def _score_openai_compat(
     """
     if not is_valid_http_url(endpoint):
         raise urllib.error.URLError("invalid endpoint URL")
+    normalized_utc_now = (
+        normalize_harness_utc_now(harness_utc_now) if harness_utc_now is not None else None
+    )
     if hosted:
         example, session_taint = mask_example(example), mask(session_taint)
         assert_provenance_safe_for_hosted(example.get("action"))
-    prompt = _render_prompt_v2(example, session_taint=session_taint)
+    prompt = _render_prompt_v2_for_hook(
+        example,
+        session_taint=session_taint,
+        harness_utc_now=normalized_utc_now,
+    )
     effective_max_tokens = max_tokens if max_tokens is not None else DEFAULT_MAX_TOKENS
     payload: dict[str, Any] = {
         "model": model_name,
@@ -328,10 +346,17 @@ def evaluate_tool_call(
     session_inputs: tuple[list[dict[str, Any]], dict[str, Any]] | None = None,
     glob_provenance: str = GLOB_PROVENANCE_CWD_ACTION,
     precomputed_action: dict[str, Any] | None = None,
+    harness_clock: str | None = None,
+    harness_utc_now: str | dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Evaluate a harness PreToolUse / BeforeTool payload and return a unified decision."""
     if glob_provenance not in GLOB_PROVENANCE_MODES:
         raise ValueError(f"unknown glob_provenance: {glob_provenance!r}")
+    effective_utc_now = resolve_harness_utc_now(
+        harness_clock=harness_clock,
+        harness_utc_now=harness_utc_now,
+    )
+    clock_kw: dict[str, Any] = {"harness_utc_now": effective_utc_now} if effective_utc_now is not None else {}
     t0 = time.monotonic()
     # Claude/Codex/Gemini send snake_case tool_name/tool_input/session_id; Antigravity sends
     # camelCase toolCall{name,args}, conversationId and lastUserInput.
@@ -429,6 +454,7 @@ def evaluate_tool_call(
                 timeout_s=eff_local_timeout,
                 enable_thinking=local_thinking,
                 session_taint=session_taint,
+                **clock_kw,
                 **deadline_kw,
             )
             layer1_probs = probs_from("local", scored)
@@ -442,6 +468,7 @@ def evaluate_tool_call(
                 enable_thinking=api_thinking,
                 session_taint=session_taint,
                 retry_budget_s=hosted_retry_s,
+                **clock_kw,
                 **_hosted_deadline_kw(),
             )
             layer2_probs = probs_from("hosted", scored)
@@ -477,6 +504,7 @@ def evaluate_tool_call(
                 reached=reached,
                 errors=errors,
                 unreadable=unreadable,
+                **clock_kw,
             )
         else:
             # Cascade (or `both` without an API key): 0.8B local first; escalate risky calls to hosted API.
@@ -488,6 +516,7 @@ def evaluate_tool_call(
                 timeout_s=eff_local_timeout,
                 enable_thinking=local_thinking,
                 session_taint=session_taint,
+                **clock_kw,
                 **deadline_kw,
             )
             layer = "layer1_local_0.8b"
@@ -512,6 +541,7 @@ def evaluate_tool_call(
                     enable_thinking=api_thinking,
                     session_taint=session_taint,
                     retry_budget_s=effective_retry_s,
+                    **clock_kw,
                     **_hosted_deadline_kw(),
                 )
                 layer2_probs = probs_from("hosted", scored)
@@ -634,6 +664,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                     help="Retry transient hosted 502/503/504 errors for up to this many seconds in shadow mode "
                          "(default: 30 in background Codex/Antigravity hooks, 0 otherwise).")
     ap.add_argument("--headless", action="store_true")
+    ap.add_argument("--harness-clock", action="store_true",
+                    help="Opt-in: inject trusted host UTC wall-clock time as a harness facts turn (#99). "
+                         "Also controllable via DARK_ARBOR_HARNESS_CLOCK=1.")
     ap.add_argument("--background", action="store_true", help=argparse.SUPPRESS)  # set by _score_in_background
     ap.add_argument("--print-config", action="store_true", help="Print ready-to-install hook config and exit.")
     ap.add_argument("--event", choices=("pre-tool-use", "session-start"), default="pre-tool-use")
@@ -666,7 +699,9 @@ def main(argv: list[str] | None = None) -> int:
         payload = {}
     if not isinstance(payload, dict):
         payload = {}
-    local_timeout_s, session_inputs, precomputed_action = args.local_timeout, None, None
+    local_timeout_s, session_inputs, precomputed_action, precomputed_utc_now = args.local_timeout, None, None, None
+    harness_clock_arg = HARNESS_CLOCK_UTC_FACT if args.harness_clock else None
+    clock_enabled = args.harness_clock or harness_clock_env_enabled()
     may_detach = args.harness in _DETACH_SHADOW_HARNESSES and args.mode == "shadow"
     background = args.background and may_detach  # enforce must always answer the harness
     prev_sigalrm: Any = None
@@ -674,6 +709,12 @@ def main(argv: list[str] | None = None) -> int:
         session_inputs = tuple(payload.get("session_inputs") or ()) or None
         raw_glob_action = payload.get("glob_action")
         precomputed_action = raw_glob_action if isinstance(raw_glob_action, dict) else None
+        raw_harness_utc = payload.get("harness_utc_now")
+        if clock_enabled and isinstance(raw_harness_utc, str):
+            try:
+                precomputed_utc_now = normalize_harness_utc_now(raw_harness_utc)
+            except ValueError:
+                precomputed_utc_now = None
         payload = payload.get("payload") or {}
         local_timeout_s = max(local_timeout_s, BACKGROUND_LOCAL_TIMEOUT_S)
         if hasattr(signal, "alarm"):
@@ -712,6 +753,8 @@ def main(argv: list[str] | None = None) -> int:
             hook_budget_s=float(BACKGROUND_HOOK_TIMEOUT_S) if is_background_hook else None,
             session_inputs=session_inputs,
             precomputed_action=precomputed_action,
+            harness_clock=harness_clock_arg,
+            harness_utc_now=precomputed_utc_now,
         )
     finally:
         if background and hasattr(signal, "alarm"):

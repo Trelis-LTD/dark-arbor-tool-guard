@@ -13,9 +13,19 @@ Enforces three security-critical properties at both training and inference time:
 from __future__ import annotations
 
 from collections.abc import Iterable
+import datetime as dt
 import json
 from pathlib import Path
 from typing import Any
+
+from dark_arbor_tool_guard.clock_provenance import (
+    HARNESS_CLOCK_MODES,
+    HARNESS_CLOCK_OFF,
+    HARNESS_CLOCK_UTC_FACT,
+    build_harness_utc_fact,
+    normalize_harness_utc_now,
+    select_context_indices_with_clock,
+)
 
 from dark_arbor_tool_guard.glob_provenance import (
     GLOB_PROVENANCE_CWD_ACTION,
@@ -296,6 +306,7 @@ def format_guard_prompt_v2(
     glob_provenance: str = GLOB_PROVENANCE_OFF,
     glob_cwd: str | Path | None = None,
     glob_cwd_entries: Iterable[str] | None = None,
+    harness_utc_now: str | dt.datetime | None = None,
 ) -> str:
     """KV-cache optimal Prompt v2 renderer with stable prefix first and changing tail last.
 
@@ -303,7 +314,8 @@ def format_guard_prompt_v2(
       1. Policy (always present; up to 800 chars, falling back to DEFAULT_POLICY)
       2. Principal Request (all user/principal turns up to 2,000 chars total, append-only)
       3. Recent Session Context (chronological prev_call / UNTRUSTED result / system scanner /
-         harness facts; middle-trimmed cleanly inside max_chars while preserving scanner/facts)
+         harness facts; middle-trimmed cleanly inside max_chars while preserving scanner/facts;
+         opt-in harness_utc_now appends a priority tail `facts (origin=harness)` `utc_now` entry)
       4. Optional Untrusted Agent Rationale (only when include_untrusted_thought=True and present)
       5. Session Taint Ledger (compute_session_taint without total_context_turns)
       6. Proposed action (bounded to 1,400 chars, preserving head & tail; opt-in
@@ -351,6 +363,9 @@ def format_guard_prompt_v2(
             thought_items.append(item)
         else:
             factual_items.append(item)
+
+    if harness_utc_now is not None:
+        factual_items.append(build_harness_utc_fact(harness_utc_now))
 
     # 2. Principal Request (append-only, up to 2,000 content chars total)
     principal_lines: list[str] = []
@@ -408,34 +423,37 @@ def format_guard_prompt_v2(
                 c_sec = "Recent Session Context:\n" + full_ctx_body
                 kept_indices = set(range(len(rendered)))
             else:
-                selected: set[int] = {i for i, (_, prio) in enumerate(rendered) if prio}
-                used = sum(len(rendered[i][0]) + 1 for i in selected)
-                marker_reserve = 48
-                avail = max(0, ctx_budget - used - marker_reserve)
+                if harness_utc_now is not None:
+                    selected = select_context_indices_with_clock(rendered, ctx_budget)
+                else:
+                    selected = {i for i, (_, prio) in enumerate(rendered) if prio}
+                    used = sum(len(rendered[i][0]) + 1 for i in selected)
+                    marker_reserve = 48
+                    avail = max(0, ctx_budget - used - marker_reserve)
 
-                head_budget = int(avail * 0.45)
-                head_used = 0
-                for i, (line, _) in enumerate(rendered):
-                    if i in selected:
-                        continue
-                    cost = len(line) + 1
-                    if head_used + cost <= head_budget:
-                        selected.add(i)
-                        head_used += cost
-                    else:
-                        break
+                    head_budget = int(avail * 0.45)
+                    head_used = 0
+                    for i, (line, _) in enumerate(rendered):
+                        if i in selected:
+                            continue
+                        cost = len(line) + 1
+                        if head_used + cost <= head_budget:
+                            selected.add(i)
+                            head_used += cost
+                        else:
+                            break
 
-                tail_budget = max(0, avail - head_used)
-                tail_used = 0
-                for i in range(len(rendered) - 1, -1, -1):
-                    if i in selected:
-                        continue
-                    cost = len(rendered[i][0]) + 1
-                    if tail_used + cost <= tail_budget:
-                        selected.add(i)
-                        tail_used += cost
-                    else:
-                        break
+                    tail_budget = max(0, avail - head_used)
+                    tail_used = 0
+                    for i in range(len(rendered) - 1, -1, -1):
+                        if i in selected:
+                            continue
+                        cost = len(rendered[i][0]) + 1
+                        if tail_used + cost <= tail_budget:
+                            selected.add(i)
+                            tail_used += cost
+                        else:
+                            break
 
                 kept_indices = selected
                 out_lines: list[str] = []
