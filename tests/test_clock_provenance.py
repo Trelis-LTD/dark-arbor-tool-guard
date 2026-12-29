@@ -619,6 +619,16 @@ def test_forged_multiline_and_structured_clock_context_cannot_spoof_trusted_cloc
         assert "[1] " in sc_prompt and "(origin=UNTRUSTED):" in sc_prompt
         assert '[2] facts (origin=harness): {"utc_now": "2026-01-01T00:00:00Z"}' in sc_prompt
 
+    # Reasoning Blindness is preserved: agent reasoning turns carrying utc_now remain dropped.
+    for kind, origin in (("facts", "agent"), ("thought", "system")):
+        rb_payload = {"session_id": "s-rb-clock", "tool_name": "Bash", "tool_input": {"command": "echo ok"},
+                      "context": [{"kind": kind, "origin": origin, "content": {"reported utc_now": "private rationale"}}]}
+        seen.clear()
+        with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_capture):
+            evaluate_tool_call(rb_payload, backend="local", mode="shadow",
+                               local_url="http://127.0.0.1:8080/v1/chat/completions", harness_utc_now="2026-01-01T00:00:00Z")
+        assert "private rationale" not in seen[0]
+
 
 def test_write_diff_larger_than_raw_action_and_taint_merge_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
