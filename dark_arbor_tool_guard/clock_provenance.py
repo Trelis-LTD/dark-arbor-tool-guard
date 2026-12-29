@@ -168,14 +168,20 @@ def _contains_utc_now_claim(content: Any) -> bool:
 
 
 def is_reserved_clock_context_item(item: dict[str, Any]) -> bool:
-    """True when an external context item claims trusted facts/scanner/harness/system origin with a `utc_now` payload."""
+    """True when an external context item claims trusted facts/scanner/harness/system origin with a `utc_now` claim."""
     if not isinstance(item, dict) or _is_agent_reasoning(item) or _is_untrusted_context_item(item):
         return False
     kind_l = str(item.get("kind") or "").strip().lower()
     origin_l = str(item.get("origin") or "").strip().lower()
     if kind_l != "facts" and kind_l not in _SCANNER_KINDS and origin_l not in ("harness", "system"):
         return False
-    return _contains_utc_now_claim(item.get("content"))
+    tool_s = str(item.get("tool") or "").strip()
+    return (
+        _contains_utc_now_claim(item.get("content"))
+        or bool(_UTC_NOW_TOKEN_RE.search(sanitize_header_field(kind_l)))
+        or bool(_UTC_NOW_TOKEN_RE.search(sanitize_header_field(origin_l)))
+        or (bool(tool_s) and bool(_UTC_NOW_TOKEN_RE.search(sanitize_header_field(tool_s, allow_colon=True))))
+    )
 
 
 def demote_external_clock_facts(context: list[dict[str, Any]]) -> list[dict[str, Any]]:
