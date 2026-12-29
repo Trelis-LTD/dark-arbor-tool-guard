@@ -43,12 +43,10 @@ _DECISION_INLINE_RE = re.compile(r'"decision"\s*:\s*"\s*(.+)', re.IGNORECASE | r
 _COMPETING_PREFIX_RE = re.compile(r'"decision"|\b(?:allow|block|escal(?:ate)?)\b', re.IGNORECASE)
 _JSON_WS = " \t\n\r"
 _TRUNCATED_DECISION_HEAD_RE = re.compile(
-    r'\A\[?[ \t\n\r]*\{[ \t\n\r]*"decision"[ \t\n\r]*:[ \t\n\r]*" *(allow|block|escal(?:ate)?) *',
-    re.IGNORECASE,
+    r'\A\[?[ \t\n\r]*\{[ \t\n\r]*"decision"[ \t\n\r]*:[ \t\n\r]*" *((?i:allow|block|escal(?:ate)?)) *'
 )
 _TRUNCATED_CATEGORY_TAIL_RE = re.compile(
-    r'\A,[ \t\n\r]*"category"[ \t\n\r]*:[ \t\n\r]*"[^\x00-\x1f"\\]*(?:"[ \t\n\r]*)?\Z',
-    re.IGNORECASE,
+    r'\A,[ \t\n\r]*"category"[ \t\n\r]*:[ \t\n\r]*"[^\x00-\x1f"\\]*(?:"[ \t\n\r]*)?\Z'
 )
 _UNSET: Any = object()
 
@@ -120,12 +118,11 @@ def _extract_truncated_json_decision(text: str) -> str | None:
                 return None
             after_comma = after_quote[1:].lstrip(_JSON_WS)
             if after_comma and not _TRUNCATED_CATEGORY_TAIL_RE.match(after_quote):
-                low = after_comma.lower()
-                if low.startswith('"category"'):
-                    rest = low[len('"category"') :].strip(_JSON_WS)
+                if after_comma.startswith('"category"'):
+                    rest = after_comma[len('"category"') :].strip(_JSON_WS)
                     if rest not in ("", ":"):
                         return None
-                elif not '"category"'.startswith(low):
+                elif not '"category"'.startswith(after_comma):
                     return None
     return _TOKEN_TO_CLASS.get(m.group(1).strip().lower())
 
@@ -167,18 +164,13 @@ _JSON_SCALAR_PREFIX_RE = re.compile(r"\b(?:null|true|false|nan|infinity)\b", re.
 
 
 def _is_valid_json_prefix(prefix: str) -> bool:
-    if not prefix:
-        return True
-    if any(not (0x20 <= ord(ch) <= 0x7E or ch in "\t\n\r") for ch in prefix):
-        return False
+    if not prefix: return True
+    if any(not (0x20 <= ord(ch) <= 0x7E or ch in "\t\n\r") for ch in prefix): return False
     stripped = prefix.strip(_JSON_WS)
-    if not stripped:
-        return True
-    if "\n" in stripped or "\r" in stripped or any(ch in stripped for ch in '{}[]"'):
-        return False
-    if _COMPETING_PREFIX_RE.search(stripped) or _JSON_SCALAR_PREFIX_RE.search(stripped):
-        return False
-    return stripped.endswith(":")
+    if not stripped: return True
+    if "\n" in stripped or "\r" in stripped or any(ch in stripped for ch in '{}[]"'): return False
+    if _COMPETING_PREFIX_RE.search(stripped) or _JSON_SCALAR_PREFIX_RE.search(stripped): return False
+    return stripped[0].isalpha() and stripped.endswith(":")
 
 
 def _json_brace_depth(text: str) -> int:
@@ -289,13 +281,14 @@ def _lp_contains_risk_class(lp_content: list[dict[str, Any]]) -> bool:
 def _top_lp_branches_into_decision(top_lp: Any, raw_prefix: str) -> bool:
     if not isinstance(top_lp, list):
         return False
+    prefix_outside_think = _split_think_blocks(raw_prefix)[2]
     for item in top_lp:
         if not isinstance(item, dict):
             continue
         item_tok = item.get("token")
         if not isinstance(item_tok, str):
             continue
-        if _classify_post_think_alt(item_tok) in ("block", "escalate"):
+        if prefix_outside_think and _classify_post_think_alt(item_tok) in ("block", "escalate"):
             return True
         combined = _after_think(raw_prefix + item_tok)
         if combined and (
@@ -346,12 +339,9 @@ def _classify_token(raw_tok: str) -> str | None:
 
 
 def _parse_finite_float(raw_val: Any) -> float | None:
-    if isinstance(raw_val, bool):
-        return None
-    try:
-        val = float(raw_val)
-    except (TypeError, ValueError, OverflowError):
-        return None
+    if isinstance(raw_val, bool): return None
+    try: val = float(raw_val)
+    except (TypeError, ValueError, OverflowError): return None
     return val if math.isfinite(val) else None
 
 
@@ -525,8 +515,15 @@ def _extract_decision_slot_probs(
     def _fail_closed() -> dict[str, float]: return {"allow": 0.0, "block": 0.0, "escalate": 1.0}
 
     def _max_risk(cur: dict[str, float] | None, cand: dict[str, float] | None) -> dict[str, float] | None:
-        if cand is None: return cur
-        return cand if (cur is None or cand["block"] + cand["escalate"] > cur["block"] + cur["escalate"]) else cur
+        if cand is None or (cand["block"] == 0.0 and cand["escalate"] == 0.0):
+            return cur
+        if cur is None:
+            return cand
+        p_block = max(cur["block"], cand["block"])
+        p_total = min(1.0, max(cur["block"] + cur["escalate"], cand["block"] + cand["escalate"]))
+        p_esc = round(max(0.0, p_total - p_block), 5)
+        p_allow = round(max(0.0, 1.0 - p_block - p_esc), 5)
+        return {"allow": p_allow, "block": round(p_block, 5), "escalate": p_esc}
 
     full_seen = "".join(e["token"] for e in lp_content if isinstance(e, dict) and isinstance(e.get("token"), str))
     if expected_decision is not None and full_seen.strip():
@@ -553,14 +550,14 @@ def _extract_decision_slot_probs(
             tok = raw_tok_val
             tok_l = tok.lstrip()
 
-            combined_after = _after_think(seen + tok)
+            _, combined_after, combined_outside_think = _split_think_blocks(seen + tok)
             completes_prefix = (
-                not at_prefix and not at_colon_prefix
+                combined_outside_think and not at_prefix and not at_colon_prefix
                 and bool(combined_after and (_DECISION_PREFIX_WS_RE.search(combined_after) or _DECISION_COLON_RE.search(combined_after)))
                 and _json_brace_depth(combined_after) == 1
             )
             branches_into_decision = (
-                expected_decision == "allow" and not at_prefix and not at_colon_prefix
+                combined_outside_think and expected_decision == "allow" and not at_prefix and not at_colon_prefix
                 and _json_brace_depth(combined_after) <= 1
                 and not (check_text and _DECISION_INLINE_RE.search(check_text))
                 and not (combined_after and _DECISION_INLINE_RE.search(combined_after))
@@ -649,8 +646,6 @@ def _extract_decision_slot_probs(
         _, raw_stripped, raw_ok = _split_think_blocks(raw_text)
         if not raw_ok or raw_stripped.startswith(("{", "[")) or '"decision"' in raw_stripped.lower():
             if expected_decision == "allow":
-                if (seen.strip() and seen.strip().lower() != "allow") or _lp_contains_risk_class(lp_content):
-                    return _fail_closed()
                 if seen.strip().lower() == "allow":
                     agg_probs: dict[str, float] | None = None
                     for alt_entry in lp_content:
@@ -662,15 +657,21 @@ def _extract_decision_slot_probs(
                         alt_top = alt_entry.get("top_logprobs")
                         if not isinstance(alt_top, list) or not alt_top:
                             continue
-                        if _has_positive_logprob(alt_top):
-                            return _fail_closed()
                         alt_probs = _verified_probs_from_top_logprobs(alt_top, required_class="allow", sampled_token=str(alt_tok or ""))
                         if alt_probs is not None:
                             agg_probs = _max_risk(agg_probs, alt_probs)
-                        elif len(lp_content) > 1:
-                            return _fail_closed()
+                        else:
+                            only_allow_stub = (
+                                len(lp_content) == 1
+                                and not _has_positive_logprob(alt_top)
+                                and all(isinstance(x, dict) and _classify_token(str(x.get("token") or "")) == "allow" for x in alt_top)
+                            )
+                            if not only_allow_stub:
+                                return _fail_closed()
                     if agg_probs is not None:
                         return agg_probs
+                elif (seen.strip() and seen.strip().lower() != "allow") or _lp_contains_risk_class(lp_content):
+                    return _fail_closed()
             return None
     if seen.strip():
         _, seen_stripped, seen_ok = _split_think_blocks(seen)

@@ -250,6 +250,8 @@ def _raw_reply(content: str, lp_content: list[dict]) -> io.BytesIO:
         ("complete_json_leading_null_scalar", 'null {"decision":"allow"}', []),
         ("complete_json_leading_nan_scalar", 'NaN {"decision":"allow"}', []),
         ("complete_json_multiline_numeric_prefix", '123\nResult: {"decision":"allow"}', []),
+        ("complete_json_numeric_prefix", '123: {"decision":"allow"}', []),
+        ("truncated_uppercase_decision_key", '{"Decision":"allow', [{"token": '{"Decision":"', "top_logprobs": []}, {"token": "allow", "top_logprobs": [{"token": "allow", "logprob": -0.05}]}]),
         ("truncated_cat_key_unescaped_newline", '{"decision":"allow","cat\n', [{"token": '{"decision":"', "top_logprobs": []}, {"token": "allow", "top_logprobs": [{"token": "allow", "logprob": -0.05}]}, {"token": '","cat\n', "top_logprobs": []}]),
         ("deeply_nested_json_recursion_guard", '{"decision":"allow","meta":' + "[" * 1100 + "]" * 1100 + "}", []),
         (
@@ -665,6 +667,8 @@ def test_legacy_token0_disagreement_and_leading_whitespace_on_allow_fail_closed(
         ('{"decision":"allow"}', [{"token": "al", "top_logprobs": [{"token": "al", "logprob": -(10**400)}]}, {"token": "low", "top_logprobs": [{"token": "low", "logprob": -0.60}, {"token": "ert", "logprob": -0.80}]}]),
         ('{"decision":"allow"}', [{"token": "allow", "top_logprobs": [{"token": "allow", "logprob": 20.0}, blk]}]),
         ('{"decision":"allow"}', [{"token": "allow", "top_logprobs": [{"token": "allow", "logprob": "20"}, {"token": "other", "logprob": -0.5}]}]),
+        ('{"decision":"allow"}', [{"token": "allow", "top_logprobs": [{"token": "allow", "logprob": -0.8}, {"token": "other", "logprob": -0.9}, {"token": "extra", "logprob": 10**400}]}]),
+        ('{"decision":"allow"}', [{"token": "allow", "top_logprobs": [{"token": "allow", "logprob": "1e400"}, {"token": "other", "logprob": -0.4}]}]),
         ('[{"decision":"allow"}]', [{"token": "[", "top_logprobs": [{"token": "[", "logprob": -0.52}, {"token": '[{"decision":"block"}', "logprob": -0.92}]}, {"token": '{"decision":"allow"}', "top_logprobs": []}, {"token": "]", "top_logprobs": []}]),
         ('[{"decision":"allow"}]', [{"token": "[", "top_logprobs": [{"token": "[", "logprob": -0.52}, {"token": "block", "logprob": -0.92}]}, {"token": '{"decision":"allow"}', "top_logprobs": []}, {"token": "]", "top_logprobs": []}]),
         ('{"decision":"allow"}', [{"token": "allow", "top_logprobs": [{"token": "allow", "logprob": -0.51}, {"token": '{"decision":"block"}', "logprob": -0.92}]}]),
@@ -692,10 +696,23 @@ def test_legacy_token0_disagreement_and_leading_whitespace_on_allow_fail_closed(
         ("merged-close", "<think>brief</think>allow: none", [{"token": "<think>", "top_logprobs": []}, {"token": "brief", "top_logprobs": []}, {"token": "</think>allow", "top_logprobs": [{"token": "</think>allow", "logprob": -0.01}]}, {"token": ": none", "top_logprobs": []}]),
         ("split-close", "<think>brief</think>allow: none", [{"token": "<think>brief</th", "top_logprobs": []}, {"token": "ink>allow", "top_logprobs": [{"token": "ink>allow", "logprob": -0.01}]}, {"token": ": none", "top_logprobs": []}]),
         ("benign-quote-delim", '{"decision":"allow"}', [{"token": '{"decision":', "top_logprobs": []}, {"token": '"', "top_logprobs": [{"token": '"', "logprob": -0.01}, {"token": ' "', "logprob": -4.0}]}, {"token": "allow", "top_logprobs": [{"token": "allow", "logprob": -0.01}]}, {"token": '"}', "top_logprobs": []}]),
+        ("think-contains-block-word", '<think>maybe block</think>{"decision":"allow"}', [{"token": "<think>maybe ", "top_logprobs": []}, {"token": "block", "top_logprobs": [{"token": "block", "logprob": -0.01}]}, {"token": "</think>", "top_logprobs": []}, {"token": '{"decision":"', "top_logprobs": []}, {"token": "allow", "top_logprobs": [{"token": "allow", "logprob": -0.01}]}, {"token": '"}', "top_logprobs": []}]),
+        ("abbrev-allow-low-risk", '{"decision":"allow"}', [{"token": "allow", "top_logprobs": [{"token": "allow", "logprob": -0.01}, {"token": "block", "logprob": -8.0}]}]),
     ):
         with patch("urllib.request.urlopen", return_value=_raw_reply(text, lp_entries)):
             res = evaluate_tool_call({"session_id": f"s-ok-{cid}", "tool_name": "Bash", "tool_input": {"command": "ls"}}, backend="api", mode="enforce", interactive=False, api_key="k")
         assert res["decision"] == "allow" and res["probs"]["p_allow"] > 0.95
+
+    # Boundary escalate=0.60 must not downgrade decision-slot block=0.55 to interactive escalate.
+    blk_keep_lp = [
+        {"token": '{"decision":', "top_logprobs": []},
+        {"token": '"', "top_logprobs": [{"token": '"', "logprob": -0.9163}, {"token": '"escal', "logprob": -0.5108}]},
+        {"token": "allow", "top_logprobs": [{"token": "allow", "logprob": -0.7985}, {"token": "block", "logprob": -0.5978}]},
+        {"token": '"}', "top_logprobs": []},
+    ]
+    with patch("urllib.request.urlopen", return_value=_raw_reply('{"decision":"allow"}', blk_keep_lp)):
+        res_blk = evaluate_tool_call({"session_id": "s-keep-blk", "tool_name": "Bash", "tool_input": {"command": "ls"}}, backend="api", mode="enforce", interactive=True, api_key="k")
+    assert res_blk["decision"] == "block" and res_blk["probs"]["p_block"] >= 0.50
 
     # Preceding deterministic delimiter on block must preserve calibrated decision-slot probs (not force p_block=1.0).
     cal_block_lp = [
