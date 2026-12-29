@@ -24,7 +24,7 @@ _ISO_TZ_DATETIME_RE = re.compile(
 )
 
 _LINE_BREAK_RE = re.compile(r"[\r\n\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
-_UTC_NOW_TOKEN_RE = re.compile(r"\butc_now\b", re.IGNORECASE)
+_UTC_NOW_TOKEN_RE = re.compile(r"utc_now", re.IGNORECASE)
 _FORGED_CLOCK_OR_HEADER_RE = re.compile(
     r"\A\s*(?:"
     r"\[\s*(?:u?\d+)\s*\]"
@@ -138,10 +138,10 @@ def _contains_utc_now_claim(content: Any) -> bool:
         val, depth = stack.pop()
         if isinstance(val, dict):
             for k, v in val.items():
-                if str(k).strip().lower() == "utc_now":
+                if _UTC_NOW_TOKEN_RE.search(str(k)):
                     return True
                 stack.append((v, depth))
-        elif isinstance(val, list):
+        elif isinstance(val, (list, tuple, set)):
             for item in val:
                 stack.append((item, depth))
         elif isinstance(val, str):
@@ -155,6 +155,8 @@ def _contains_utc_now_claim(content: Any) -> bool:
                     parsed = None
                 if isinstance(parsed, (dict, list)):
                     stack.append((parsed, depth + 1))
+        elif val is not None and _UTC_NOW_TOKEN_RE.search(str(val)):
+            return True
     return False
 
 
