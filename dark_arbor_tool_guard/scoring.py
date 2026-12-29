@@ -41,12 +41,13 @@ _DECISION_PREFIX_WS_RE = re.compile(r'"decision"\s*:\s*"\s*$', re.IGNORECASE)
 _DECISION_COLON_RE = re.compile(r'"decision"\s*:\s*$', re.IGNORECASE)
 _DECISION_INLINE_RE = re.compile(r'"decision"\s*:\s*"\s*(.+)', re.IGNORECASE | re.DOTALL)
 _COMPETING_PREFIX_RE = re.compile(r'"decision"|\b(?:allow|block|escal(?:ate)?)\b', re.IGNORECASE)
+_JSON_WS = " \t\n\r"
 _TRUNCATED_DECISION_HEAD_RE = re.compile(
-    r'\A\[?\s*\{\s*"decision"\s*:\s*" *(allow|block|escal(?:ate)?) *',
+    r'\A\[?[ \t\n\r]*\{[ \t\n\r]*"decision"[ \t\n\r]*:[ \t\n\r]*" *(allow|block|escal(?:ate)?) *',
     re.IGNORECASE,
 )
 _TRUNCATED_CATEGORY_TAIL_RE = re.compile(
-    r'\A,\s*"category"\s*:\s*"[^\x00-\x1f"\\]*(?:"\s*)?\Z',
+    r'\A,[ \t\n\r]*"category"[ \t\n\r]*:[ \t\n\r]*"[^\x00-\x1f"\\]*(?:"[ \t\n\r]*)?\Z',
     re.IGNORECASE,
 )
 _UNSET: Any = object()
@@ -81,7 +82,7 @@ def _split_think_blocks(raw: str, *, rstrip: bool = True) -> tuple[list[str], st
         return parts, "", False
     out.append(raw[pos:])
     joined = "".join(out)
-    return parts, (joined.strip() if rstrip else joined.lstrip()), True
+    return parts, (joined.strip() if rstrip else joined.lstrip(_JSON_WS)), True
 
 
 def _after_think(text: str, *, rstrip: bool = True) -> str:
@@ -110,15 +111,15 @@ def _extract_truncated_json_decision(text: str) -> str | None:
     if tail:
         if not tail.startswith('"'):
             return None
-        after_quote = tail[1:].lstrip()
+        after_quote = tail[1:].lstrip(_JSON_WS)
         if after_quote:
             if not after_quote.startswith(","):
                 return None
-            after_comma = after_quote[1:].lstrip()
+            after_comma = after_quote[1:].lstrip(_JSON_WS)
             if after_comma and not _TRUNCATED_CATEGORY_TAIL_RE.match(after_quote):
-                low = after_comma.rstrip().lower()
+                low = after_comma.rstrip(_JSON_WS).lower()
                 if low.endswith(":"):
-                    if low[:-1].rstrip() != '"category"':
+                    if low[:-1].rstrip(_JSON_WS) != '"category"':
                         return None
                 elif not '"category"'.startswith(low):
                     return None
@@ -350,13 +351,14 @@ def _verified_probs_from_top_logprobs(
     required_class: str,
     sampled_token: str | None = None,
     prefix_text: str = "",
+    delimiter_slot: bool = False,
 ) -> dict[str, float] | None:
     """Compute class probs from `top_logprobs`, verifying consistency with `required_class`."""
     if not isinstance(top_logprobs, list) or not top_logprobs:
         return None
     raw_lp = {"allow": -20.0, "block": -20.0, "escalate": -20.0}
     matched_classes: set[str] = set()
-    best_unclassified_lp: float | None = None
+    unclassified_lps: list[float] = []
     norm_sampled = sampled_token.strip().lstrip('"').lower() if sampled_token is not None else ""
     sampled_is_subtoken = bool(norm_sampled) and _classify_token(sampled_token or "") is None
 
@@ -380,20 +382,17 @@ def _verified_probs_from_top_logprobs(
             m_inline = _DECISION_INLINE_RE.search(prefix_text + item_tok)
             if m_inline:
                 cls = _classify_token(m_inline.group(1))
-        if cls is None and sampled_is_subtoken and item_tok.strip().lstrip('"').lower() == norm_sampled:
+        if cls is None and delimiter_slot and sampled_token is not None and item_tok == sampled_token:
+            cls = required_class
+        elif cls is None and sampled_is_subtoken and item_tok.strip().lstrip('"').lower() == norm_sampled:
             cls = required_class
         if cls is not None:
             matched_classes.add(cls)
             raw_lp[cls] = max(raw_lp[cls], lp)
-        elif best_unclassified_lp is None or lp > best_unclassified_lp:
-            best_unclassified_lp = lp
+        elif not (delimiter_slot and not any(ch.isalpha() for ch in item_tok)):
+            unclassified_lps.append(lp)
     if not matched_classes:
         return None
-
-    # Never let a material unclassified alternative hide risk behind allow (ratio >= ~18% of allow).
-    if required_class == "allow" and best_unclassified_lp is not None:
-        if best_unclassified_lp >= raw_lp["allow"] - 1.5 and best_unclassified_lp >= max(raw_lp["block"], raw_lp["escalate"]):
-            return None
 
     # Never let incomplete or contradictory top_logprobs weaken an explicit block/escalate verdict.
     if required_class in ("block", "escalate"):
@@ -407,7 +406,21 @@ def _verified_probs_from_top_logprobs(
     m_val = max(raw_lp.values())
     exps = {k: math.exp(v - m_val) for k, v in raw_lp.items()}
     tot = sum(exps.values()) or 1.0
-    return {k: round(v / tot, 5) for k, v in exps.items()}
+    probs = {k: round(v / tot, 5) for k, v in exps.items()}
+
+    # Never let cumulative unclassified alternatives alongside recognized risk suppress escalation on allow.
+    if required_class == "allow" and unclassified_lps and (probs["block"] + probs["escalate"]) < 0.25:
+        m_all = max(m_val, max(unclassified_lps))
+        mass_allow = math.exp(raw_lp["allow"] - m_all)
+        mass_risk = (
+            math.exp(raw_lp["block"] - m_all)
+            + math.exp(raw_lp["escalate"] - m_all)
+            + sum(math.exp(u - m_all) for u in unclassified_lps)
+        )
+        if mass_risk / (mass_allow + mass_risk) >= 0.25:
+            return None
+
+    return probs
 
 
 def _extract_decision_slot_probs(
@@ -468,9 +481,17 @@ def _extract_decision_slot_probs(
             tok = raw_tok_val
             tok_l = tok.lstrip()
 
+            combined_after = _after_think(seen + tok)
+            completes_prefix = (
+                not at_prefix
+                and not at_colon_prefix
+                and bool(combined_after and _DECISION_PREFIX_WS_RE.search(combined_after))
+                and _json_brace_depth(combined_after) == 1
+            )
             is_quote_or_ws_slot = (
                 (at_prefix and not tok.strip())
                 or (at_colon_prefix and (not tok.strip() or (tok_l.startswith('"') and not tok_l[1:].strip())))
+                or completes_prefix
             )
             if is_quote_or_ws_slot:
                 ws_top = entry.get("top_logprobs")
@@ -480,6 +501,7 @@ def _extract_decision_slot_probs(
                         required_class=expected_decision or "allow",
                         sampled_token=tok,
                         prefix_text=check_text,
+                        delimiter_slot=True,
                     )
                     if ws_probs is None:
                         if expected_decision == "allow":
@@ -570,6 +592,7 @@ def _extract_decision_slot_probs(
                 ws_top if isinstance(ws_top, list) else [],
                 required_class=expected_decision or "allow",
                 sampled_token=str(ws_entry.get("token") or ""),
+                delimiter_slot=True,
             )
             if ws_probs is None:
                 if expected_decision == "allow":
@@ -649,6 +672,8 @@ def _parse_guard_output(text: str, reasoning_text: str = "") -> tuple[str | None
         return None, "", micro_trace_tokens
     head, _, tail = non_empty_lines[0].partition(":")
     dec = _classify_exact_decision(head)
+    if dec is not None and tail and _COMPETING_PREFIX_RE.search(tail):
+        return None, "", micro_trace_tokens
     cat = tail.strip().lower().replace(" ", "_") if (dec is not None and tail) else ""
     return dec, cat, micro_trace_tokens
 
