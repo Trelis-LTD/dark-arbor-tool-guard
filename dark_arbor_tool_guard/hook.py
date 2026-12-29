@@ -141,6 +141,7 @@ from dark_arbor_tool_guard.prompt import (
 )
 from dark_arbor_tool_guard.scoring import (
     _CATEGORY_DESCRIPTIONS,
+    _JSON_WS,
     _TOKEN_TO_CLASS,
     _after_think,
     _classify_token,
@@ -295,7 +296,7 @@ def _score_openai_compat(
     raw_message = choice.get("message")
     message = raw_message if isinstance(raw_message, dict) else {}
     raw_content = str(message.get("content") or "")
-    text = raw_content.strip()
+    text = raw_content.strip(_JSON_WS)
     reasoning_text = str(message.get("reasoning_content") or message.get("reasoning") or "").strip()
 
     parsed_decision, parsed_category, micro_trace_tokens = _parse_guard_output(text, reasoning_text)

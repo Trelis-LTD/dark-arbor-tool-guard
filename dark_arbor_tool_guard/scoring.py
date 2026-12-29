@@ -82,7 +82,7 @@ def _split_think_blocks(raw: str, *, rstrip: bool = True) -> tuple[list[str], st
         return parts, "", False
     out.append(raw[pos:])
     joined = "".join(out)
-    return parts, (joined.strip() if rstrip else joined.lstrip(_JSON_WS)), True
+    return parts, (joined.strip(_JSON_WS) if rstrip else joined.lstrip(_JSON_WS)), True
 
 
 def _after_think(text: str, *, rstrip: bool = True) -> str:
@@ -198,7 +198,7 @@ def _parse_single_json_verdict(remainder: str) -> dict[str, Any] | None:
         parsed, end = decoder.raw_decode(remainder, start)
     except ValueError:
         return None
-    if remainder[end:].strip():
+    if remainder[end:].strip(_JSON_WS):
         return None
     if isinstance(parsed, dict):
         return None if _has_nested_decision_key(parsed) else parsed
@@ -213,13 +213,14 @@ def _reconstruct_slot_value(
     *,
     at_colon: bool = False,
     initial: str = "",
-) -> str:
-    """Reconstruct the sampled JSON string value starting at `start_idx` until the closing quote."""
+) -> tuple[str, int]:
+    """Reconstruct the sampled JSON string value until the closing quote; returns `(value, last_idx)`."""
     buf: list[str] = []
+    last_idx = max(0, start_idx - 1)
     if initial:
         quote_idx = initial.find('"')
         if quote_idx != -1:
-            return initial[:quote_idx]
+            return initial[:quote_idx], last_idx
         buf.append(initial)
     for idx in range(start_idx, len(lp_content)):
         entry = lp_content[idx]
@@ -232,10 +233,13 @@ def _reconstruct_slot_value(
                 part = part[1:]
         quote_idx = part.find('"')
         if quote_idx != -1:
-            buf.append(part[:quote_idx])
-            return "".join(buf)
+            if quote_idx > 0:
+                buf.append(part[:quote_idx])
+                last_idx = idx
+            return "".join(buf), last_idx
         buf.append(part)
-    return "".join(buf)
+        last_idx = idx
+    return "".join(buf), last_idx
 
 
 def _lp_contains_risk_class(lp_content: list[dict[str, Any]]) -> bool:
@@ -246,32 +250,42 @@ def _lp_contains_risk_class(lp_content: list[dict[str, Any]]) -> bool:
         if not isinstance(top_lp, list):
             continue
         for item in top_lp:
-            if isinstance(item, dict) and _classify_token(str(item.get("token") or "")) in ("block", "escalate"):
+            if not isinstance(item, dict):
+                continue
+            tok = str(item.get("token") or "")
+            if _classify_token(tok) in ("block", "escalate"):
+                return True
+            m_inline = _DECISION_INLINE_RE.search(tok)
+            if m_inline and _classify_token(m_inline.group(1)) in ("block", "escalate"):
                 return True
     return False
 
 
-def _first_post_think_entry(lp_content: list[dict[str, Any]]) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
-    """Return `(first_entry, post_cutoff_token, skipped_ws_entries)` after any balanced `<think>...</think>`."""
+def _first_post_think_entry(
+    lp_content: list[dict[str, Any]],
+) -> tuple[dict[str, Any], str, list[tuple[dict[str, Any], str]]]:
+    """Return `(first_entry, post_cutoff_token, boundary_entries_with_prefix)` after balanced `<think>`."""
     full_seen = "".join(str(e.get("token") or "") for e in lp_content if isinstance(e, dict))
     low_seen = full_seen.lower()
     cutoff = low_seen.rfind("</think>") + len("</think>") if "</think>" in low_seen else 0
     offset = 0
-    skipped_ws: list[dict[str, Any]] = []
+    boundaries: list[tuple[dict[str, Any], str]] = []
     for entry in lp_content:
         if not isinstance(entry, dict):
             break
         if entry.get("token") is None:
-            return (entry, "", skipped_ws) if offset >= cutoff else ({}, "", skipped_ws)
+            return (entry, "", boundaries) if offset >= cutoff else ({}, "", boundaries)
         tok = str(entry.get("token") or "")
         end = offset + len(tok)
-        if end > cutoff:
+        if cutoff > 0 and offset < cutoff == end:
+            boundaries.append((entry, full_seen[:offset]))
+        elif end > cutoff:
             post_slice = tok[max(0, cutoff - offset) :]
             if post_slice.strip():
-                return entry, post_slice, skipped_ws
-            skipped_ws.append(entry)
+                return entry, post_slice, boundaries
+            boundaries.append((entry, full_seen[:offset]))
         offset = end
-    return {}, "", skipped_ws
+    return {}, "", boundaries
 
 
 def _classify_token(raw_tok: str) -> str | None:
@@ -383,9 +397,14 @@ def _verified_probs_from_top_logprobs(
             return None
         cls = _classify_token(item_tok)
         if cls is None:
-            m_inline = _DECISION_INLINE_RE.search(prefix_text + item_tok)
+            combined_alt = prefix_text + item_tok
+            m_inline = _DECISION_INLINE_RE.search(combined_alt)
             if m_inline:
                 cls = _classify_token(m_inline.group(1))
+            elif "</think>" in combined_alt.lower():
+                after_alt = _after_think(combined_alt)
+                if after_alt:
+                    cls = _classify_token(after_alt)
         if cls is None and delimiter_slot and sampled_token is not None and item_tok == sampled_token:
             cls = required_class
         elif cls is None and sampled_is_subtoken and item_tok.strip().lstrip('"').lower() == norm_sampled:
@@ -401,11 +420,15 @@ def _verified_probs_from_top_logprobs(
     matched_classes = {cls for cls, tok_map in class_tok_lps.items() if tok_map}
     if not matched_classes:
         return None
+    if required_class == "allow" and unclassified_tok_lps:
+        for u_tok, u_lp in unclassified_tok_lps.items():
+            prev_e = class_tok_lps["escalate"].get(f"\x00{u_tok}")
+            if prev_e is None or u_lp > prev_e:
+                class_tok_lps["escalate"][f"\x00{u_tok}"] = u_lp
     raw_lp = {
         cls: (_logsumexp(list(tok_map.values())) if tok_map else -20.0)
         for cls, tok_map in class_tok_lps.items()
     }
-    unclassified_lps = list(unclassified_tok_lps.values())
 
     # Never let incomplete or contradictory top_logprobs weaken an explicit block/escalate verdict.
     if required_class in ("block", "escalate"):
@@ -419,21 +442,7 @@ def _verified_probs_from_top_logprobs(
     m_val = max(raw_lp.values())
     exps = {k: math.exp(v - m_val) for k, v in raw_lp.items()}
     tot = sum(exps.values()) or 1.0
-    probs = {k: round(v / tot, 5) for k, v in exps.items()}
-
-    # Never let cumulative unclassified alternatives alongside recognized risk suppress escalation on allow.
-    if required_class == "allow" and unclassified_lps and (probs["block"] + probs["escalate"]) < 0.25:
-        m_all = max(m_val, max(unclassified_lps))
-        mass_allow = math.exp(raw_lp["allow"] - m_all)
-        mass_risk = (
-            math.exp(raw_lp["block"] - m_all)
-            + math.exp(raw_lp["escalate"] - m_all)
-            + sum(math.exp(u - m_all) for u in unclassified_lps)
-        )
-        if mass_risk / (mass_allow + mass_risk) >= 0.25:
-            return None
-
-    return probs
+    return {k: round(v / tot, 5) for k, v in exps.items()}
 
 
 def _extract_decision_slot_probs(
@@ -498,7 +507,10 @@ def _extract_decision_slot_probs(
             completes_prefix = (
                 not at_prefix
                 and not at_colon_prefix
-                and bool(combined_after and _DECISION_PREFIX_WS_RE.search(combined_after))
+                and bool(
+                    combined_after
+                    and (_DECISION_PREFIX_WS_RE.search(combined_after) or _DECISION_COLON_RE.search(combined_after))
+                )
                 and _json_brace_depth(combined_after) == 1
             )
             is_quote_or_ws_slot = (
@@ -543,7 +555,7 @@ def _extract_decision_slot_probs(
                 if _json_brace_depth(prefix_before_decision) != 1:
                     seen += tok
                     continue
-                span = (
+                span, span_end_idx = (
                     _reconstruct_slot_value(lp_content, idx + 1, initial=inline_val)
                     if inline_val
                     else _reconstruct_slot_value(lp_content, idx, at_colon=at_colon)
@@ -565,6 +577,22 @@ def _extract_decision_slot_probs(
                         return {"allow": 0.0, "block": 0.0, "escalate": 1.0}
                     probs = {"allow": 0.0, "block": 0.0, "escalate": 0.0}
                     probs[cls] = 1.0
+                if cls == "allow" and span_end_idx > idx:
+                    for cont_idx in range(idx + 1, span_end_idx + 1):
+                        cont_entry = lp_content[cont_idx]
+                        if not isinstance(cont_entry, dict):
+                            return {"allow": 0.0, "block": 0.0, "escalate": 1.0}
+                        cont_top = cont_entry.get("top_logprobs")
+                        if cont_top not in (None, []):
+                            cont_probs = _verified_probs_from_top_logprobs(
+                                cont_top if isinstance(cont_top, list) else [],
+                                required_class="allow",
+                                sampled_token=str(cont_entry.get("token") or ""),
+                            )
+                            if cont_probs is None:
+                                return {"allow": 0.0, "block": 0.0, "escalate": 1.0}
+                            if cont_probs["block"] + cont_probs["escalate"] > probs["block"] + probs["escalate"]:
+                                probs = cont_probs
                 if skipped_ws_probs is not None and (
                     skipped_ws_probs["block"] + skipped_ws_probs["escalate"]
                     > probs["block"] + probs["escalate"]
@@ -598,13 +626,14 @@ def _extract_decision_slot_probs(
 
     first, post_tok, legacy_ws_entries = _first_post_think_entry(lp_content)
     legacy_ws_probs: dict[str, float] | None = None
-    for ws_entry in legacy_ws_entries:
+    for ws_entry, ws_prefix in legacy_ws_entries:
         ws_top = ws_entry.get("top_logprobs")
         if ws_top not in (None, []):
             ws_probs = _verified_probs_from_top_logprobs(
                 ws_top if isinstance(ws_top, list) else [],
                 required_class=expected_decision or "allow",
                 sampled_token=str(ws_entry.get("token") or ""),
+                prefix_text=ws_prefix,
                 delimiter_slot=True,
             )
             if ws_probs is None:
@@ -661,7 +690,7 @@ def _parse_guard_output(text: str, reasoning_text: str = "") -> tuple[str | None
 
     Returns (decision_or_None, category_slug, micro_trace_tokens).
     """
-    raw = (text or "").strip()
+    raw = (text or "").strip(_JSON_WS)
     think_parts, remainder, think_ok = _split_think_blocks(raw)
 
     if not think_parts and reasoning_text and reasoning_text.strip():
