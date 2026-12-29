@@ -295,9 +295,11 @@ def _render_prompt_v2(
 
 
 def _extract_taint_line_len(prompt: str) -> int:
-    for line in prompt.splitlines():
-        if line.startswith("Session Taint Ledger: "):
-            return len(line)
+    head, sep, _ = prompt.rpartition("\n\nProposed action:\n")
+    if sep:
+        head_lines = head.splitlines()
+        if head_lines and head_lines[-1].startswith("Session Taint Ledger: "):
+            return len(head_lines[-1])
     return 0
 
 

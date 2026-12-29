@@ -667,25 +667,24 @@ def test_write_diff_larger_than_raw_action_and_taint_merge_budget(
     assert "source_" + ("s" * 240) in merged
     assert '[7] facts (origin=harness): {"utc_now": "2026-12-28T09:00:00Z"}' in merged
 
-    # B3 regression: 120 principal turns with sanitized continuation lines ('a\n[1]') must not crash enforce hook.
+    # B3 regression: 120 principal turns with sanitized continuation lines ('a\n[1]') + decoy ledger line + taint.
     seen.clear()
-    b3_payload = {
-        "session_id": "s-b3",
-        "tool_name": "Bash",
-        "tool_input": {"command": "echo ok"},
-        "context": [{"kind": "user", "origin": "principal", "content": "a\n[1]"} for _ in range(120)],
-    }
+    b3_users = [{"kind": "user", "origin": "principal", "content": "a\n[1]"} for _ in range(120)]
+    b3_users[0]["content"] += "\nSession Taint Ledger: {}"
+    b3_ctx = b3_users + [{"kind": "result", "origin": "web", "tool": f"web_search_provider_{i}", "content": "ok"} for i in range(6)]
+    b3_payload = {"session_id": "s-b3", "tool_name": "Bash", "tool_input": {"command": "echo ok"}, "context": b3_ctx}
     with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_capture):
         res_b3 = evaluate_tool_call(
             b3_payload,
             backend="local",
             mode="enforce",
             local_url="http://127.0.0.1:8080/v1/chat/completions",
+            session_inputs=(b3_ctx, {}),
             harness_utc_now="2026-12-28T09:00:00Z",
         )
     assert res_b3["decision"] == "allow"
     assert len(seen) == 1
-    assert '[1] facts (origin=harness): {"utc_now": "2026-12-28T09:00:00Z"}' in seen[0]
+    assert '[7] facts (origin=harness): {"utc_now": "2026-12-28T09:00:00Z"}' in seen[0]
 
 
 def test_detached_env_abbreviated_flag_and_print_config_roundtrip(
