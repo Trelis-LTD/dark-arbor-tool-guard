@@ -76,6 +76,61 @@ def _top_lp_closes_think_tag(top_lp: Any, tail_before: str) -> bool:
     return False
 
 
+def _classify_candidate_alternative(
+    prefix_text: str,
+    item_tok: str,
+    *,
+    outside_think: bool = True,
+) -> str | None:
+    """Structurally classify a `top_logprobs` alternative using the same RFC 8259 parsers as output scoring."""
+    raw_combined = prefix_text + item_tok
+    _, after_alt, think_ok = _split_think_blocks(raw_combined)
+    if not think_ok:
+        return None
+    if not after_alt:
+        return None
+
+    # 1. Exact complete verdict (handles escaped keys like `{"decisi\u006fn":"block"}` and rejects spoofed prose/multiline allow).
+    dec = _parse_guard_output(after_alt)[0]
+    if dec is not None:
+        return dec
+
+    # 2. Structurally valid truncated JSON verdict (handles split `{"decision` + `":"block`, escaped keys, etc.).
+    trunc = _extract_truncated_json_decision(after_alt)
+    if trunc is not None:
+        return trunc
+
+    # 3. Split JSON fragment when `prefix_text` is a trailing window inside an object (e.g. `...,"decision` + `":"block`).
+    if prefix_text and not after_alt.startswith(("{", "[")):
+        key_idx = after_alt.rfind('"')
+        if key_idx != -1:
+            for quote_pos in (after_alt.rfind('"decision'), after_alt.rfind('"decisi')):
+                if quote_pos != -1:
+                    frag = "{" + after_alt[quote_pos:]
+                    frag_dec = _parse_guard_output(frag)[0] or _extract_truncated_json_decision(frag)
+                    if frag_dec is not None:
+                        return frag_dec
+
+    # 4. General JSON prefix with extra keys before `"decision"` (e.g. `{"a":1,"decision":"block`):
+    #    locate the genuine RFC 8259 `"decision"` value structurally (never matching escaped decoy keys).
+    if after_alt.startswith(("{", "[")):
+        slot = _locate_json_decision_value_span(after_alt, 0)
+        if slot is not None:
+            _, _, val_start, val_end = slot
+            slot_cls = _classify_exact_decision(after_alt[val_start:val_end])
+            if slot_cls in ("block", "escalate"):
+                return slot_cls
+            if slot_cls == "allow" and prefix_text and _is_valid_allow_token(after_alt[val_start:]):
+                return "allow"
+
+    # 5. Legacy post-think token when outside `<think>` or right after `</think>`.
+    if outside_think or "</think>" in raw_combined.lower():
+        post_cls = _classify_post_think_alt(after_alt)
+        if post_cls in ("block", "escalate"):
+            return post_cls
+    return None
+
+
 def _top_lp_branches_into_decision(top_lp: Any, raw_prefix: str, *, outside_think: bool) -> bool:
     if not isinstance(top_lp, list):
         return False
@@ -87,11 +142,7 @@ def _top_lp_branches_into_decision(top_lp: Any, raw_prefix: str, *, outside_thin
             continue
         if outside_think and _classify_post_think_alt(item_tok) in ("block", "escalate"):
             return True
-        combined = _after_think(raw_prefix + item_tok)
-        if combined and (
-            _DECISION_INLINE_RE.search(combined)
-            or _classify_post_think_alt(combined) in ("block", "escalate")
-        ):
+        if _classify_candidate_alternative(raw_prefix, item_tok, outside_think=outside_think) in ("block", "escalate"):
             return True
     return False
 
@@ -228,25 +279,11 @@ def _verified_probs_from_top_logprobs(
         if cls == "allow" and not _is_valid_allow_token(item_tok):
             cls = None
         if cls is None:
-            combined_alt = _after_think(prefix_text + item_tok) or (prefix_text + item_tok)
-            m_inline = _DECISION_INLINE_RE.search(combined_alt)
-            if m_inline:
-                inline_cls = _classify_token(m_inline.group(1))
-                if inline_cls == "allow" and not _is_valid_allow_token(m_inline.group(1)):
-                    inline_cls = None
-                cls = inline_cls
-            elif "</think>" in (prefix_text + item_tok).lower():
-                after_alt = _after_think(prefix_text + item_tok)
-                if after_alt:
-                    post_cls = _classify_post_think_alt(after_alt)
-                    if post_cls == "allow" and not _is_valid_allow_token(after_alt):
-                        post_cls = None
-                    cls = post_cls
-            elif not prefix_text.strip():
-                post_cls = _classify_post_think_alt(item_tok)
-                if post_cls == "allow" and not _is_valid_allow_token(item_tok):
-                    post_cls = None
-                cls = post_cls
+            cls = _classify_candidate_alternative(
+                prefix_text,
+                item_tok,
+                outside_think=not prefix_text.lstrip().lower().startswith("<think>"),
+            )
         if cls is None and delimiter_slot and sampled_token is not None and item_tok == sampled_token:
             cls = required_class
         elif cls is None and sampled_is_subtoken and item_tok.strip().lstrip('"').lower() == norm_sampled:
@@ -292,14 +329,21 @@ def _verified_probs_from_top_logprobs(
 
 
 def _validate_allow_stream_structure(lp_content: list[Any]) -> bool:
-    """Reject malformed entries, omitted multi-entry tokens, non-list top_logprobs, or invalid logprobs."""
+    """Reject malformed entries, invalid/empty sampled tokens, non-list top_logprobs, or invalid logprobs."""
     multi = len(lp_content) > 1
     for entry in lp_content:
         if not isinstance(entry, dict):
             return False
-        if multi:
-            tok = entry.get("token")
+        if "token" in entry:
+            tok = entry["token"]
             if not isinstance(tok, str) or not tok:
+                return False
+        elif multi:
+            return False
+        else:
+            # Single-entry omitted-token compatibility requires explicit non-empty top_logprobs evidence.
+            top_check = entry.get("top_logprobs")
+            if not isinstance(top_check, list) or not top_check:
                 return False
         if "logprob" in entry and _parse_valid_logprob(entry["logprob"]) is None:
             return False
@@ -505,10 +549,13 @@ def _extract_decision_slot_probs(
             return None
         raw_is_legacy = "{" not in raw_stripped and "[" not in raw_stripped
 
-    if expected_decision is not None and full_seen.strip():
+    if full_seen.strip():
         seen_dec = _parse_guard_output(full_seen)[0] or _extract_truncated_json_decision(full_seen)
-        if seen_dec != expected_decision:
-            return _fail_closed() if expected_decision == "allow" else None
+        if expected_decision is not None:
+            if seen_dec != expected_decision:
+                return _fail_closed() if expected_decision == "allow" else None
+        elif ("{" in full_seen or "[" in full_seen) and seen_dec is None:
+            return None
 
     spans, cutoff, think_ok = _think_block_spans(full_seen)
     if not think_ok:

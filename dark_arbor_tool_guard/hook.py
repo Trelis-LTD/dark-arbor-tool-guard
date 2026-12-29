@@ -148,6 +148,7 @@ from dark_arbor_tool_guard.scoring import (
     _classify_token,
     _extract_category_and_reason,
     _extract_decision_slot_probs,
+    _extract_truncated_json_decision,
     _parse_guard_output,
     _probs_from_top_logprobs,
 )
@@ -313,9 +314,10 @@ def _score_openai_compat(
         probs: dict[str, float] | None = {"allow": 0.0, "block": 0.0, "escalate": 1.0}
     else:
         probs = _extract_decision_slot_probs(lp_content, parsed_decision=parsed_decision, raw_text=raw_content)
-    # The parsers are lenient, so also check that the model itself wrote a decision. One cut off after it still counts.
-    readable = (parsed_decision is not None or probs is not None) and bool(
-        _STATED_DECISION_RE.search(_after_think(text)))
+    # Both _parse_guard_output and _extract_decision_slot_probs strictly verify a stated decision.
+    readable = parsed_decision is not None or (
+        probs is not None and (bool(_STATED_DECISION_RE.search(_after_think(text))) or _extract_truncated_json_decision(raw_content) is not None)
+    )
     if not readable:
         probs = {"allow": 0.0, "block": 0.0, "escalate": 1.0}
         decision_label = "escalate"

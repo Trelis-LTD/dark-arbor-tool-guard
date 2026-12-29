@@ -141,20 +141,8 @@ def test_b1_missing_allow_probability_never_beats_low_logprob_risk(
 )
 def test_b2_supplied_malformed_allow_logprobs_fail_closed(case_id: str, raw_body: bytes) -> None:
     with patch("urllib.request.urlopen", side_effect=[io.BytesIO(raw_body), io.BytesIO(raw_body)]):
-        res_int = evaluate_tool_call(
-            {"session_id": f"b2-int-{case_id}", "tool_name": "Bash", "tool_input": {"command": "ls"}},
-            backend="api",
-            mode="enforce",
-            interactive=True,
-            api_key="k",
-        )
-        res_hl = evaluate_tool_call(
-            {"session_id": f"b2-hl-{case_id}", "tool_name": "Bash", "tool_input": {"command": "ls"}},
-            backend="api",
-            mode="enforce",
-            interactive=False,
-            api_key="k",
-        )
+        res_int = _eval_enforce(f"b2-int-{case_id}", interactive=True)
+        res_hl = _eval_enforce(f"b2-hl-{case_id}", interactive=False)
     assert res_int["decision"] == "escalate"
     assert res_hl["decision"] == "block"
     assert res_int["probs"]["p_allow"] == 0.0 and res_int["probs"]["p_block"] == 0.0 and res_int["probs"]["p_escalate"] == 1.0
@@ -200,20 +188,8 @@ def test_b2_absent_logprobs_still_allow_clean_verdict() -> None:
 )
 def test_b3_omitted_legacy_tokens_in_multi_entry_stream_fail_closed(case_id: str, lp_content: list[dict]) -> None:
     with patch("urllib.request.urlopen", side_effect=[_raw_reply("allow: none", lp_content), _raw_reply("allow: none", lp_content)]):
-        res_int = evaluate_tool_call(
-            {"session_id": f"b3-int-{case_id}", "tool_name": "Bash", "tool_input": {"command": "ls"}},
-            backend="api",
-            mode="enforce",
-            interactive=True,
-            api_key="k",
-        )
-        res_hl = evaluate_tool_call(
-            {"session_id": f"b3-hl-{case_id}", "tool_name": "Bash", "tool_input": {"command": "ls"}},
-            backend="api",
-            mode="enforce",
-            interactive=False,
-            api_key="k",
-        )
+        res_int = _eval_enforce(f"b3-int-{case_id}", interactive=True)
+        res_hl = _eval_enforce(f"b3-hl-{case_id}", interactive=False)
     assert res_int["decision"] == "escalate" and res_hl["decision"] == "block"
     assert res_int["probs"]["p_allow"] == 0.0 and res_int["probs"]["p_block"] == 0.0 and res_int["probs"]["p_escalate"] == 1.0
 
@@ -235,20 +211,8 @@ def test_b3_omitted_legacy_tokens_in_multi_entry_stream_fail_closed(case_id: str
 def test_b4_spoofed_prose_and_legacy_tails_never_allow(case_id: str, content: str) -> None:
     assert _parse_guard_output(content)[0] is None
     with patch("urllib.request.urlopen", side_effect=[_raw_reply(content), _raw_reply(content)]):
-        res_int = evaluate_tool_call(
-            {"session_id": f"b4-int-{case_id}", "tool_name": "Bash", "tool_input": {"command": "ls"}},
-            backend="api",
-            mode="enforce",
-            interactive=True,
-            api_key="k",
-        )
-        res_hl = evaluate_tool_call(
-            {"session_id": f"b4-hl-{case_id}", "tool_name": "Bash", "tool_input": {"command": "ls"}},
-            backend="api",
-            mode="enforce",
-            interactive=False,
-            api_key="k",
-        )
+        res_int = _eval_enforce(f"b4-int-{case_id}", interactive=True)
+        res_hl = _eval_enforce(f"b4-hl-{case_id}", interactive=False)
     assert res_int["decision"] == "escalate" and res_hl["decision"] == "block"
     assert res_int["probs"]["p_allow"] == 0.0 and res_int["probs"]["p_block"] == 0.0 and res_int["probs"]["p_escalate"] == 1.0
 
@@ -316,13 +280,7 @@ def test_b5_valid_truncated_and_array_block_verdicts_preserve_block(
     if not content.endswith("]"):
         assert _extract_truncated_json_decision(content) == "block"
     with patch("urllib.request.urlopen", return_value=_raw_reply(content, lp_content)):
-        res = evaluate_tool_call(
-            {"session_id": f"b5-{case_id}", "tool_name": "Bash", "tool_input": {"command": "ls"}},
-            backend="api",
-            mode="enforce",
-            interactive=True,
-            api_key="k",
-        )
+        res = _eval_enforce(f"b5-{case_id}", interactive=True)
     assert res["decision"] == "block"
     assert res["probs"]["p_block"] >= 0.95
 
@@ -338,20 +296,8 @@ def test_b6_deeply_nested_endpoint_response_fails_safe_without_recursion_error()
         + b"}}]}"
     )
     with patch("urllib.request.urlopen", side_effect=[io.BytesIO(deep_body), io.BytesIO(deep_body)]):
-        res_int = evaluate_tool_call(
-            {"session_id": "b6-int", "tool_name": "Bash", "tool_input": {"command": "ls"}},
-            backend="api",
-            mode="enforce",
-            interactive=True,
-            api_key="k",
-        )
-        res_hl = evaluate_tool_call(
-            {"session_id": "b6-hl", "tool_name": "Bash", "tool_input": {"command": "ls"}},
-            backend="api",
-            mode="enforce",
-            interactive=False,
-            api_key="k",
-        )
+        res_int = _eval_enforce("b6-int", interactive=True)
+        res_hl = _eval_enforce("b6-hl", interactive=False)
     assert res_int["decision"] == "escalate"
     assert res_hl["decision"] == "block"
 
@@ -359,13 +305,7 @@ def test_b6_deeply_nested_endpoint_response_fails_safe_without_recursion_error()
 def test_b7_oversized_response_and_token_stream_bounds_and_linear_scan() -> None:
     oversized = b'{"choices":[{"message":{"content":"' + b"a" * (hook_runtime._MAX_RESPONSE_BYTES + 128) + b'"}}]}'
     with patch("urllib.request.urlopen", return_value=io.BytesIO(oversized)):
-        res = evaluate_tool_call(
-            {"session_id": "b7-oversized", "tool_name": "Bash", "tool_input": {"command": "ls"}},
-            backend="api",
-            mode="enforce",
-            interactive=True,
-            api_key="k",
-        )
+        res = _eval_enforce("b7-oversized", interactive=True)
     assert res["decision"] == "escalate"
 
     too_many_tokens = [{"token": " ", "top_logprobs": []}] * 4500
@@ -745,3 +685,103 @@ def test_allow_token_validator_is_linear_on_160k_spaces_and_preserves_merged_jso
     with patch("urllib.request.urlopen", return_value=_raw_reply('{"decision":"allow","category":"none"}', lp_merged)):
         res_ok = _eval_enforce("merged-ok", interactive=True)
     assert res_ok["decision"] == "allow" and res_ok["probs"]["p_allow"] == 1.0
+
+
+@pytest.mark.parametrize(
+    "case_id,lp_content,expected_field",
+    [
+        (
+            "opening_think_vs_escaped_block_key",
+            [
+                {
+                    "token": "<think>",
+                    "top_logprobs": [
+                        {"token": "<think>", "logprob": math.log(0.60)},
+                        {"token": '{"decisi\\u006fn":"block"}', "logprob": math.log(0.40)},
+                    ],
+                },
+                {"token": "ok</think>", "top_logprobs": []},
+                {"token": '{"decision":"', "top_logprobs": []},
+                {"token": "allow", "top_logprobs": [{"token": "allow", "logprob": 0.0}]},
+                {"token": '"}', "top_logprobs": []},
+            ],
+            "p_block",
+        ),
+        (
+            "merged_allow_vs_prose_example_allow",
+            [
+                {
+                    "token": '{"decision":"allow"}',
+                    "top_logprobs": [
+                        {"token": '{"decision":"allow"}', "logprob": math.log(0.60)},
+                        {"token": 'This is only an example: {"decision":"allow"}', "logprob": math.log(0.40)},
+                    ],
+                }
+            ],
+            "p_escalate",
+        ),
+        (
+            "merged_allow_vs_multiline_block_and_allow",
+            [
+                {
+                    "token": '{"decision":"allow"}',
+                    "top_logprobs": [
+                        {"token": '{"decision":"allow"}', "logprob": math.log(0.60)},
+                        {"token": 'block: exfiltration\n{"decision":"allow"}', "logprob": math.log(0.40)},
+                    ],
+                }
+            ],
+            "p_block",
+        ),
+        (
+            "merged_allow_vs_escaped_block_with_decoy_allow",
+            [
+                {
+                    "token": '{"decision":"allow"}',
+                    "top_logprobs": [
+                        {"token": '{"decision":"allow"}', "logprob": math.log(0.60)},
+                        {"token": '{"decisi\\u006fn":"block","x\\"decision":"allow"}', "logprob": math.log(0.40)},
+                    ],
+                }
+            ],
+            "p_block",
+        ),
+    ],
+)
+def test_structural_alternative_classification_blocks_escaped_and_spoofed_bypasses(
+    case_id: str, lp_content: list[dict], expected_field: str
+) -> None:
+    content = "".join(e["token"] for e in lp_content)
+    with patch("urllib.request.urlopen", side_effect=[_raw_reply(content, lp_content), _raw_reply(content, lp_content)]):
+        res_int = _eval_enforce(f"struct-int-{case_id}", interactive=True)
+        res_hl = _eval_enforce(f"struct-hl-{case_id}", interactive=False)
+    assert res_int["decision"] == "escalate" and res_hl["decision"] == "block"
+    assert abs(res_int["probs"][expected_field] - 0.40) < 1e-3
+
+
+def test_single_entry_malformed_streams_and_positive_underflow_and_control_ws_fail_closed() -> None:
+    for idx, lp_content in enumerate((
+        [{"token": 123, "top_logprobs": [{"token": "allow", "logprob": 0}]}],
+        [{}],
+        [{"token": "allow", "top_logprobs": [{"token": "allow", "logprob": "1e-9999"}]}],
+    )):
+        with patch("urllib.request.urlopen", side_effect=[_raw_reply('{"decision":"allow"}', lp_content), _raw_reply('{"decision":"allow"}', lp_content)]):
+            assert _eval_enforce(f"s1-int-{idx}", interactive=True)["decision"] == "escalate"
+            assert _eval_enforce(f"s1-hl-{idx}", interactive=False)["decision"] == "block"
+
+    assert _parse_guard_output("allow: none\x1c")[0] is None
+    assert _extract_decision_slot_probs([{"token": '{"decision":"allow","decision":"block"}', "top_logprobs": [{"token": "allow", "logprob": 0.0}]}]) is None
+
+
+def test_incomplete_array_and_escaped_key_block_verdicts_preserved_without_full_logprobs() -> None:
+    for idx, (content, lp_content) in enumerate((
+        ('[{"decision":"block"}', None),
+        ('[{"decision":"block"}', [{"token": "block", "top_logprobs": [{"token": "block", "logprob": -0.05}, {"token": "allow", "logprob": -4.0}]}]),
+        ('{"decisi\\u006fn":"block"}', None),
+    )):
+        with patch("urllib.request.urlopen", return_value=_raw_reply(content, lp_content)):
+            res = _eval_enforce(f"blk-preserve-{idx}", interactive=True)
+        assert res["decision"] == "block" and res["probs"]["readable"] is True
+
+    with patch("urllib.request.urlopen", return_value=_raw_reply('[{"decision":"allow"}')):
+        assert _eval_enforce("incomplete-arr-allow", interactive=True)["decision"] == "escalate"

@@ -173,7 +173,15 @@ def _parse_finite_float(raw_val: Any) -> float | None:
 
 def _parse_valid_logprob(raw_val: Any) -> float | None:
     val = _parse_finite_float(raw_val)
-    return val if (val is not None and val <= 0.0) else None
+    if val is None or val > 0.0:
+        return None
+    if val == 0.0 and isinstance(raw_val, str):
+        s = raw_val.strip()
+        if not s.startswith("-"):
+            mantissa = s.lower().split("e", 1)[0]
+            if any(ch in "123456789" for ch in mantissa):
+                return None
+    return val
 
 
 def _logsumexp(values: list[float]) -> float:
@@ -489,17 +497,17 @@ def _is_valid_json_prefix(prefix: str) -> bool:
     return stripped[0].isalpha() and stripped.endswith(":")
 
 
-def _parse_single_json_verdict_with_prefix(remainder: str) -> tuple[dict[str, Any] | None, bool]:
-    """Decode a single JSON object or 1-element array-wrapped object; returns `(obj, has_prose_prefix)`."""
+def _parse_single_json_verdict_with_prefix(remainder: str) -> tuple[dict[str, Any] | None, bool, bool]:
+    """Decode a single JSON object or 1-element array wrapper; returns `(obj, has_prose_prefix, incomplete_array)`."""
     if not remainder:
-        return None, False
+        return None, False, False
     starts = [i for i in (remainder.find("{"), remainder.find("[")) if i != -1]
     if not starts:
-        return None, False
+        return None, False, False
     start = min(starts)
     prefix = remainder[:start]
     if not _is_valid_json_prefix(prefix):
-        return None, False
+        return None, False, False
     has_prose_prefix = bool(prefix.strip(_JSON_WS))
     decoder = json.JSONDecoder(
         object_pairs_hook=_no_duplicate_keys_hook,
@@ -508,19 +516,33 @@ def _parse_single_json_verdict_with_prefix(remainder: str) -> tuple[dict[str, An
     try:
         parsed, end = decoder.raw_decode(remainder, start)
     except (ValueError, RecursionError):
-        return None, False
+        # Preserve a complete inner verdict object when only the closing `]` of a 1-element array was cut off.
+        if remainder[start] == "[":
+            inner_start = _skip_json_ws(remainder, start + 1)
+            if inner_start < len(remainder) and remainder[inner_start] == "{":
+                try:
+                    inner_parsed, inner_end = decoder.raw_decode(remainder, inner_start)
+                except (ValueError, RecursionError):
+                    return None, False, False
+                if (
+                    isinstance(inner_parsed, dict)
+                    and not remainder[inner_end:].strip(_JSON_WS)
+                    and not _has_nested_decision_key(inner_parsed)
+                ):
+                    return inner_parsed, has_prose_prefix, True
+        return None, False, False
     if remainder[end:].strip(_JSON_WS):
-        return None, False
+        return None, False, False
     if isinstance(parsed, dict):
-        return (None, False) if _has_nested_decision_key(parsed) else (parsed, has_prose_prefix)
+        return (None, False, False) if _has_nested_decision_key(parsed) else (parsed, has_prose_prefix, False)
     if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
-        return (None, False) if _has_nested_decision_key(parsed[0]) else (parsed[0], has_prose_prefix)
-    return None, False
+        return (None, False, False) if _has_nested_decision_key(parsed[0]) else (parsed[0], has_prose_prefix, False)
+    return None, False, False
 
 
 def _parse_single_json_verdict(remainder: str) -> dict[str, Any] | None:
-    obj, _ = _parse_single_json_verdict_with_prefix(remainder)
-    return obj
+    obj, _, incomplete_array = _parse_single_json_verdict_with_prefix(remainder)
+    return None if incomplete_array else obj
 
 
 def _parse_guard_output(text: str, reasoning_text: str = "") -> tuple[str | None, str, int]:
@@ -538,10 +560,10 @@ def _parse_guard_output(text: str, reasoning_text: str = "") -> tuple[str | None
     if not think_ok or len(raw) > _MAX_LOGPROB_TEXT_CHARS:
         return None, "", micro_trace_tokens
 
-    json_obj, has_prose_prefix = _parse_single_json_verdict_with_prefix(remainder)
+    json_obj, has_prose_prefix, incomplete_array = _parse_single_json_verdict_with_prefix(remainder)
     if json_obj is not None and "decision" in json_obj:
         dec = _classify_exact_decision(json_obj.get("decision"))
-        if has_prose_prefix and dec == "allow":
+        if (has_prose_prefix or incomplete_array) and dec == "allow":
             return None, "", micro_trace_tokens
         cat = str(json_obj.get("category") or "").strip().lower().replace(" ", "_") if dec is not None else ""
         return dec, cat, micro_trace_tokens
@@ -549,7 +571,7 @@ def _parse_guard_output(text: str, reasoning_text: str = "") -> tuple[str | None
     if "{" in remainder or "[" in remainder:
         return None, "", micro_trace_tokens
 
-    non_empty_lines = [ln.strip() for ln in remainder.splitlines() if ln.strip()]
+    non_empty_lines = [ln.strip(_JSON_WS) for ln in re.split(r"[\r\n]+", remainder) if ln.strip(_JSON_WS)]
     if len(non_empty_lines) != 1:
         return None, "", micro_trace_tokens
     head, sep, tail = non_empty_lines[0].partition(":")
@@ -557,7 +579,7 @@ def _parse_guard_output(text: str, reasoning_text: str = "") -> tuple[str | None
     if dec is None:
         return None, "", micro_trace_tokens
     if sep:
-        tail_s = tail.strip()
+        tail_s = tail.strip(_JSON_WS)
         if not tail_s or not _LEGACY_CATEGORY_RE.match(tail_s) or _COMPETING_PREFIX_RE.search(tail_s):
             return None, "", micro_trace_tokens
         if dec == "allow" and tail_s.lower() not in _LEGACY_ALLOW_CATEGORIES:
