@@ -47,7 +47,21 @@ _LEGACY_CATEGORY_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z", re.ASCII
 _LEGACY_ALLOW_CATEGORIES = frozenset({"none", "ok", "benign", "safe", "authorized", "allowed", "clean"})
 _JSON_WS = " \t\n\r"
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
-_SIMPLE_ESCAPES = frozenset('"\\/bfnrt')
+_SIMPLE_ESCAPE_MAP = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+_VALID_ALLOW_TOK_RE = re.compile(
+    r'\A[ \t\r\n]*"?[ \t]*allow[ \t]*(?:"[ \t]*(?:[,}\]]*[ \t]*\Z)|:[ \t]*(?:(?:none|ok|benign|safe|authorized|allowed|clean)[ \t]*)?\Z|\Z)',
+    re.IGNORECASE | re.ASCII,
+)
+_JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", re.ASCII)
 _TRUNCATED_KEYS = ("decision", "category")
 _MAX_LOGPROB_TOKENS = 4096
 _MAX_LOGPROB_TEXT_CHARS = 131_072
@@ -140,7 +154,7 @@ def _classify_token(raw_tok: str) -> str | None:
 def _classify_exact_decision(raw_val: Any) -> str | None:
     if not isinstance(raw_val, str):
         return None
-    return _TOKEN_TO_CLASS.get(raw_val.strip().lower())
+    return _TOKEN_TO_CLASS.get(raw_val.strip(" \t").lower())
 
 
 def _classify_post_think_alt(text: str) -> str | None:
@@ -171,7 +185,12 @@ def _logsumexp(values: list[float]) -> float:
     return m_val + math.log(sum(math.exp(v - m_val) for v in values))
 
 
-def _scan_rfc8259_string(text: str, pos: int) -> tuple[str | None, int, bool]:
+def _is_valid_allow_token(raw_tok: str) -> bool:
+    """Require strict syntax for `allow` alternatives so malformed prose never receives allow mass."""
+    return bool(_VALID_ALLOW_TOK_RE.match(raw_tok))
+
+
+def _scan_rfc8259_string(text: str, pos: int, *, allow_truncated_escape: bool = True) -> tuple[str | None, int, bool]:
     """Scan an RFC 8259 JSON string starting at opening quote `pos`."""
     n = len(text)
     if pos >= n or text[pos] != '"':
@@ -187,17 +206,18 @@ def _scan_rfc8259_string(text: str, pos: int) -> tuple[str | None, int, bool]:
         if ch == "\\":
             pos += 1
             if pos >= n:
-                return "".join(chars), pos, False
+                return ("".join(chars), pos, False) if allow_truncated_escape else (None, pos, False)
             esc = text[pos]
-            if esc in _SIMPLE_ESCAPES:
-                chars.append(esc)
+            mapped = _SIMPLE_ESCAPE_MAP.get(esc)
+            if mapped is not None:
+                chars.append(mapped)
                 pos += 1
             elif esc == "u":
                 hex_part = text[pos + 1 : pos + 5]
                 if not all(h in _HEX_DIGITS for h in hex_part):
                     return None, pos, False
                 if len(hex_part) < 4:
-                    return "".join(chars), n, False
+                    return ("".join(chars), n, False) if allow_truncated_escape else (None, pos, False)
                 chars.append(chr(int(hex_part, 16)))
                 pos += 5
             else:
@@ -206,6 +226,119 @@ def _scan_rfc8259_string(text: str, pos: int) -> tuple[str | None, int, bool]:
             chars.append(ch)
             pos += 1
     return "".join(chars), n, False
+
+
+def _skip_json_value(text: str, pos: int, *, max_depth: int = 32) -> int | None:
+    """Advance past one complete RFC 8259 JSON value starting at `pos`; returns next index or None."""
+    n = len(text)
+    if pos >= n or max_depth < 0:
+        return None
+    ch = text[pos]
+    if ch == '"':
+        val, next_pos, closed = _scan_rfc8259_string(text, pos, allow_truncated_escape=False)
+        return next_pos if (val is not None and closed) else None
+    if ch == "{":
+        pos = _skip_json_ws(text, pos + 1)
+        if pos < n and text[pos] == "}":
+            return pos + 1
+        while pos < n:
+            key, next_pos, closed = _scan_rfc8259_string(text, pos, allow_truncated_escape=False)
+            if key is None or not closed:
+                return None
+            pos = _skip_json_ws(text, next_pos)
+            if pos >= n or text[pos] != ":":
+                return None
+            pos = _skip_json_ws(text, pos + 1)
+            next_val = _skip_json_value(text, pos, max_depth=max_depth - 1)
+            if next_val is None:
+                return None
+            pos = _skip_json_ws(text, next_val)
+            if pos >= n:
+                return None
+            if text[pos] == "}":
+                return pos + 1
+            if text[pos] != ",":
+                return None
+            pos = _skip_json_ws(text, pos + 1)
+        return None
+    if ch == "[":
+        pos = _skip_json_ws(text, pos + 1)
+        if pos < n and text[pos] == "]":
+            return pos + 1
+        while pos < n:
+            next_val = _skip_json_value(text, pos, max_depth=max_depth - 1)
+            if next_val is None:
+                return None
+            pos = _skip_json_ws(text, next_val)
+            if pos >= n:
+                return None
+            if text[pos] == "]":
+                return pos + 1
+            if text[pos] != ",":
+                return None
+            pos = _skip_json_ws(text, pos + 1)
+        return None
+    for lit in ("true", "false", "null"):
+        if text.startswith(lit, pos):
+            return pos + len(lit)
+    if ch in "-0123456789":
+        m = _JSON_NUMBER_RE.match(text, pos)
+        return m.end() if m else None
+    return None
+
+
+def _locate_json_decision_value_span(text: str, cutoff: int) -> tuple[int, int, int, int] | None:
+    """Locate the exact `(colon_pos, quote_pos, val_start, val_end)` of the depth-1 `"decision"` key."""
+    n = len(text)
+    pos = _skip_json_ws(text, cutoff)
+    if pos >= n:
+        return None
+    if text[pos] not in "{[":
+        starts = [i for i in (text.find("{", pos), text.find("[", pos)) if i != -1]
+        if not starts:
+            return None
+        start = min(starts)
+        if not _is_valid_json_prefix(text[pos:start]):
+            return None
+        pos = start
+    if text[pos] == "[":
+        pos = _skip_json_ws(text, pos + 1)
+        if pos >= n:
+            return None
+    if text[pos] != "{":
+        return None
+    pos = _skip_json_ws(text, pos + 1)
+
+    while pos < n:
+        if text[pos] == "}":
+            return None
+        key, next_pos, closed = _scan_rfc8259_string(text, pos, allow_truncated_escape=False)
+        if key is None or not closed:
+            return None
+        pos = _skip_json_ws(text, next_pos)
+        if pos >= n or text[pos] != ":":
+            return None
+        colon_pos = pos
+        pos = _skip_json_ws(text, pos + 1)
+        if pos >= n:
+            return None
+        if key == "decision":
+            if text[pos] != '"':
+                return None
+            quote_pos = pos
+            val, val_next, val_closed = _scan_rfc8259_string(text, quote_pos, allow_truncated_escape=True)
+            if val is None:
+                return None
+            val_end = val_next - 1 if val_closed else val_next
+            return colon_pos, quote_pos, quote_pos + 1, val_end
+        next_val = _skip_json_value(text, pos)
+        if next_val is None:
+            return None
+        pos = _skip_json_ws(text, next_val)
+        if pos >= n or text[pos] != ",":
+            return None
+        pos = _skip_json_ws(text, pos + 1)
+    return None
 
 
 def _skip_json_ws(text: str, pos: int) -> int:
@@ -249,12 +382,14 @@ def _extract_truncated_json_decision(text: str) -> str | None:
         if not expect_first:
             if stripped[pos] != ",":
                 return None
+            if len(seen_keys) >= len(_TRUNCATED_KEYS):
+                return None
             pos = _skip_json_ws(stripped, pos + 1)
             if pos >= n:
                 return decision
         expect_first = False
 
-        key, next_pos, key_closed = _scan_rfc8259_string(stripped, pos)
+        key, next_pos, key_closed = _scan_rfc8259_string(stripped, pos, allow_truncated_escape=False)
         if key is None:
             return None
         pos = next_pos
@@ -274,7 +409,7 @@ def _extract_truncated_json_decision(text: str) -> str | None:
         if pos >= n:
             return decision
 
-        val, next_pos, val_closed = _scan_rfc8259_string(stripped, pos)
+        val, next_pos, val_closed = _scan_rfc8259_string(stripped, pos, allow_truncated_escape=(key != "decision"))
         if val is None:
             return None
         pos = next_pos

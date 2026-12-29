@@ -485,13 +485,16 @@ def _wall_clock_deadline(deadline: float | None, *, label: str) -> Iterator[None
 
 
 def _read_response_bounded(resp: Any, *, max_bytes: int = _MAX_RESPONSE_BYTES) -> bytes:
-    """Read an HTTP response with a hard byte ceiling so oversized bodies fail safely."""
+    """Read an HTTP response with a hard byte ceiling while preserving IncompleteRead detection."""
     try:
         raw_body = resp.read(max_bytes + 1)
     except TypeError:
         raw_body = resp.read()
     if len(raw_body) > max_bytes:
         raise json.JSONDecodeError("response body too large", "", 0)
+    expected_remaining = getattr(resp, "length", None)
+    if isinstance(expected_remaining, int) and expected_remaining > 0:
+        raise http.client.IncompleteRead(raw_body, expected_remaining)
     return raw_body
 
 

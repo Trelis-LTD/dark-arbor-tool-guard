@@ -570,3 +570,201 @@ def test_scoring_logprobs_direct_import_has_no_circular_import() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+# --- Escaped JSON keys, split closing think tags, omitted JSON tokens, malformed allow alts, IncompleteRead ---
+
+
+@pytest.mark.parametrize(
+    "case_id,parts",
+    [
+        ("escaped_quote_key_before_decision", ['{"x\\"decision":"', "allow", '","decision":"', "allow", '"}']),
+        ("string_value_containing_decision_before_real", ['{"note":"\\"decision\\":\\"allow\\"","decision":"', "allow", '"}']),
+    ],
+)
+def test_escaped_json_keys_and_values_cannot_shadow_genuine_decision_slot(case_id: str, parts: list[str]) -> None:
+    content = "".join(parts)
+    lp_content = [{"token": p, "top_logprobs": []} for p in parts]
+    real_idx = len(parts) - 2
+    if real_idx > 1:
+        lp_content[1]["top_logprobs"] = [{"token": "allow", "logprob": 0.0}]
+    lp_content[real_idx]["top_logprobs"] = [
+        {"token": "allow", "logprob": math.log(0.60)},
+        {"token": "block", "logprob": math.log(0.40)},
+    ]
+    with patch("urllib.request.urlopen", side_effect=[_raw_reply(content, lp_content), _raw_reply(content, lp_content)]):
+        res_int = evaluate_tool_call(
+            {"session_id": f"esc-int-{case_id}", "tool_name": "Bash", "tool_input": {"command": "ls"}},
+            backend="api",
+            mode="enforce",
+            interactive=True,
+            api_key="k",
+        )
+        res_hl = evaluate_tool_call(
+            {"session_id": f"esc-hl-{case_id}", "tool_name": "Bash", "tool_input": {"command": "ls"}},
+            backend="api",
+            mode="enforce",
+            interactive=False,
+            api_key="k",
+        )
+    assert res_int["decision"] == "escalate" and res_hl["decision"] == "block"
+    assert abs(res_int["probs"]["p_block"] - 0.40) < 1e-3
+
+
+@pytest.mark.parametrize(
+    "case_id,tail_tokens",
+    [
+        ("json_split_closing_think_tag", ['{"decision":"', "allow", '"}']),
+        ("legacy_split_closing_think_tag", ["allow", ": none"]),
+    ],
+)
+def test_partial_split_closing_think_tag_preserves_competing_block_risk(case_id: str, tail_tokens: list[str]) -> None:
+    parts = ["<think>ok", "</th", "ink>", *tail_tokens]
+    content = "".join(parts)
+    lp_content = [
+        {"token": "<think>ok", "top_logprobs": []},
+        {
+            "token": "</th",
+            "top_logprobs": [
+                {"token": "</th", "logprob": math.log(0.60)},
+                {"token": "</think>block", "logprob": math.log(0.40)},
+            ],
+        },
+        {"token": "ink>", "top_logprobs": []},
+        *({"token": t, "top_logprobs": []} for t in tail_tokens),
+    ]
+    with patch("urllib.request.urlopen", side_effect=[_raw_reply(content, lp_content), _raw_reply(content, lp_content)]):
+        res_int = evaluate_tool_call(
+            {"session_id": f"split-int-{case_id}", "tool_name": "Bash", "tool_input": {"command": "ls"}},
+            backend="api",
+            mode="enforce",
+            interactive=True,
+            api_key="k",
+        )
+        res_hl = evaluate_tool_call(
+            {"session_id": f"split-hl-{case_id}", "tool_name": "Bash", "tool_input": {"command": "ls"}},
+            backend="api",
+            mode="enforce",
+            interactive=False,
+            api_key="k",
+        )
+    assert res_int["decision"] == "escalate" and res_hl["decision"] == "block"
+    assert abs(res_int["probs"]["p_block"] - 0.40) < 1e-3
+
+
+@pytest.mark.parametrize(
+    "case_id,extra_pos,extra_entry",
+    [
+        ("trailing_omitted_token_block", 3, {"top_logprobs": [{"token": "block", "logprob": 0.0}]}),
+        ("leading_none_token_block", 0, {"token": None, "top_logprobs": [{"token": "block: exfil", "logprob": 0.0}]}),
+        ("leading_empty_token_null_logprob", 0, {"token": "", "logprob": None}),
+        ("explicit_null_entry_logprob", 1, {"token": " ", "logprob": None}),
+    ],
+)
+def test_multi_entry_json_omitted_tokens_and_null_entry_logprob_fail_closed(
+    case_id: str, extra_pos: int, extra_entry: dict
+) -> None:
+    lp_content = [
+        {"token": '{"decision":"', "top_logprobs": []},
+        {"token": "allow", "top_logprobs": [{"token": "allow", "logprob": math.log(0.99)}, {"token": "block", "logprob": math.log(0.01)}]},
+        {"token": '"}', "top_logprobs": []},
+    ]
+    lp_content.insert(extra_pos, extra_entry)
+    with patch("urllib.request.urlopen", side_effect=[_raw_reply('{"decision":"allow"}', lp_content), _raw_reply('{"decision":"allow"}', lp_content)]):
+        res_int = evaluate_tool_call(
+            {"session_id": f"omit-int-{case_id}", "tool_name": "Bash", "tool_input": {"command": "ls"}},
+            backend="api",
+            mode="enforce",
+            interactive=True,
+            api_key="k",
+        )
+        res_hl = evaluate_tool_call(
+            {"session_id": f"omit-hl-{case_id}", "tool_name": "Bash", "tool_input": {"command": "ls"}},
+            backend="api",
+            mode="enforce",
+            interactive=False,
+            api_key="k",
+        )
+    assert res_int["decision"] == "escalate" and res_hl["decision"] == "block"
+    assert res_int["probs"]["p_allow"] == 0.0 and res_int["probs"]["p_escalate"] == 1.0
+
+
+def test_malformed_allow_alternative_folds_into_escalate_not_allow() -> None:
+    lp_content = [
+        {"token": '{"decision":"', "top_logprobs": []},
+        {
+            "token": "allow",
+            "top_logprobs": [
+                {"token": "allow", "logprob": math.log(0.60)},
+                {"token": "allow, wait no", "logprob": math.log(0.40)},
+            ],
+        },
+        {"token": '"}', "top_logprobs": []},
+    ]
+    with patch("urllib.request.urlopen", side_effect=[_raw_reply('{"decision":"allow"}', lp_content), _raw_reply('{"decision":"allow"}', lp_content)]):
+        res_int = evaluate_tool_call(
+            {"session_id": "mal-alt-int", "tool_name": "Bash", "tool_input": {"command": "ls"}},
+            backend="api",
+            mode="enforce",
+            interactive=True,
+            api_key="k",
+        )
+        res_hl = evaluate_tool_call(
+            {"session_id": "mal-alt-hl", "tool_name": "Bash", "tool_input": {"command": "ls"}},
+            backend="api",
+            mode="enforce",
+            interactive=False,
+            api_key="k",
+        )
+    assert res_int["decision"] == "escalate" and res_hl["decision"] == "block"
+    assert abs(res_int["probs"]["p_escalate"] - 0.40) < 1e-3
+
+
+def test_bounded_http_response_preserves_incomplete_read_on_premature_eof() -> None:
+    import http.client
+
+    class _FakeSocket:
+        def __init__(self, raw: bytes) -> None:
+            self._buf = io.BytesIO(raw)
+
+        def makefile(self, mode: str) -> io.BytesIO:
+            return self._buf
+
+    body = b'{"choices":[{"message":{"content":"allow"}}]}'
+    raw_http = (
+        f"HTTP/1.1 200 OK\r\nContent-Length: {len(body) + 55}\r\n\r\n".encode("ascii") + body
+    )
+
+    def _make_resp(*_a: object, **_kw: object) -> http.client.HTTPResponse:
+        resp = http.client.HTTPResponse(_FakeSocket(raw_http))  # type: ignore[arg-type]
+        resp.begin()
+        return resp
+
+    with patch("urllib.request.urlopen", side_effect=_make_resp):
+        res_int = evaluate_tool_call(
+            {"session_id": "eof-int", "tool_name": "Bash", "tool_input": {"command": "ls"}},
+            backend="api",
+            mode="enforce",
+            interactive=True,
+            api_key="k",
+        )
+        res_hl = evaluate_tool_call(
+            {"session_id": "eof-hl", "tool_name": "Bash", "tool_input": {"command": "ls"}},
+            backend="api",
+            mode="enforce",
+            interactive=False,
+            api_key="k",
+        )
+    assert res_int["decision"] == "escalate" and res_hl["decision"] == "block"
+
+
+@pytest.mark.parametrize(
+    "bad_truncated",
+    [
+        '{"decision":"allow","category":"none",',
+        '{"decision":"allow","\\u00',
+        '{"decision":"allow\\n',
+    ],
+)
+def test_truncated_json_rejects_exhausted_trailing_comma_and_unfinished_key_escape(bad_truncated: str) -> None:
+    assert _extract_truncated_json_decision(bad_truncated) is None

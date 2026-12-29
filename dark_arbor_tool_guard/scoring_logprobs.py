@@ -7,9 +7,7 @@ from typing import Any
 
 from dark_arbor_tool_guard.scoring_parse import (
     _COMPETING_PREFIX_RE,
-    _DECISION_COLON_RE,
     _DECISION_INLINE_RE,
-    _DECISION_PREFIX_WS_RE,
     _MAX_LOGPROB_TEXT_CHARS,
     _MAX_LOGPROB_TOKENS,
     _MAX_TOP_LOGPROBS_PER_TOKEN,
@@ -19,14 +17,14 @@ from dark_arbor_tool_guard.scoring_parse import (
     _classify_post_think_alt,
     _classify_token,
     _extract_truncated_json_decision,
+    _is_valid_allow_token,
+    _locate_json_decision_value_span,
     _logsumexp,
     _parse_guard_output,
     _parse_valid_logprob,
     _split_think_blocks,
     _think_block_spans,
 )
-
-_WINDOW_CHARS = 128
 
 
 def _fail_closed() -> dict[str, float]:
@@ -45,61 +43,6 @@ def _max_risk(cur: dict[str, float] | None, cand: dict[str, float] | None) -> di
     return {"allow": p_allow, "block": round(p_block, 5), "escalate": p_esc}
 
 
-def _advance_json_depth(text: str, depth: int, in_str: bool, escaped: bool) -> tuple[int, bool, bool]:
-    """Incrementally update `{` brace depth outside JSON strings in O(len(text))."""
-    for ch in text:
-        if in_str:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_str = False
-        else:
-            if ch == '"':
-                in_str = True
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-    return depth, in_str, escaped
-
-
-def _reconstruct_slot_value(
-    lp_content: list[dict[str, Any]],
-    start_idx: int,
-    *,
-    at_colon: bool = False,
-    initial: str = "",
-) -> tuple[str, int]:
-    """Reconstruct the sampled JSON string value until the closing quote; returns `(value, last_idx)`."""
-    buf: list[str] = []
-    last_idx = max(0, start_idx - 1)
-    if initial:
-        quote_idx = initial.find('"')
-        if quote_idx != -1:
-            return initial[:quote_idx], last_idx
-        buf.append(initial)
-    for idx in range(start_idx, len(lp_content)):
-        entry = lp_content[idx]
-        if not isinstance(entry, dict):
-            break
-        part = str(entry.get("token") or "")
-        if idx == start_idx and at_colon:
-            part = part.lstrip()
-            if part.startswith('"'):
-                part = part[1:]
-        quote_idx = part.find('"')
-        if quote_idx != -1:
-            if quote_idx > 0:
-                buf.append(part[:quote_idx])
-                last_idx = idx
-            return "".join(buf), last_idx
-        buf.append(part)
-        last_idx = idx
-    return "".join(buf), last_idx
-
-
 def _lp_contains_risk_class(lp_content: list[dict[str, Any]]) -> bool:
     for entry in lp_content:
         if not isinstance(entry, dict):
@@ -116,6 +59,20 @@ def _lp_contains_risk_class(lp_content: list[dict[str, Any]]) -> bool:
             m_inline = _DECISION_INLINE_RE.search(tok)
             if m_inline and _classify_token(m_inline.group(1)) in ("block", "escalate"):
                 return True
+    return False
+
+
+def _top_lp_closes_think_tag(top_lp: Any, tail_before: str) -> bool:
+    """Return True if any alternative in `top_lp` closes a `</think>` tag (including split tags)."""
+    if not isinstance(top_lp, list):
+        return False
+    low_tail = tail_before.lower()
+    for item in top_lp:
+        if not isinstance(item, dict):
+            continue
+        tok = item.get("token")
+        if isinstance(tok, str) and "</think>" in (low_tail + tok.lower()):
+            return True
     return False
 
 
@@ -144,9 +101,11 @@ def _boundary_prefix(
     offset: int,
     cutoff: int,
     spans: list[tuple[int, int]],
+    span_idx: int,
 ) -> tuple[str, bool]:
-    """Return `(bounded_prefix, outside_think)` preserving actual pre-token `<think>` state."""
-    for open_start, close_end in spans:
+    """Return `(bounded_prefix, outside_think)` in O(1) using the tracked `span_idx`."""
+    if span_idx < len(spans):
+        open_start, close_end = spans[span_idx]
         if open_start < offset < close_end:
             body_start = open_start + len("<think>")
             return "<think>" + full_seen[max(body_start, offset - 16) : offset], False
@@ -160,10 +119,10 @@ def _first_post_think_entry(
     full_seen: str,
     cutoff: int,
     spans: list[tuple[int, int]],
-) -> tuple[int, dict[str, Any], str, list[tuple[dict[str, Any], int]]]:
-    """Return `(idx, first_entry, post_cutoff_token, boundary_entries_with_offset)` in O(N)."""
+) -> tuple[int, dict[str, Any], str, list[tuple[dict[str, Any], int, int]]]:
+    """Return `(idx, first_entry, post_cutoff_token, boundary_entries_with_offset_and_span_idx)` in O(N)."""
     offset = 0
-    boundaries: list[tuple[dict[str, Any], int]] = []
+    boundaries: list[tuple[dict[str, Any], int, int]] = []
     span_idx = 0
     for idx, entry in enumerate(lp_content):
         if not isinstance(entry, dict):
@@ -177,14 +136,19 @@ def _first_post_think_entry(
         inside_span = span_idx < len(spans) and spans[span_idx][0] < offset < spans[span_idx][1]
         if end < cutoff:
             if not inside_span or (span_idx < len(spans) and end >= spans[span_idx][1]):
-                boundaries.append((entry, offset))
+                boundaries.append((entry, offset, span_idx))
+            elif _top_lp_closes_think_tag(
+                entry.get("top_logprobs"),
+                full_seen[max(spans[span_idx][0] + len("<think>"), offset - 8) : offset],
+            ):
+                boundaries.append((entry, offset, span_idx))
         elif cutoff > 0 and offset < cutoff == end:
-            boundaries.append((entry, offset))
+            boundaries.append((entry, offset, span_idx))
         elif end > cutoff:
             post_slice = tok[max(0, cutoff - offset) :]
             if post_slice.strip():
                 return idx, entry, post_slice, boundaries
-            boundaries.append((entry, offset))
+            boundaries.append((entry, offset, span_idx))
         offset = end
     return -1, {}, "", boundaries
 
@@ -261,17 +225,28 @@ def _verified_probs_from_top_logprobs(
         if lp is None:
             return None
         cls = _classify_token(item_tok)
+        if cls == "allow" and not _is_valid_allow_token(item_tok):
+            cls = None
         if cls is None:
             combined_alt = _after_think(prefix_text + item_tok) or (prefix_text + item_tok)
             m_inline = _DECISION_INLINE_RE.search(combined_alt)
             if m_inline:
-                cls = _classify_token(m_inline.group(1))
+                inline_cls = _classify_token(m_inline.group(1))
+                if inline_cls == "allow" and not _is_valid_allow_token(m_inline.group(1)):
+                    inline_cls = None
+                cls = inline_cls
             elif "</think>" in (prefix_text + item_tok).lower():
                 after_alt = _after_think(prefix_text + item_tok)
                 if after_alt:
-                    cls = _classify_post_think_alt(after_alt)
+                    post_cls = _classify_post_think_alt(after_alt)
+                    if post_cls == "allow" and not _is_valid_allow_token(after_alt):
+                        post_cls = None
+                    cls = post_cls
             elif not prefix_text.strip():
-                cls = _classify_post_think_alt(item_tok)
+                post_cls = _classify_post_think_alt(item_tok)
+                if post_cls == "allow" and not _is_valid_allow_token(item_tok):
+                    post_cls = None
+                cls = post_cls
         if cls is None and delimiter_slot and sampled_token is not None and item_tok == sampled_token:
             cls = required_class
         elif cls is None and sampled_is_subtoken and item_tok.strip().lstrip('"').lower() == norm_sampled:
@@ -317,11 +292,16 @@ def _verified_probs_from_top_logprobs(
 
 
 def _validate_allow_stream_structure(lp_content: list[Any]) -> bool:
-    """Reject malformed entries, non-list top_logprobs, or invalid/overflowing logprob values on allow."""
+    """Reject malformed entries, omitted multi-entry tokens, non-list top_logprobs, or invalid logprobs."""
+    multi = len(lp_content) > 1
     for entry in lp_content:
         if not isinstance(entry, dict):
             return False
-        if entry.get("logprob") is not None and _parse_valid_logprob(entry.get("logprob")) is None:
+        if multi:
+            tok = entry.get("token")
+            if not isinstance(tok, str) or not tok:
+                return False
+        if "logprob" in entry and _parse_valid_logprob(entry["logprob"]) is None:
             return False
         top_lp = entry.get("top_logprobs")
         if top_lp in (None, []):
@@ -346,14 +326,14 @@ def _extract_json_slot_probs(
     spans: list[tuple[int, int]],
     expected_decision: str | None,
 ) -> tuple[bool, dict[str, float] | None]:
-    """Scan JSON tokens in O(N) for the depth-1 decision slot; returns `(found_or_failed, probs)`."""
+    """Locate the exact depth-1 RFC 8259 `"decision"` value span and verify tokens in O(N)."""
+    slot = _locate_json_decision_value_span(full_seen, cutoff)
+    if slot is None:
+        return False, None
+    colon_pos, _quote_pos, val_start, val_end = slot
+
     offset = 0
     span_idx = 0
-    post_window = ""
-    brace_depth = 0
-    in_str = False
-    escaped = False
-    seen_inline_decision = False
     skipped_ws_probs: dict[str, float] | None = None
 
     for idx, entry in enumerate(lp_content):
@@ -362,10 +342,8 @@ def _extract_json_slot_probs(
                 return True, _fail_closed()
             continue
         raw_tok_val = entry.get("token")
-        at_prefix = bool(post_window and _DECISION_PREFIX_WS_RE.search(post_window))
-        at_colon_prefix = bool(post_window and not at_prefix and _DECISION_COLON_RE.search(post_window))
         if not isinstance(raw_tok_val, str):
-            if expected_decision == "allow" and (at_prefix or at_colon_prefix or _lp_contains_risk_class([entry])):
+            if expected_decision == "allow":
                 return True, _fail_closed()
             continue
         tok = raw_tok_val
@@ -373,155 +351,110 @@ def _extract_json_slot_probs(
         while span_idx < len(spans) and spans[span_idx][1] <= offset:
             span_idx += 1
 
+        # Phase 1: Token starts inside or before `<think>` region.
         if offset < cutoff:
             inside_span = span_idx < len(spans) and spans[span_idx][0] < offset < spans[span_idx][1]
             closes_span = span_idx < len(spans) and end >= spans[span_idx][1]
-            if end < cutoff and inside_span and not closes_span:
-                offset = end
-                continue
-            post_part = tok[cutoff - offset :] if end > cutoff else ""
-            branch_prefix, branch_outside_think = _boundary_prefix(full_seen, offset, cutoff, spans)
-            if not post_part:
-                if (
+            branch_prefix, branch_outside_think = _boundary_prefix(full_seen, offset, cutoff, spans, span_idx)
+            if end <= cutoff:
+                ws_top = entry.get("top_logprobs")
+                should_check = (
                     expected_decision == "allow"
-                    and _top_lp_branches_into_decision(
-                        entry.get("top_logprobs"), branch_prefix, outside_think=branch_outside_think
-                    )
-                ):
-                    ws_top = entry.get("top_logprobs")
-                    if ws_top not in (None, []):
-                        ws_probs = _verified_probs_from_top_logprobs(
-                            ws_top if isinstance(ws_top, list) else [],
-                            required_class="allow",
-                            sampled_token=tok,
-                            prefix_text=branch_prefix,
-                            delimiter_slot=True,
+                    and ws_top not in (None, [])
+                    and (
+                        not inside_span
+                        or closes_span
+                        or _top_lp_closes_think_tag(
+                            ws_top,
+                            full_seen[max(spans[span_idx][0] + len("<think>"), offset - 8) : offset],
                         )
-                        if ws_probs is None:
-                            return True, _fail_closed()
-                        skipped_ws_probs = _max_risk(skipped_ws_probs, ws_probs)
+                    )
+                    and _top_lp_branches_into_decision(ws_top, branch_prefix, outside_think=branch_outside_think)
+                )
+                if should_check:
+                    ws_probs = _verified_probs_from_top_logprobs(
+                        ws_top if isinstance(ws_top, list) else [],
+                        required_class="allow",
+                        sampled_token=tok,
+                        prefix_text=branch_prefix,
+                        delimiter_slot=True,
+                    )
+                    if ws_probs is None:
+                        return True, _fail_closed()
+                    skipped_ws_probs = _max_risk(skipped_ws_probs, ws_probs)
                 offset = end
                 continue
-            check_text = ""
-            combined_after = post_part
-            effective_tok = post_part
         else:
-            post_part = tok
-            check_text = post_window
-            combined_after = post_window + post_part
-            effective_tok = post_part
-            branch_prefix = post_window
+            branch_prefix = full_seen[max(cutoff, offset - 64) : offset]
             branch_outside_think = True
 
-        next_depth, next_in_str, next_escaped = _advance_json_depth(post_part, brace_depth, in_str, escaped)
-        tok_l = effective_tok.lstrip()
-        m_inline_combined = None if seen_inline_decision else _DECISION_INLINE_RE.search(combined_after)
+        # Phase 2: Token is before the non-whitespace decision value (prefix / colon / quote / leading ws).
+        overlap_start = max(offset, val_start)
+        overlap_end = min(end, val_end)
+        in_value_non_ws = overlap_start < overlap_end and bool(full_seen[overlap_start:overlap_end].strip())
 
-        completes_prefix = (
-            not at_prefix
-            and not at_colon_prefix
-            and bool(combined_after and (_DECISION_PREFIX_WS_RE.search(combined_after) or _DECISION_COLON_RE.search(combined_after)))
-            and next_depth == 1
-        )
-        branches_into_decision = (
-            expected_decision == "allow"
-            and not at_prefix
-            and not at_colon_prefix
-            and next_depth <= 1
-            and not seen_inline_decision
-            and m_inline_combined is None
-            and _top_lp_branches_into_decision(
-                entry.get("top_logprobs"), branch_prefix, outside_think=branch_outside_think
-            )
-        )
-        is_quote_or_ws_slot = (
-            (at_prefix and not effective_tok.strip())
-            or (at_colon_prefix and (not effective_tok.strip() or (tok_l.startswith('"') and not tok_l[1:].strip())))
-            or completes_prefix
-            or branches_into_decision
-        )
-        if is_quote_or_ws_slot:
+        if not in_value_non_ws:
             ws_top = entry.get("top_logprobs")
             if expected_decision == "allow" and ws_top not in (None, []):
-                ws_probs = _verified_probs_from_top_logprobs(
-                    ws_top if isinstance(ws_top, list) else [],
-                    required_class="allow",
-                    sampled_token=tok,
-                    prefix_text=branch_prefix if branches_into_decision else check_text,
-                    delimiter_slot=True,
-                )
-                if ws_probs is None:
-                    return True, _fail_closed()
-                skipped_ws_probs = _max_risk(skipped_ws_probs, ws_probs)
-            brace_depth, in_str, escaped = next_depth, next_in_str, next_escaped
-            post_window = combined_after[-_WINDOW_CHARS:]
+                is_delim_boundary = end > colon_pos or (overlap_start < overlap_end)
+                if is_delim_boundary or _top_lp_branches_into_decision(
+                    ws_top, branch_prefix, outside_think=branch_outside_think
+                ):
+                    ws_probs = _verified_probs_from_top_logprobs(
+                        ws_top if isinstance(ws_top, list) else [],
+                        required_class="allow",
+                        sampled_token=tok,
+                        prefix_text=branch_prefix,
+                        delimiter_slot=True,
+                    )
+                    if ws_probs is None:
+                        return True, _fail_closed()
+                    skipped_ws_probs = _max_risk(skipped_ws_probs, ws_probs)
             offset = end
             continue
 
-        at_colon = at_colon_prefix and tok_l.startswith('"') and bool(tok_l[1:].strip())
-        inline_val = ""
-        m_inline = None
-        if not at_prefix and not at_colon and m_inline_combined is not None and m_inline_combined.group(1).strip():
-            m_inline = m_inline_combined
-            inline_val = m_inline.group(1)
+        # Phase 3: Decision-slot token overlapping the genuine top-level `"decision"` string value.
+        span_val = full_seen[val_start:val_end]
+        cls = _classify_exact_decision(span_val)
+        if cls is None or (expected_decision is not None and cls != expected_decision):
+            return True, (_fail_closed() if expected_decision == "allow" else None)
 
-        if at_prefix or at_colon or inline_val:
-            if inline_val and m_inline is not None and m_inline.start() > len(check_text):
-                depth_before, _, _ = _advance_json_depth(
-                    post_part[: m_inline.start() - len(check_text)], brace_depth, in_str, escaped
-                )
-            else:
-                depth_before = brace_depth
-            if depth_before != 1:
-                if m_inline is not None:
-                    seen_inline_decision = True
-                brace_depth, in_str, escaped = next_depth, next_in_str, next_escaped
-                post_window = combined_after[-_WINDOW_CHARS:]
-                offset = end
-                continue
+        top_lp = entry.get("top_logprobs")
+        probs = _verified_probs_from_top_logprobs(
+            top_lp if isinstance(top_lp, list) else [],
+            required_class=cls,
+            sampled_token=tok,
+            prefix_text=branch_prefix,
+        )
+        if probs is None:
+            if cls == "allow" and top_lp not in (None, []):
+                return True, _fail_closed()
+            probs = {"allow": 0.0, "block": 0.0, "escalate": 0.0}
+            probs[cls] = 1.0
 
-            span, span_end_idx = (
-                _reconstruct_slot_value(lp_content, idx + 1, initial=inline_val)
-                if inline_val
-                else _reconstruct_slot_value(lp_content, idx, at_colon=at_colon)
-            )
-            cls = _classify_exact_decision(span)
-            if cls is None or (expected_decision is not None and cls != expected_decision):
-                return True, (_fail_closed() if expected_decision == "allow" else None)
-            top_lp = entry.get("top_logprobs")
-            probs = _verified_probs_from_top_logprobs(
-                top_lp if isinstance(top_lp, list) else [],
-                required_class=cls,
-                sampled_token=tok,
-                prefix_text=branch_prefix if offset < cutoff else check_text,
-            )
-            if probs is None:
-                if cls == "allow" and top_lp not in (None, []):
+        # Verify continuation tokens that complete a multi-token decision value (e.g. `al` + `low`).
+        if cls == "allow" and end < val_end:
+            cont_offset = end
+            for cont_idx in range(idx + 1, len(lp_content)):
+                if cont_offset >= val_end:
+                    break
+                cont_entry = lp_content[cont_idx]
+                if not isinstance(cont_entry, dict) or not isinstance(cont_entry.get("token"), str) or not cont_entry["token"]:
                     return True, _fail_closed()
-                probs = {"allow": 0.0, "block": 0.0, "escalate": 0.0}
-                probs[cls] = 1.0
-            if cls == "allow" and span_end_idx > idx:
-                for cont_idx in range(idx + 1, span_end_idx + 1):
-                    cont_entry = lp_content[cont_idx]
-                    if not isinstance(cont_entry, dict) or not isinstance(cont_entry.get("token"), str) or not cont_entry["token"]:
+                cont_tok = cont_entry["token"]
+                cont_top = cont_entry.get("top_logprobs")
+                if cont_top not in (None, []):
+                    cont_probs = _verified_probs_from_top_logprobs(
+                        cont_top if isinstance(cont_top, list) else [],
+                        required_class="allow",
+                        sampled_token=cont_tok,
+                    )
+                    if cont_probs is None:
                         return True, _fail_closed()
-                    cont_top = cont_entry.get("top_logprobs")
-                    if cont_top not in (None, []):
-                        cont_probs = _verified_probs_from_top_logprobs(
-                            cont_top if isinstance(cont_top, list) else [],
-                            required_class="allow",
-                            sampled_token=cont_entry["token"],
-                        )
-                        if cont_probs is None:
-                            return True, _fail_closed()
-                        probs = _max_risk(probs, cont_probs)
-            return True, _max_risk(probs, skipped_ws_probs)
+                    probs = _max_risk(probs, cont_probs)
+                cont_offset += len(cont_tok)
 
-        if m_inline_combined is not None:
-            seen_inline_decision = True
-        brace_depth, in_str, escaped = next_depth, next_in_str, next_escaped
-        post_window = combined_after[-_WINDOW_CHARS:]
-        offset = end
+        return True, _max_risk(probs, skipped_ws_probs)
 
     return False, None
 
@@ -548,7 +481,6 @@ def _extract_decision_slot_probs(
         if expected_decision is None:
             return None
 
-    # Bound token-stream and response sizes to prevent DoS outside HTTP deadlines.
     if len(lp_content) > _MAX_LOGPROB_TOKENS or (raw_text is not None and len(raw_text) > _MAX_LOGPROB_TEXT_CHARS):
         return _fail_closed() if expected_decision == "allow" else None
 
@@ -627,17 +559,12 @@ def _extract_decision_slot_probs(
         if not seen_ok or seen_stripped.startswith(("{", "[")) or '"decision"' in seen_stripped.lower():
             return _fail_closed() if expected_decision == "allow" else None
 
-    # Reject multi-entry legacy allow streams with omitted/empty tokens so hidden risk entries cannot slip by.
-    if expected_decision == "allow" and len(lp_content) > 1:
-        if any(not isinstance(e, dict) or not isinstance(e.get("token"), str) or not e["token"] for e in lp_content):
-            return _fail_closed()
-
     first_idx, first, post_tok, legacy_ws_entries = _first_post_think_entry(lp_content, full_seen, cutoff, spans)
     legacy_ws_probs: dict[str, float] | None = None
-    for ws_entry, ws_offset in legacy_ws_entries:
+    for ws_entry, ws_offset, ws_span_idx in legacy_ws_entries:
         ws_top = ws_entry.get("top_logprobs")
         if expected_decision == "allow" and ws_top not in (None, []):
-            ws_prefix, ws_outside = _boundary_prefix(full_seen, ws_offset, cutoff, spans)
+            ws_prefix, ws_outside = _boundary_prefix(full_seen, ws_offset, cutoff, spans, ws_span_idx)
             if ws_offset < cutoff and not _top_lp_branches_into_decision(ws_top, ws_prefix, outside_think=ws_outside):
                 continue
             ws_probs = _verified_probs_from_top_logprobs(
@@ -668,9 +595,8 @@ def _extract_decision_slot_probs(
 
     if cls0 is None or (expected_decision is not None and cls0 != expected_decision):
         return _fail_closed() if expected_decision == "allow" else None
-    if cls0 == "allow" and len(lp_content) > 1:
-        if any(not isinstance(e, dict) or not isinstance(e.get("token"), str) or not e["token"] for e in lp_content):
-            return _fail_closed()
+    if cls0 == "allow" and not _validate_allow_stream_structure(lp_content):
+        return _fail_closed()
 
     if full_seen.strip():
         seen_dec, _, _ = _parse_guard_output(full_seen)
