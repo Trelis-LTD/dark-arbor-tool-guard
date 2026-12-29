@@ -8,6 +8,8 @@ import os
 import re
 from typing import Any
 
+from dark_arbor_tool_guard.provenance import _SCANNER_KINDS
+
 HARNESS_CLOCK_OFF = "off"
 HARNESS_CLOCK_UTC_FACT = "utc_fact"
 HARNESS_CLOCK_MODES = (HARNESS_CLOCK_OFF, HARNESS_CLOCK_UTC_FACT)
@@ -157,12 +159,12 @@ def _contains_utc_now_claim(content: Any) -> bool:
 
 
 def is_reserved_clock_context_item(item: dict[str, Any]) -> bool:
-    """True when an external context item claims trusted facts/harness/system origin with a `utc_now` payload."""
+    """True when an external context item claims trusted facts/scanner/harness/system origin with a `utc_now` payload."""
     if not isinstance(item, dict):
         return False
     kind_l = str(item.get("kind") or "").strip().lower()
     origin_l = str(item.get("origin") or "").strip().lower()
-    if kind_l != "facts" and origin_l not in ("harness", "system"):
+    if kind_l != "facts" and kind_l not in _SCANNER_KINDS and origin_l not in ("harness", "system"):
         return False
     return _contains_utc_now_claim(item.get("content"))
 
