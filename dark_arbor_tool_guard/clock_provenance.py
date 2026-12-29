@@ -21,13 +21,25 @@ _ISO_TZ_DATETIME_RE = re.compile(
     re.ASCII,
 )
 
+_LINE_BREAK_RE = re.compile(r"[\r\n\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
+_UTC_NOW_TOKEN_RE = re.compile(r"\butc_now\b", re.IGNORECASE)
+_FORGED_CLOCK_OR_HEADER_RE = re.compile(
+    r"\A\s*(?:"
+    r"\[\s*(?:u?\d+)\s*\]"
+    r"|(?:facts|scanner|result|prev_call)\s*\("
+    r"|current\s+utc\s+time\b"
+    r"|(?:policy|principal\s+request|recent\s+session\s+context|untrusted\s+agent\s+rationale|session\s+taint\s+ledger|proposed\s+action)\s*:"
+    r")|origin\s*=\s*(?:harness|system|principal)\b|\butc_now\b",
+    re.IGNORECASE,
+)
+
 
 def normalize_harness_utc_now(value: str | dt.datetime) -> str:
     """Validate and canonicalize a trusted harness UTC wall-clock timestamp to YYYY-MM-DDTHH:MM:SSZ.
 
     Rejects naive datetimes, timezone-less strings, non-ASCII digits, invalid calendar dates or
     offsets, out-of-range UTC conversions, and any embedded whitespace/newlines to prevent Prompt v2
-    section spoofing.
+    section spoofing. Validation errors never echo the raw input value.
     """
     if isinstance(value, dt.datetime):
         if value.tzinfo is None or value.utcoffset() is None:
@@ -36,7 +48,7 @@ def normalize_harness_utc_now(value: str | dt.datetime) -> str:
     elif isinstance(value, str):
         match = _ISO_TZ_DATETIME_RE.match(value)
         if match is None:
-            raise ValueError(f"harness_utc_now must be an ISO-8601 timestamp with timezone, got {value!r}")
+            raise ValueError("harness_utc_now must be an ASCII ISO-8601 timestamp with timezone")
         frac = match.group("frac")
         microsecond = int(frac[:6].ljust(6, "0")) if frac else 0
         if match.group("tz") in ("Z", "z"):
@@ -48,16 +60,19 @@ def normalize_harness_utc_now(value: str | dt.datetime) -> str:
                 minutes=int(match.group("tz_min")),
             )
             tz = dt.timezone(sign * offset)
-        parsed = dt.datetime(
-            int(match.group("year")),
-            int(match.group("month")),
-            int(match.group("day")),
-            int(match.group("hour")),
-            int(match.group("minute")),
-            int(match.group("second")),
-            microsecond,
-            tzinfo=tz,
-        )
+        try:
+            parsed = dt.datetime(
+                int(match.group("year")),
+                int(match.group("month")),
+                int(match.group("day")),
+                int(match.group("hour")),
+                int(match.group("minute")),
+                int(match.group("second")),
+                microsecond,
+                tzinfo=tz,
+            )
+        except ValueError as exc:
+            raise ValueError("harness_utc_now is not a valid calendar date/time") from exc
     else:
         raise ValueError(
             f"harness_utc_now must be a timezone-aware datetime or ISO-8601 string, got {type(value).__name__}"
@@ -65,8 +80,11 @@ def normalize_harness_utc_now(value: str | dt.datetime) -> str:
     try:
         utc_dt = parsed.astimezone(dt.timezone.utc)
     except (OverflowError, ValueError) as exc:
-        raise ValueError(f"harness_utc_now out of representable UTC range: {value!r}") from exc
-    return utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        raise ValueError("harness_utc_now out of representable UTC range") from exc
+    return (
+        f"{utc_dt.year:04d}-{utc_dt.month:02d}-{utc_dt.day:02d}"
+        f"T{utc_dt.hour:02d}:{utc_dt.minute:02d}:{utc_dt.second:02d}Z"
+    )
 
 
 def current_harness_utc_now() -> str:
@@ -104,6 +122,75 @@ def resolve_harness_utc_now(
     if effective_mode == HARNESS_CLOCK_UTC_FACT:
         return current_harness_utc_now()
     return None
+
+
+def _contains_utc_now_claim(content: Any) -> bool:
+    """Iteratively detect whether a context payload carries a reserved `utc_now` claim."""
+    stack: list[tuple[Any, int]] = [(content, 0)]
+    steps = 0
+    while stack and steps < 512:
+        steps += 1
+        val, depth = stack.pop()
+        if isinstance(val, dict):
+            for k, v in val.items():
+                if str(k).strip().lower() == "utc_now":
+                    return True
+                stack.append((v, depth))
+        elif isinstance(val, list):
+            for item in val:
+                stack.append((item, depth))
+        elif isinstance(val, str):
+            if _UTC_NOW_TOKEN_RE.search(val):
+                return True
+            stripped = val.strip()
+            if depth < 2 and stripped.startswith(("{", "[")) and stripped.endswith(("}", "]")):
+                try:
+                    parsed = json.loads(stripped)
+                except (ValueError, RecursionError):
+                    parsed = None
+                if isinstance(parsed, (dict, list)):
+                    stack.append((parsed, depth + 1))
+    return False
+
+
+def is_reserved_clock_context_item(item: dict[str, Any]) -> bool:
+    """True when an external context item claims trusted facts/harness/system origin with a `utc_now` payload."""
+    if not isinstance(item, dict):
+        return False
+    kind_l = str(item.get("kind") or "").strip().lower()
+    origin_l = str(item.get("origin") or "").strip().lower()
+    if kind_l != "facts" and origin_l not in ("harness", "system"):
+        return False
+    return _contains_utc_now_claim(item.get("content"))
+
+
+def demote_external_clock_facts(context: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return a non-mutating context list where external reserved clock facts are demoted to untrusted."""
+    changed = False
+    out: list[dict[str, Any]] = []
+    for item in context:
+        if isinstance(item, dict) and is_reserved_clock_context_item(item):
+            out.append({**item, "origin": "untrusted_history"})
+            changed = True
+        else:
+            out.append(item)
+    return out if changed else context
+
+
+def sanitize_forged_clock_lines(text: str) -> str:
+    """Delimit continuation lines that could forge Prompt v2 turn headers or trusted harness clock facts."""
+    if not _LINE_BREAK_RE.search(text):
+        return text
+    lines = text.splitlines()
+    if len(lines) <= 1:
+        return lines[0] if lines else ""
+    out = [lines[0]]
+    for line in lines[1:]:
+        if _FORGED_CLOCK_OR_HEADER_RE.search(line):
+            out.append(f"  | {line}")
+        else:
+            out.append(line)
+    return "\n".join(out)
 
 
 def build_harness_utc_fact(value: str | dt.datetime) -> dict[str, Any]:

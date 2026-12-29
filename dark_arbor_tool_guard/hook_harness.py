@@ -232,10 +232,20 @@ def _start_command() -> list[str]:
     return [sys.executable or "python3", "-I", "-S", "-c", _START, str(Path(__file__).resolve().parent.parent)]
 
 
-def hook_command(harness: str, backend: str, mode: str, max_strikes: int = 3, *, event: str = "pre-tool-use") -> str:
+def hook_command(
+    harness: str,
+    backend: str,
+    mode: str,
+    max_strikes: int = 3,
+    *,
+    event: str = "pre-tool-use",
+    harness_clock: bool = False,
+) -> str:
     """Shell command that runs this hook from any cwd (harnesses run hooks in the session's project dir)."""
     cmd = f"{shlex.join(_start_command())} --harness {harness} --backend {backend} --mode {mode} --max-strikes {max_strikes}"
-    return cmd if event == "pre-tool-use" else f"{cmd} --event {event}"
+    if event != "pre-tool-use":
+        return f"{cmd} --event {event}"
+    return f"{cmd} --harness-clock" if harness_clock else cmd
 
 
 def _handler(cmd: str, timeout_s: int = HOOK_TIMEOUT_S) -> dict[str, Any]:
@@ -249,6 +259,7 @@ def hook_config(
     mode: str = "shadow",
     max_strikes: int = 3,
     fail_closed: bool = False,
+    harness_clock: bool = False,
 ) -> dict[str, Any]:
     """Hook config to merge into the harness's file: {"path": ~-relative path, "events": {Event: [entries]}}.
 
@@ -267,7 +278,7 @@ def hook_config(
             )
         if backend == "both":
             raise ValueError("fail_closed (onFailure: block) cannot be used with backend='both'; use api, local or cascade")
-    pre = {"matcher": "*", "hooks": [_handler(hook_command(harness, backend, mode, max_strikes))]}
+    pre = {"matcher": "*", "hooks": [_handler(hook_command(harness, backend, mode, max_strikes, harness_clock=harness_clock))]}
     if harness == "claude" and mode == "shadow":
         # Logging only, so score in the background and never delay the agent.
         cmd = (
@@ -293,9 +304,10 @@ def install_snippet(
     backend: str = "api",
     mode: str = "shadow",
     fail_closed: bool = False,
+    harness_clock: bool = False,
 ) -> dict[str, Any]:
     """Return ready-to-paste hook config JSON for the given harness."""
-    cfg = hook_config(harness, backend=backend, mode=mode, fail_closed=fail_closed)
+    cfg = hook_config(harness, backend=backend, mode=mode, fail_closed=fail_closed, harness_clock=harness_clock)
     wrapper = ANTIGRAVITY_HOOK_NAME if harness == "antigravity" else "hooks"
     return {"path": f"~/{cfg['path']}", "config": {wrapper: cfg["events"]}}
 
@@ -326,7 +338,19 @@ def _take_notice(payload: dict[str, Any]) -> dict[str, str]:
     return {"systemMessage": "(From an earlier call) " + "\n".join(found)} if found else {}
 
 
-def _score_in_background(payload: dict[str, Any], argv: list[str]) -> bool:
+def _argv_enables_harness_clock(argv: list[str]) -> bool:
+    return any(
+        arg == "--harness-clock" or (arg.startswith("--harness-") and "--harness-clock".startswith(arg))
+        for arg in argv
+    )
+
+
+def _score_in_background(
+    payload: dict[str, Any],
+    argv: list[str],
+    *,
+    harness_clock: bool | None = None,
+) -> bool:
     """Start a detached copy of this hook to score the call. False if it could not start.
 
     The transcript is read here, before the call runs: later it could hold the call's own output, which
@@ -342,11 +366,12 @@ def _score_in_background(payload: dict[str, Any], argv: list[str]) -> bool:
             if tool_name not in READONLY_TOOLS
             else None
         )
-        harness_utc_now = (
-            current_harness_utc_now()
-            if ("--harness-clock" in argv or harness_clock_env_enabled())
-            else None
+        clock_on = (
+            (_argv_enables_harness_clock(argv) or harness_clock_env_enabled())
+            if harness_clock is None
+            else bool(harness_clock)
         )
+        harness_utc_now = current_harness_utc_now() if clock_on else None
         with tempfile.TemporaryFile() as fh:
             envelope: dict[str, Any] = {
                 "payload": payload,

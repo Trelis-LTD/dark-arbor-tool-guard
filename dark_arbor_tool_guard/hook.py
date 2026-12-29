@@ -29,6 +29,7 @@ from dark_arbor_tool_guard.clock_provenance import (
     HARNESS_CLOCK_MODES,
     HARNESS_CLOCK_OFF,
     HARNESS_CLOCK_UTC_FACT,
+    demote_external_clock_facts,
     harness_clock_env_enabled,
     normalize_harness_utc_now,
     resolve_harness_utc_now,
@@ -373,6 +374,7 @@ def evaluate_tool_call(
         return res
 
     context, session_taint = session_inputs or _session_inputs(payload)
+    context = demote_external_clock_facts(context) if isinstance(context, list) else context
     raw_action = {"tool": tool_name, "arguments": tool_input}
     validated_snapshot = (
         validate_glob_provenance_snapshot(raw_action, precomputed_action)
@@ -682,7 +684,7 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--hosted-retry-seconds is only allowed with --mode shadow")
 
     if args.print_config:
-        print(json.dumps(install_snippet(args.harness, backend=args.backend, mode=args.mode), indent=2))
+        print(json.dumps(install_snippet(args.harness, backend=args.backend, mode=args.mode, harness_clock=args.harness_clock), indent=2))
         return 0
 
     local_url = server_local_url()
@@ -722,7 +724,7 @@ def main(argv: list[str] | None = None) -> int:
             signal.alarm(BACKGROUND_HOOK_TIMEOUT_S)  # no harness is left to stop a stalled check
     elif may_detach:
         # Read-only tools skip the model on Layer 0 with no audit row, so return immediately without spawning a child.
-        if _extract_tool_call(payload)[0] in READONLY_TOOLS or _score_in_background(payload, argv):
+        if _extract_tool_call(payload)[0] in READONLY_TOOLS or _score_in_background(payload, argv, harness_clock=clock_enabled):
             print(json.dumps(_take_notice(payload) if args.harness == "codex" else {}))
             return 0
     if args.mode != "shadow":

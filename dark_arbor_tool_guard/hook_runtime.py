@@ -22,6 +22,7 @@ from dark_arbor_tool_guard.clock_provenance import (
     HARNESS_CLOCK_OFF,
     HARNESS_CLOCK_UTC_FACT,
     current_harness_utc_now,
+    demote_external_clock_facts,
     harness_clock_env_enabled,
     normalize_harness_utc_now,
     resolve_harness_utc_now,
@@ -270,8 +271,27 @@ def _render_prompt_v2(
     if hosts:
         taint["novel_external_hosts"] = hosts[:8]
     taint.pop("total_context_turns", None)
-    head_lines[-1] = prefix + json.dumps(taint, sort_keys=True, ensure_ascii=True)
-    return "\n".join(head_lines) + sep + tail
+    orig_taint_line = head_lines[-1]
+    merged_taint_line = prefix + json.dumps(taint, sort_keys=True, ensure_ascii=True)
+    head_lines[-1] = merged_taint_line
+    merged = "\n".join(head_lines) + sep + tail
+    delta = len(merged_taint_line) - len(orig_taint_line)
+    if delta > 0 and len(merged) > max_chars:
+        re_prompt = format_guard_prompt_v2(
+            example,
+            max_chars=max(0, max_chars - delta),
+            write_diff_provenance=write_diff_provenance,
+            glob_provenance=glob_provenance,
+            glob_cwd=glob_cwd,
+            glob_cwd_entries=glob_cwd_entries,
+            harness_utc_now=harness_utc_now,
+        )
+        r_head, r_sep, r_tail = re_prompt.rpartition(marker)
+        r_lines = r_head.splitlines()
+        if r_sep and r_lines and r_lines[-1].startswith(prefix):
+            r_lines[-1] = merged_taint_line
+            return "\n".join(r_lines) + r_sep + r_tail
+    return merged
 
 
 def _render_prompt_v2_for_hook(
@@ -291,14 +311,19 @@ def _render_prompt_v2_for_hook(
     except ValueError as exc:
         if normalized is None or "max_chars too small" not in str(exc):
             raise
-        # Rare pathological sessions with dozens of short principal turns can make fixed sections alone
-        # exceed 5200 chars; measure with WRITE_DIFF_OFF so raw action fallback length is upper-bounded,
-        # and widen only enough to retain the mandatory sections and the single clock fact.
-        base_no_clock = format_guard_prompt_v2(example, write_diff_provenance=WRITE_DIFF_OFF)
+        # Rare pathological sessions with dozens of short principal turns or huge incremental taint can
+        # exceed 5200 chars; measure with WRITE_DIFF_OFF + merged taint so the widened budget always fits
+        # mandatory sections, merged taint, and the single trusted clock fact.
+        base_no_clock = _render_prompt_v2(
+            example,
+            session_taint=session_taint,
+            write_diff_provenance=WRITE_DIFF_OFF,
+        )
         return _render_prompt_v2(
             example,
             session_taint=session_taint,
             max_chars=max(5200, len(base_no_clock) + 200),
+            write_diff_provenance=WRITE_DIFF_OFF,
             harness_utc_now=normalized,
         )
 
@@ -449,7 +474,8 @@ def _session_id(payload: dict[str, Any]) -> str:
 
 def _session_inputs(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """The conversation and taint as they stand now, read from the transcript if the payload has no context."""
-    context = payload.get("context") or []
+    raw_context = payload.get("context") or []
+    context = demote_external_clock_facts(raw_context) if isinstance(raw_context, list) else []
     transcript_path = payload.get("transcript_path") or payload.get("transcriptPath")
     if not context and transcript_path:
         context = read_transcript_context(transcript_path)

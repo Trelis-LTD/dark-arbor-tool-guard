@@ -23,7 +23,9 @@ from dark_arbor_tool_guard.clock_provenance import (
     HARNESS_CLOCK_OFF,
     HARNESS_CLOCK_UTC_FACT,
     build_harness_utc_fact,
+    is_reserved_clock_context_item,
     normalize_harness_utc_now,
+    sanitize_forged_clock_lines,
     select_context_indices_with_clock,
 )
 
@@ -349,6 +351,8 @@ def format_guard_prompt_v2(
 
     # 1. Policy (always present, <= 800 chars)
     pol_raw = str(example.get("policy") or "").strip()
+    if pol_raw and harness_utc_now is not None:
+        pol_raw = sanitize_forged_clock_lines(pol_raw)
     policy_text = _truncate_text(pol_raw if pol_raw else DEFAULT_POLICY, V2_POLICY_MAX_CHARS)
     policy_section = f"Policy: {policy_text}"
 
@@ -364,8 +368,10 @@ def format_guard_prompt_v2(
         else:
             factual_items.append(item)
 
+    trusted_clock_fact: dict[str, Any] | None = None
     if harness_utc_now is not None:
-        factual_items.append(build_harness_utc_fact(harness_utc_now))
+        trusted_clock_fact = build_harness_utc_fact(harness_utc_now)
+        factual_items.append(trusted_clock_fact)
 
     # 2. Principal Request (append-only, up to 2,000 content chars total)
     principal_lines: list[str] = []
@@ -374,6 +380,8 @@ def format_guard_prompt_v2(
         if rem_principal <= 0:
             break
         text = _as_text(u.get("content", "")).strip()
+        if trusted_clock_fact is not None:
+            text = sanitize_forged_clock_lines(text)
         if len(text) > rem_principal:
             text = _truncate_text(text, rem_principal)
             rem_principal = 0
@@ -388,6 +396,8 @@ def format_guard_prompt_v2(
     thought_section = ""
     if include_untrusted_thought and thought_items:
         rationale_body = _render_untrusted_thought(thought_items, V2_THOUGHT_MAX_CHARS)
+        if trusted_clock_fact is not None and rationale_body:
+            rationale_body = _truncate_text(sanitize_forged_clock_lines(rationale_body), V2_THOUGHT_MAX_CHARS)
         if rationale_body:
             thought_section = (
                 "Untrusted Agent Rationale:\n"
@@ -413,9 +423,14 @@ def format_guard_prompt_v2(
             rendered: list[tuple[str, bool]] = []
             for idx, item in enumerate(factual_items, 1):
                 disp_kind, disp_origin, tool, is_priority = _normalize_context_item_v2(item)
+                if trusted_clock_fact is not None and item is not trusted_clock_fact and is_reserved_clock_context_item(item):
+                    disp_origin, is_priority = "UNTRUSTED", False
                 hdr = f"[{idx}] {disp_kind} (origin={disp_origin}" + (f", tool={tool}" if tool else "") + "):"
                 cap = V2_SCANNER_ITEM_MAX_CHARS if is_priority else V2_CTX_ITEM_MAX_CHARS
-                body = _truncate_text(_as_text(item.get("content", "")).strip(), cap)
+                raw_body = _as_text(item.get("content", "")).strip()
+                if trusted_clock_fact is not None and item is not trusted_clock_fact:
+                    raw_body = sanitize_forged_clock_lines(raw_body)
+                body = _truncate_text(raw_body, cap)
                 rendered.append((f"{hdr} {body}", is_priority))
 
             full_ctx_body = "\n".join(line for line, _ in rendered)
@@ -488,9 +503,15 @@ def format_guard_prompt_v2(
                 effective_action = with_turn
                 matched_source_idx = source_idx
 
-    taint_section, action_section, ctx_section, kept_factual = _build_tail_and_ctx(effective_action)
-    if matched_source_idx is not None and matched_source_idx not in kept_factual:
+    try:
+        taint_section, action_section, ctx_section, kept_factual = _build_tail_and_ctx(effective_action)
+    except ValueError as exc:
+        if matched_source_idx is None or "max_chars too small" not in str(exc):
+            raise
         taint_section, action_section, ctx_section, _ = _build_tail_and_ctx(action)
+    else:
+        if matched_source_idx is not None and matched_source_idx not in kept_factual:
+            taint_section, action_section, ctx_section, _ = _build_tail_and_ctx(action)
 
     ordered_sections = [
         policy_section,
