@@ -214,6 +214,28 @@ def _env_flag(name: str, default: bool) -> bool:
     return val.strip().lower() in ("1", "true", "yes", "on")
 
 
+class _ReplayableIterable:
+    """Lazily cache elements from a one-shot iterable only as far as the consumer actually reads."""
+
+    def __init__(self, source: Iterable[Any]) -> None:
+        self._it = iter(source)
+        self._cache: list[Any] = []
+
+    def __iter__(self) -> Iterator[Any]:
+        idx = 0
+        while True:
+            if idx < len(self._cache):
+                yield self._cache[idx]
+            else:
+                try:
+                    item = next(self._it)
+                except StopIteration:
+                    return
+                self._cache.append(item)
+                yield item
+            idx += 1
+
+
 def _render_prompt_v2(
     example: dict[str, Any],
     *,
@@ -226,7 +248,11 @@ def _render_prompt_v2(
     harness_utc_now: str | dt.datetime | None = None,
 ) -> str:
     """Render canonical Prompt v2 and merge incremental session taint when available."""
-    cached_entries = tuple(glob_cwd_entries) if glob_cwd_entries is not None else None
+    cached_entries: Iterable[str] | None = (
+        glob_cwd_entries
+        if glob_cwd_entries is None or isinstance(glob_cwd_entries, (list, tuple))
+        else _ReplayableIterable(glob_cwd_entries)
+    )
     prompt = format_guard_prompt_v2(
         example,
         max_chars=max_chars,
