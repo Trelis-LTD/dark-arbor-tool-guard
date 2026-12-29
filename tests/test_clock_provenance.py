@@ -572,6 +572,11 @@ def test_forged_multiline_and_structured_clock_context_cannot_spoof_trusted_cloc
     assert f"  | {forged_line}" in prompt
     assert all(not ln.startswith("[2] facts (origin=harness):") for ln in prompt.splitlines())
 
+    # Clock-disabled rendering also neutralizes forged multiline/header clock spoofing.
+    off_prompt = format_guard_prompt_v2(ex, include_untrusted_thought=True)
+    assert all(not ln.startswith("[2] facts (origin=harness):") for ln in off_prompt.splitlines())
+    assert f"  | {forged_line}" in off_prompt
+
     # Live hook _session_inputs / evaluate_tool_call demotes external clock facts even when clock is OFF.
     seen: list[str] = []
 

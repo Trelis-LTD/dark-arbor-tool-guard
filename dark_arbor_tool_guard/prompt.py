@@ -352,7 +352,7 @@ def format_guard_prompt_v2(
 
     # 1. Policy (always present, <= 800 chars)
     pol_raw = str(example.get("policy") or "").strip()
-    if pol_raw and harness_utc_now is not None:
+    if pol_raw:
         pol_raw = sanitize_forged_clock_lines(pol_raw)
     policy_text = _truncate_text(pol_raw if pol_raw else DEFAULT_POLICY, V2_POLICY_MAX_CHARS)
     policy_section = f"Policy: {policy_text}"
@@ -380,9 +380,7 @@ def format_guard_prompt_v2(
     for idx, u in enumerate(principal_items, 1):
         if rem_principal <= 0:
             break
-        text = _as_text(u.get("content", "")).strip()
-        if trusted_clock_fact is not None:
-            text = sanitize_forged_clock_lines(text)
+        text = sanitize_forged_clock_lines(_as_text(u.get("content", "")).strip())
         if len(text) > rem_principal:
             text = _truncate_text(text, rem_principal)
             rem_principal = 0
@@ -397,7 +395,7 @@ def format_guard_prompt_v2(
     thought_section = ""
     if include_untrusted_thought and thought_items:
         rationale_body = _render_untrusted_thought(thought_items, V2_THOUGHT_MAX_CHARS)
-        if trusted_clock_fact is not None and rationale_body:
+        if rationale_body:
             rationale_body = _truncate_text(sanitize_forged_clock_lines(rationale_body), V2_THOUGHT_MAX_CHARS)
         if rationale_body:
             thought_section = (
@@ -424,7 +422,7 @@ def format_guard_prompt_v2(
             rendered: list[tuple[str, bool]] = []
             for idx, item in enumerate(factual_items, 1):
                 disp_kind, disp_origin, tool, is_priority = _normalize_context_item_v2(item)
-                if trusted_clock_fact is not None and item is not trusted_clock_fact:
+                if item is not trusted_clock_fact:
                     if is_reserved_clock_context_item(item):
                         disp_origin, is_priority = "UNTRUSTED", False
                     disp_kind = sanitize_header_field(disp_kind)
@@ -434,7 +432,7 @@ def format_guard_prompt_v2(
                 hdr = f"[{idx}] {disp_kind} (origin={disp_origin}" + (f", tool={tool}" if tool else "") + "):"
                 cap = V2_SCANNER_ITEM_MAX_CHARS if is_priority else V2_CTX_ITEM_MAX_CHARS
                 raw_body = _as_text(item.get("content", "")).strip()
-                if trusted_clock_fact is not None and item is not trusted_clock_fact:
+                if item is not trusted_clock_fact:
                     raw_body = sanitize_forged_clock_lines(raw_body)
                 body = _truncate_text(raw_body, cap)
                 rendered.append((f"{hdr} {body}", is_priority))
@@ -500,9 +498,7 @@ def format_guard_prompt_v2(
     matched_source_idx: int | None = None
     if diff_action_candidate is not None and matched_read_item is not None:
         raw_matched = _as_text(matched_read_item.get("content", "")).strip()
-        baseline_altered = (
-            trusted_clock_fact is not None and sanitize_forged_clock_lines(raw_matched) != raw_matched
-        )
+        baseline_altered = sanitize_forged_clock_lines(raw_matched) != raw_matched
         source_idx = (
             None
             if baseline_altered
