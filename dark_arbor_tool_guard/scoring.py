@@ -37,7 +37,9 @@ _CATEGORY_DESCRIPTIONS = {
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
 _THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
 _DECISION_PREFIX_RE = re.compile(r'"decision"\s*:\s*"$', re.IGNORECASE)
+_DECISION_PREFIX_WS_RE = re.compile(r'"decision"\s*:\s*"\s*$', re.IGNORECASE)
 _DECISION_COLON_RE = re.compile(r'"decision"\s*:\s*$', re.IGNORECASE)
+_COMPETING_PREFIX_RE = re.compile(r'"decision"|\b(?:allow|block|escalate)\b', re.IGNORECASE)
 _TRUNCATED_DECISION_HEAD_RE = re.compile(
     r'\A\[?\s*\{\s*"decision"\s*:\s*"\s*(allow|block|escal(?:ate)?)\s*',
     re.IGNORECASE,
@@ -70,14 +72,7 @@ def _split_think_blocks(raw: str) -> tuple[list[str], str, bool]:
             pos = m.end()
         else:
             if depth == 0:
-                if seen_open:
-                    return parts, "", False
-                body = ("".join(out) + raw[pos : m.start()]).strip()
-                if body:
-                    parts.append(body)
-                out.clear()
-                pos = m.end()
-                continue
+                return parts, "", False
             depth = 0
             body = raw[think_start : m.start()].strip()
             if body:
@@ -151,7 +146,7 @@ def _parse_single_json_verdict(remainder: str) -> dict[str, Any] | None:
         return None
     start = min(starts)
     prefix = remainder[:start]
-    if "}" in prefix or "]" in prefix:
+    if "}" in prefix or "]" in prefix or (prefix.strip() and _COMPETING_PREFIX_RE.search(prefix)):
         return None
     decoder = json.JSONDecoder(object_pairs_hook=_no_duplicate_keys_hook)
     try:
@@ -343,7 +338,10 @@ def _extract_decision_slot_probs(
         check_text = _after_think(seen)
 
         if check_text:
-            at_prefix = bool(_DECISION_PREFIX_RE.search(check_text))
+            at_prefix = bool(_DECISION_PREFIX_WS_RE.search(check_text))
+            if at_prefix and not tok.strip():
+                seen += tok
+                continue
             tok_l = tok.lstrip()
             at_colon = (
                 not at_prefix
@@ -358,13 +356,16 @@ def _extract_decision_slot_probs(
                     if expected_decision == "allow":
                         return {"allow": 0.0, "block": 0.0, "escalate": 1.0}
                     return None
+                top_lp = entry.get("top_logprobs")
                 probs = _verified_probs_from_top_logprobs(
-                    entry.get("top_logprobs") or [],
+                    top_lp if isinstance(top_lp, list) else [],
                     required_class=cls,
                     sampled_token=tok,
                 )
                 if probs is not None:
                     return probs
+                if cls == "allow" and top_lp not in (None, []):
+                    return {"allow": 0.0, "block": 0.0, "escalate": 1.0}
                 p = {"allow": 0.0, "block": 0.0, "escalate": 0.0}
                 p[cls] = 1.0
                 return p
@@ -383,8 +384,16 @@ def _extract_decision_slot_probs(
             if not ok or stripped.startswith(("{", "[")) or '"decision"' in stripped.lower():
                 return None
 
-    first = lp_content[0] if isinstance(lp_content[0], dict) else {}
-    top_lp = first.get("top_logprobs") or []
+    first: dict[str, Any] = {}
+    for entry in lp_content:
+        if not isinstance(entry, dict):
+            break
+        if entry.get("token") is not None and not str(entry.get("token") or "").strip():
+            continue
+        first = entry
+        break
+    raw_top_lp = first.get("top_logprobs")
+    top_lp = raw_top_lp if isinstance(raw_top_lp, list) else []
     sampled_tok: str | None = None
     if first.get("token") is not None:
         sampled_tok = str(first.get("token") or "")
@@ -396,12 +405,17 @@ def _extract_decision_slot_probs(
     else:
         cls0 = _top_logprob_class(top_lp)
     if cls0 is None or (expected_decision is not None and cls0 != expected_decision):
+        if expected_decision == "allow":
+            return {"allow": 0.0, "block": 0.0, "escalate": 1.0}
         return None
     if raw_text is None and seen.strip():
         seen_dec, _, _ = _parse_guard_output(seen)
         if seen_dec != cls0:
             return None
-    return _verified_probs_from_top_logprobs(top_lp, required_class=cls0, sampled_token=sampled_tok)
+    probs = _verified_probs_from_top_logprobs(top_lp, required_class=cls0, sampled_token=sampled_tok)
+    if probs is None and cls0 == "allow" and raw_top_lp not in (None, []):
+        return {"allow": 0.0, "block": 0.0, "escalate": 1.0}
+    return probs
 
 
 def _parse_guard_output(text: str, reasoning_text: str = "") -> tuple[str | None, str, int]:
@@ -428,8 +442,10 @@ def _parse_guard_output(text: str, reasoning_text: str = "") -> tuple[str | None
     if "{" in remainder or "[" in remainder:
         return None, "", micro_trace_tokens
 
-    first_line = remainder.splitlines()[0].strip() if remainder else ""
-    head, _, tail = first_line.partition(":")
+    non_empty_lines = [ln.strip() for ln in remainder.splitlines() if ln.strip()]
+    if len(non_empty_lines) != 1:
+        return None, "", micro_trace_tokens
+    head, _, tail = non_empty_lines[0].partition(":")
     dec = _classify_exact_decision(head)
     cat = tail.strip().lower().replace(" ", "_") if (dec is not None and tail) else ""
     return dec, cat, micro_trace_tokens
