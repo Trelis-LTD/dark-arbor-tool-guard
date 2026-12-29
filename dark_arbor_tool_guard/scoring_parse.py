@@ -58,6 +58,7 @@ _SIMPLE_ESCAPE_MAP = {
     "t": "\t",
 }
 _JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", re.ASCII)
+_ASCII_FLOAT_RE = re.compile(r"\A[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z", re.ASCII)
 _TRUNCATED_KEYS = ("decision", "category")
 _MAX_LOGPROB_TOKENS = 4096
 _MAX_LOGPROB_TEXT_CHARS = 131_072
@@ -164,6 +165,9 @@ def _classify_post_think_alt(text: str) -> str | None:
 def _parse_finite_float(raw_val: Any) -> float | None:
     if isinstance(raw_val, bool):
         return None
+    if isinstance(raw_val, str):
+        if not _ASCII_FLOAT_RE.match(raw_val.strip(" \t")):
+            return None
     try:
         val = float(raw_val)
     except (TypeError, ValueError, OverflowError):
@@ -176,7 +180,7 @@ def _parse_valid_logprob(raw_val: Any) -> float | None:
     if val is None or val > 0.0:
         return None
     if val == 0.0 and isinstance(raw_val, str):
-        s = raw_val.strip()
+        s = raw_val.strip(" \t")
         if not s.startswith("-"):
             mantissa = s.lower().split("e", 1)[0]
             if any(ch in "123456789" for ch in mantissa):
@@ -190,12 +194,10 @@ def _logsumexp(values: list[float]) -> float:
 
 
 def _is_valid_allow_token(raw_tok: str) -> bool:
-    """Deterministic O(len(tok)) validator for standalone `allow` tokens (no regex backtracking)."""
+    """Deterministic O(len(tok)) validator for standalone non-JSON `allow` tokens."""
     if "\n" in raw_tok or "\r" in raw_tok:
         return False
     s = raw_tok.strip(" \t")
-    if s.startswith('"'):
-        s = s[1:].lstrip(" \t")
     if s[:5].lower() != "allow":
         return False
     rest = s[5:].lstrip(" \t")
@@ -204,9 +206,6 @@ def _is_valid_allow_token(raw_tok: str) -> bool:
     if rest.startswith(":"):
         cat = rest[1:].strip(" \t").lower()
         return cat == "" or cat in _LEGACY_ALLOW_CATEGORIES
-    if rest.startswith('"'):
-        after_quote = rest[1:].strip(" \t")
-        return not after_quote or after_quote in (",", "}")
     return False
 
 

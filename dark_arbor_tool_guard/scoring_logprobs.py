@@ -134,7 +134,13 @@ def _classify_candidate_alternative(
     return None
 
 
-def _top_lp_branches_into_decision(top_lp: Any, raw_prefix: str, *, outside_think: bool) -> bool:
+def _top_lp_branches_into_decision(
+    top_lp: Any,
+    raw_prefix: str,
+    *,
+    outside_think: bool,
+    sampled_token: str | None = None,
+) -> bool:
     if not isinstance(top_lp, list):
         return False
     for item in top_lp:
@@ -145,8 +151,15 @@ def _top_lp_branches_into_decision(top_lp: Any, raw_prefix: str, *, outside_thin
             continue
         if outside_think and _classify_post_think_alt(item_tok) in ("block", "escalate"):
             return True
-        if _classify_candidate_alternative(raw_prefix, item_tok, outside_think=outside_think) in ("block", "escalate"):
+        cls = _classify_candidate_alternative(raw_prefix, item_tok, outside_think=outside_think)
+        if cls in ("block", "escalate"):
             return True
+        if sampled_token is not None and item_tok != sampled_token and "</think>" in (raw_prefix + item_tok).lower():
+            _, after_alt, think_ok = _split_think_blocks(raw_prefix + item_tok, rstrip=False)
+            if not think_ok:
+                return True
+            if after_alt and any(ch.isalpha() for ch in after_alt) and cls != "allow":
+                return True
     return False
 
 
@@ -228,6 +241,16 @@ def _top_logprob_class(top_logprobs: list[dict[str, Any]]) -> str | None:
     return None if ambiguous_tie else best_cls
 
 
+def _round_class_probs(exps: dict[str, float]) -> dict[str, float]:
+    """Round probabilities to 5 decimals while preserving exact combined risk (`p_block + p_escalate`)."""
+    tot = sum(exps.values()) or 1.0
+    p_risk = round(min(1.0, (exps["block"] + exps["escalate"]) / tot), 5)
+    p_block = min(round(exps["block"] / tot, 5), p_risk)
+    p_esc = round(max(0.0, p_risk - p_block), 5)
+    p_allow = round(max(0.0, 1.0 - p_risk), 5)
+    return {"allow": p_allow, "block": p_block, "escalate": p_esc}
+
+
 def _probs_from_top_logprobs(top_logprobs: list[dict[str, Any]]) -> dict[str, float] | None:
     if not isinstance(top_logprobs, list) or not top_logprobs or len(top_logprobs) > _MAX_TOP_LOGPROBS_PER_TOKEN:
         return None
@@ -249,8 +272,7 @@ def _probs_from_top_logprobs(top_logprobs: list[dict[str, Any]]) -> dict[str, fl
         return None
     m_val = max(raw_lp.values())
     exps = {k: (math.exp(v - m_val) if math.isfinite(v) else 0.0) for k, v in raw_lp.items()}
-    tot = sum(exps.values()) or 1.0
-    return {k: round(v / tot, 5) for k, v in exps.items()}
+    return _round_class_probs(exps)
 
 
 def _verified_probs_from_top_logprobs(
@@ -266,8 +288,6 @@ def _verified_probs_from_top_logprobs(
         return None
     class_tok_lps: dict[str, dict[str, float]] = {"allow": {}, "block": {}, "escalate": {}}
     unclassified_tok_lps: dict[str, float] = {}
-    norm_sampled = sampled_token.strip().lstrip('"').lower() if sampled_token is not None else ""
-    sampled_is_subtoken = bool(norm_sampled) and _classify_token(sampled_token or "") is None
 
     prefix_after_think = _after_think(prefix_text) if prefix_text else ""
     in_json_context = prefix_after_think.startswith(("{", "["))
@@ -295,14 +315,9 @@ def _verified_probs_from_top_logprobs(
                 cls = None
             if cls is None:
                 cls = _classify_candidate_alternative(prefix_text, item_tok, outside_think=outside_think)
-        if cls is None and delimiter_slot and sampled_token is not None and item_tok == sampled_token:
-            cls = required_class
-        elif (
-            cls is None
-            and sampled_is_subtoken
-            and not any(ord(ch) < 0x20 for ch in item_tok)
-            and item_tok.strip(" \t").lstrip('"').lower() == norm_sampled
-        ):
+        # Preserve the exact sampled token (already structurally verified on the complete stream),
+        # never stripping quotes/whitespace from malformed alternatives (e.g. ` low`, `"low`, `allow"}`).
+        if cls is None and sampled_token is not None and item_tok == sampled_token:
             cls = required_class
         if cls is not None:
             prev = class_tok_lps[cls].get(item_tok)
@@ -340,8 +355,7 @@ def _verified_probs_from_top_logprobs(
 
     m_val = max(raw_lp.values())
     exps = {k: (math.exp(v - m_val) if math.isfinite(v) else 0.0) for k, v in raw_lp.items()}
-    tot = sum(exps.values()) or 1.0
-    return {k: round(v / tot, 5) for k, v in exps.items()}
+    return _round_class_probs(exps)
 
 
 def _validate_allow_stream_structure(lp_content: list[Any]) -> bool:
@@ -430,7 +444,9 @@ def _extract_json_slot_probs(
                             full_seen[max(spans[span_idx][0] + len("<think>"), offset - 8) : offset],
                         )
                     )
-                    and _top_lp_branches_into_decision(ws_top, branch_prefix, outside_think=branch_outside_think)
+                    and _top_lp_branches_into_decision(
+                        ws_top, branch_prefix, outside_think=branch_outside_think, sampled_token=tok
+                    )
                 )
                 if should_check:
                     work_budget -= len(branch_prefix) * len(ws_top)
@@ -465,7 +481,7 @@ def _extract_json_slot_probs(
                     return True, _fail_closed()
                 is_delim_boundary = end > colon_pos or (overlap_start < overlap_end)
                 if is_delim_boundary or _top_lp_branches_into_decision(
-                    ws_top, branch_prefix, outside_think=branch_outside_think
+                    ws_top, branch_prefix, outside_think=branch_outside_think, sampled_token=tok
                 ):
                     ws_probs = _verified_probs_from_top_logprobs(
                         ws_top if isinstance(ws_top, list) else [],
@@ -641,16 +657,26 @@ def _extract_decision_slot_probs(
         lp_content, full_seen, cutoff, spans
     )
     legacy_ws_probs: dict[str, float] | None = None
+    legacy_work_budget = _MAX_ALT_PREFIX_WORK_BYTES
     for ws_entry, ws_offset, ws_span_idx in legacy_ws_entries:
         ws_top = ws_entry.get("top_logprobs")
         if expected_decision == "allow" and ws_top not in (None, []):
-            ws_prefix, ws_outside = _boundary_prefix(full_seen, ws_offset, cutoff, spans, ws_span_idx)
-            if ws_offset < cutoff and not _top_lp_branches_into_decision(ws_top, ws_prefix, outside_think=ws_outside):
+            ws_tok = str(ws_entry.get("token") or "")
+            if ws_offset >= cutoff:
+                ws_prefix, ws_outside = "", True
+            else:
+                ws_prefix, ws_outside = _boundary_prefix(full_seen, ws_offset, cutoff, spans, ws_span_idx)
+            legacy_work_budget -= (len(ws_prefix) + 64) * len(ws_top)
+            if legacy_work_budget < 0:
+                return _fail_closed()
+            if ws_offset < cutoff and not _top_lp_branches_into_decision(
+                ws_top, ws_prefix, outside_think=ws_outside, sampled_token=ws_tok
+            ):
                 continue
             ws_probs = _verified_probs_from_top_logprobs(
                 ws_top if isinstance(ws_top, list) else [],
                 required_class="allow",
-                sampled_token=str(ws_entry.get("token") or ""),
+                sampled_token=ws_tok,
                 prefix_text=ws_prefix,
                 delimiter_slot=True,
             )
