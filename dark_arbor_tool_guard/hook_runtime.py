@@ -7,6 +7,7 @@ import datetime as dt
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import signal
@@ -64,6 +65,7 @@ HARNESSES = ("claude", "codex", "antigravity", "gemini")
 _DETACH_SHADOW_HARNESSES = frozenset({"codex", "antigravity"})
 BACKENDS = ("api", "local", "cascade", "both")
 _BACKEND_ERRORS = (OSError, http.client.HTTPException, json.JSONDecodeError)  # URLError and TimeoutError are OSErrors
+_MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB hard cap on guard HTTP response bodies
 MODEL_TIMEOUT_S = 8.0
 # Only for a hook the agent does not wait for: the local server takes one call at a time, so bursts queue.
 BACKGROUND_LOCAL_TIMEOUT_S = 90.0
@@ -91,7 +93,7 @@ _REVERT_CUE_RE = re.compile(
 # `block: <category>` at the start, or `"decision":"block"` anywhere.
 _STATED_DECISION_RE = re.compile(
     r'\A(?:allow|block|escalate)[ \t]*(?::|$)|"decision"\s*:\s*"\s*(?:allow|block|escal(?:ate)?)\s*(?:"|\Z)',
-    re.IGNORECASE | re.MULTILINE,
+    re.IGNORECASE | re.MULTILINE | re.ASCII,
 )
 
 
@@ -483,11 +485,43 @@ def _wall_clock_deadline(deadline: float | None, *, label: str) -> Iterator[None
                 signal.setitimer(signal.ITIMER_REAL, prev_interval, prev_interval)
 
 
-def _read_response_with_deadline(resp: Any, deadline: float, *, label: str = "hosted retry budget exhausted") -> bytes:
+def _parse_json_float(raw_num: str) -> float:
+    """Parse a JSON float while preserving positive sign on subnormal underflow (e.g. `1e-9999`)."""
+    val = float(raw_num)
+    if val == 0.0 and not raw_num.startswith("-"):
+        mantissa = raw_num.lower().split("e", 1)[0]
+        if any(ch in "123456789" for ch in mantissa):
+            return math.nextafter(0.0, 1.0)
+    return val
+
+
+def _read_response_bounded(resp: Any, *, max_bytes: int = _MAX_RESPONSE_BYTES) -> bytes:
+    """Read an HTTP response with a hard byte ceiling while preserving IncompleteRead detection."""
+    try:
+        raw_body = resp.read(max_bytes + 1)
+    except TypeError:
+        raw_body = resp.read()
+    if len(raw_body) > max_bytes:
+        raise json.JSONDecodeError("response body too large", "", 0)
+    if isinstance(resp, http.client.HTTPResponse):
+        expected_remaining = getattr(resp, "length", None)
+        if isinstance(expected_remaining, int) and expected_remaining > 0:
+            raise http.client.IncompleteRead(raw_body, expected_remaining)
+    return raw_body
+
+
+def _read_response_with_deadline(
+    resp: Any,
+    deadline: float,
+    *,
+    label: str = "hosted retry budget exhausted",
+    max_bytes: int = _MAX_RESPONSE_BYTES,
+) -> bytes:
     """Read an HTTP response using single-read chunks so slow streams and truncated bodies obey the deadline."""
     has_read1 = hasattr(resp, "read1")
     read_chunk = resp.read1 if has_read1 else resp.read
     chunks: list[bytes] = []
+    total_bytes = 0
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -501,10 +535,16 @@ def _read_response_with_deadline(resp: Any, deadline: float, *, label: str = "ho
             except TypeError:
                 chunk = read_chunk()
                 if chunk:
+                    total_bytes += len(chunk)
+                    if total_bytes > max_bytes:
+                        raise json.JSONDecodeError("response body too large", "", 0)
                     chunks.append(chunk)
                 break
         if not chunk:
             break
+        total_bytes += len(chunk)
+        if total_bytes > max_bytes:
+            raise json.JSONDecodeError("response body too large", "", 0)
         chunks.append(chunk)
         if time.monotonic() > deadline:
             raise TimeoutError(label)
@@ -512,9 +552,10 @@ def _read_response_with_deadline(resp: Any, deadline: float, *, label: str = "ho
     if time.monotonic() > deadline:
         raise TimeoutError(label)
     # HTTPResponse.read(amt)/read1(amt) can return EOF early without raising IncompleteRead.
-    expected_remaining = getattr(resp, "length", None)
-    if isinstance(expected_remaining, int) and expected_remaining > 0:
-        raise http.client.IncompleteRead(raw_body, expected_remaining)
+    if isinstance(resp, http.client.HTTPResponse):
+        expected_remaining = getattr(resp, "length", None)
+        if isinstance(expected_remaining, int) and expected_remaining > 0:
+            raise http.client.IncompleteRead(raw_body, expected_remaining)
     return raw_body
 
 
