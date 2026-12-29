@@ -125,10 +125,13 @@ def resolve_harness_utc_now(
 
 
 def _contains_utc_now_claim(content: Any) -> bool:
-    """Iteratively detect whether a context payload carries a reserved `utc_now` claim."""
+    """Iteratively detect whether a context payload carries a reserved `utc_now` claim (fail-closed on huge inputs)."""
     stack: list[tuple[Any, int]] = [(content, 0)]
     steps = 0
-    while stack and steps < 512:
+    while stack:
+        if steps >= 2048:
+            # Fail closed: padded deeply-nested external facts cannot bypass reserved clock demotion.
+            return True
         steps += 1
         val, depth = stack.pop()
         if isinstance(val, dict):
@@ -175,6 +178,13 @@ def demote_external_clock_facts(context: list[dict[str, Any]]) -> list[dict[str,
         else:
             out.append(item)
     return out if changed else context
+
+
+def sanitize_header_field(value: str) -> str:
+    """Collapse any ASCII/Unicode line breaks in rendered header metadata so headers stay single-line."""
+    if not _LINE_BREAK_RE.search(value):
+        return value
+    return _LINE_BREAK_RE.sub(" ", value)
 
 
 def sanitize_forged_clock_lines(text: str) -> str:

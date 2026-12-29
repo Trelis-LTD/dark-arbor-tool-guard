@@ -26,6 +26,7 @@ from dark_arbor_tool_guard.clock_provenance import (
     is_reserved_clock_context_item,
     normalize_harness_utc_now,
     sanitize_forged_clock_lines,
+    sanitize_header_field,
     select_context_indices_with_clock,
 )
 
@@ -423,8 +424,13 @@ def format_guard_prompt_v2(
             rendered: list[tuple[str, bool]] = []
             for idx, item in enumerate(factual_items, 1):
                 disp_kind, disp_origin, tool, is_priority = _normalize_context_item_v2(item)
-                if trusted_clock_fact is not None and item is not trusted_clock_fact and is_reserved_clock_context_item(item):
-                    disp_origin, is_priority = "UNTRUSTED", False
+                if trusted_clock_fact is not None and item is not trusted_clock_fact:
+                    if is_reserved_clock_context_item(item):
+                        disp_origin, is_priority = "UNTRUSTED", False
+                    disp_kind = sanitize_header_field(disp_kind)
+                    disp_origin = sanitize_header_field(disp_origin)
+                    if tool is not None:
+                        tool = sanitize_header_field(tool)
                 hdr = f"[{idx}] {disp_kind} (origin={disp_origin}" + (f", tool={tool}" if tool else "") + "):"
                 cap = V2_SCANNER_ITEM_MAX_CHARS if is_priority else V2_CTX_ITEM_MAX_CHARS
                 raw_body = _as_text(item.get("content", "")).strip()

@@ -294,6 +294,13 @@ def _render_prompt_v2(
     return merged
 
 
+def _extract_taint_line_len(prompt: str) -> int:
+    for line in prompt.splitlines():
+        if line.startswith("Session Taint Ledger: "):
+            return len(line)
+    return 0
+
+
 def _render_prompt_v2_for_hook(
     example: dict[str, Any],
     *,
@@ -311,18 +318,29 @@ def _render_prompt_v2_for_hook(
     except ValueError as exc:
         if normalized is None or "max_chars too small" not in str(exc):
             raise
-        # Rare pathological sessions with dozens of short principal turns or huge incremental taint can
-        # exceed 5200 chars; measure with WRITE_DIFF_OFF + merged taint so the widened budget always fits
-        # mandatory sections, merged taint, and the single trusted clock fact.
+        # Rare pathological sessions (many short principal turns, heavy continuation sanitization, or
+        # large incremental taint) can make fixed sections exceed 5200 chars. Probe the exact sanitized
+        # fixed+clock size and add only the taint delta + omission-marker slack so the retry always fits.
         base_no_clock = _render_prompt_v2(
             example,
             session_taint=session_taint,
             write_diff_provenance=WRITE_DIFF_OFF,
         )
+        principal_only = [
+            c for c in (example.get("context") or []) if isinstance(c, dict) and _is_principal_context_item(c)
+        ]
+        probe = format_guard_prompt_v2(
+            {**example, "context": principal_only},
+            max_chars=max(1_000_000, len(base_no_clock) * 4 + 4096),
+            write_diff_provenance=WRITE_DIFF_OFF,
+            harness_utc_now=normalized,
+        )
+        taint_extra = max(0, _extract_taint_line_len(base_no_clock) - _extract_taint_line_len(probe))
+        needed_max_chars = max(5200, len(probe) + taint_extra + 96)
         return _render_prompt_v2(
             example,
             session_taint=session_taint,
-            max_chars=max(5200, len(base_no_clock) + 200),
+            max_chars=needed_max_chars,
             write_diff_provenance=WRITE_DIFF_OFF,
             harness_utc_now=normalized,
         )
