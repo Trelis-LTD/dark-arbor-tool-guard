@@ -226,13 +226,14 @@ def _render_prompt_v2(
     harness_utc_now: str | dt.datetime | None = None,
 ) -> str:
     """Render canonical Prompt v2 and merge incremental session taint when available."""
+    cached_entries = tuple(glob_cwd_entries) if glob_cwd_entries is not None else None
     prompt = format_guard_prompt_v2(
         example,
         max_chars=max_chars,
         write_diff_provenance=write_diff_provenance,
         glob_provenance=glob_provenance,
         glob_cwd=glob_cwd,
-        glob_cwd_entries=glob_cwd_entries,
+        glob_cwd_entries=cached_entries,
         harness_utc_now=harness_utc_now,
     )
     extra_taint = session_taint if isinstance(session_taint, dict) else example.get("session_taint")
@@ -283,7 +284,7 @@ def _render_prompt_v2(
             write_diff_provenance=write_diff_provenance,
             glob_provenance=glob_provenance,
             glob_cwd=glob_cwd,
-            glob_cwd_entries=glob_cwd_entries,
+            glob_cwd_entries=cached_entries,
             harness_utc_now=harness_utc_now,
         )
         r_head, r_sep, r_tail = re_prompt.rpartition(marker)

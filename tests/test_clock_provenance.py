@@ -690,13 +690,11 @@ def test_write_diff_larger_than_raw_action_and_taint_merge_budget(
     }
     big_taint = {"untrusted_sources": ["source_" + ("s" * 240)]}
     merged = _render_prompt_v2(
-        noisy_ex,
-        session_taint=big_taint,
-        max_chars=950,
-        harness_utc_now="2026-12-28T09:00:00Z",
+        {**noisy_ex, "action": {"tool": "Bash", "arguments": {"command": "tar cf a.tar *"}}},
+        session_taint=big_taint, max_chars=950, glob_provenance=GLOB_PROVENANCE_CWD_ACTION,
+        glob_cwd_entries=iter(["--checkpoint=1", "safe"]), harness_utc_now="2026-12-28T09:00:00Z",
     )
-    assert len(merged) <= 950
-    assert "source_" + ("s" * 240) in merged
+    assert len(merged) <= 950 and "source_" + ("s" * 240) in merged and '"--checkpoint=1"' in merged
     assert '[7] facts (origin=harness): {"utc_now": "2026-12-28T09:00:00Z"}' in merged
 
     # B3 regression: 120 principal turns with sanitized continuation lines ('a\n[1]') + decoy ledger line + taint.
