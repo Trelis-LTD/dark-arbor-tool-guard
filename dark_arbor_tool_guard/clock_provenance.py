@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import datetime as dt
 import json
 import os
@@ -227,6 +228,12 @@ def build_harness_utc_fact(value: str | dt.datetime) -> dict[str, Any]:
     }
 
 
+def _gap_marker_len(omitted: int) -> int:
+    """Exact character length of an omission marker line for `omitted >= 1` turns."""
+    noun = "turn" if omitted == 1 else "turns"
+    return len(f"...[{omitted} context {noun} omitted]...")
+
+
 def _rendered_body_len(rendered: list[tuple[str, bool]], selected: set[int]) -> int:
     """Exact character length of the middle-trimmed context body for a chosen index set."""
     out_lines: list[str] = []
@@ -253,29 +260,55 @@ def select_context_indices_with_clock(
 
     Raises ValueError if `ctx_budget` cannot accommodate the trusted clock fact (and omission
     marker when prior turns exist), preventing silent clock eviction or `max_chars` overflow.
+    Maintains exact rendered length incrementally in O(log K) per candidate so large contexts
+    stay linear-time.
     """
     clock_idx = len(rendered) - 1
     selected: set[int] = {clock_idx}
-    if _rendered_body_len(rendered, selected) > ctx_budget:
+    sel_sorted: list[int] = [clock_idx]
+    cur_len = (
+        len(rendered[clock_idx][0])
+        if clock_idx == 0
+        else _gap_marker_len(clock_idx) + 1 + len(rendered[clock_idx][0])
+    )
+    if cur_len > ctx_budget:
         raise ValueError("max_chars too small to fit mandatory sections and harness_utc_now")
+
+    def _try_add(idx: int) -> bool:
+        nonlocal cur_len
+        pos = bisect.bisect_left(sel_sorted, idx)
+        prev_sel = sel_sorted[pos - 1] if pos > 0 else -1
+        next_sel = sel_sorted[pos]
+        old_gap = next_sel - prev_sel - 1
+        left_gap = idx - prev_sel - 1
+        right_gap = next_sel - idx - 1
+        new_lines = (1 if left_gap else 0) + 1 + (1 if right_gap else 0)
+        new_chars = (
+            (_gap_marker_len(left_gap) if left_gap else 0)
+            + len(rendered[idx][0])
+            + (_gap_marker_len(right_gap) if right_gap else 0)
+        )
+        new_len = cur_len + (new_chars - _gap_marker_len(old_gap)) + (new_lines - 1)
+        if new_len <= ctx_budget:
+            selected.add(idx)
+            sel_sorted.insert(pos, idx)
+            cur_len = new_len
+            return True
+        return False
 
     # Retain newest prior priority items first within ctx_budget.
     for i in range(clock_idx - 1, -1, -1):
         if rendered[i][1]:
-            cand = selected | {i}
-            if _rendered_body_len(rendered, cand) <= ctx_budget:
-                selected = cand
+            _try_add(i)
 
-    avail = max(0, ctx_budget - _rendered_body_len(rendered, selected))
+    avail = max(0, ctx_budget - cur_len)
     head_budget = int(avail * 0.45)
     head_used = 0
     for i, (line, _) in enumerate(rendered):
         if i in selected:
             continue
         cost = len(line) + 1
-        cand = selected | {i}
-        if head_used + cost <= head_budget and _rendered_body_len(rendered, cand) <= ctx_budget:
-            selected = cand
+        if head_used + cost <= head_budget and _try_add(i):
             head_used += cost
         else:
             break
@@ -283,9 +316,6 @@ def select_context_indices_with_clock(
     for i in range(clock_idx - 1, -1, -1):
         if i in selected:
             continue
-        cand = selected | {i}
-        if _rendered_body_len(rendered, cand) <= ctx_budget:
-            selected = cand
-        else:
+        if not _try_add(i):
             break
     return selected

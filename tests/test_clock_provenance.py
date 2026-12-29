@@ -700,7 +700,10 @@ def test_write_diff_larger_than_raw_action_and_taint_merge_budget(
     )
     assert len(merged) <= 950 and "source_" + ("s" * 240) in merged and '"--checkpoint=1"' in merged
     assert '[7] facts (origin=harness): {"utc_now": "2026-12-28T09:00:00Z"}' in merged
-    assert "echo ok" in _render_prompt_v2(noisy_ex, glob_cwd_entries=_bounded_entries())
+    class _LazyFailIterable:
+        def __iter__(self):
+            raise OSError("should not iterate")
+    assert "echo ok" in _render_prompt_v2(noisy_ex, glob_cwd_entries=_LazyFailIterable())
 
     # B3 regression: 120 principal turns with sanitized continuation lines ('a\n[1]') + decoy ledger line + taint.
     seen.clear()
@@ -709,14 +712,9 @@ def test_write_diff_larger_than_raw_action_and_taint_merge_budget(
     b3_ctx = b3_users + [{"kind": "result", "origin": "web", "tool": f"web_search_provider_{i}", "content": "ok"} for i in range(6)]
     b3_payload = {"session_id": "s-b3", "tool_name": "Bash", "tool_input": {"command": "echo ok"}, "context": b3_ctx}
     with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_capture):
-        res_b3 = evaluate_tool_call(
-            b3_payload,
-            backend="local",
-            mode="enforce",
-            local_url="http://127.0.0.1:8080/v1/chat/completions",
-            session_inputs=(b3_ctx, {}),
-            harness_utc_now="2026-12-28T09:00:00Z",
-        )
+        res_b3 = evaluate_tool_call(b3_payload, backend="local", mode="enforce",
+                                    local_url="http://127.0.0.1:8080/v1/chat/completions",
+                                    session_inputs=(b3_ctx, {}), harness_utc_now="2026-12-28T09:00:00Z")
     assert res_b3["decision"] == "allow"
     assert len(seen) == 1
     assert '[7] facts (origin=harness): {"utc_now": "2026-12-28T09:00:00Z"}' in seen[0]

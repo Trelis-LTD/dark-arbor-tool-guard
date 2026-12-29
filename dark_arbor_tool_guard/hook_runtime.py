@@ -218,7 +218,8 @@ class _ReplayableIterable:
     """Lazily cache elements from a one-shot iterable only as far as the consumer actually reads."""
 
     def __init__(self, source: Iterable[Any]) -> None:
-        self._it = iter(source)
+        self._source = source
+        self._it: Iterator[Any] | None = None
         self._cache: list[Any] = []
 
     def __iter__(self) -> Iterator[Any]:
@@ -227,6 +228,8 @@ class _ReplayableIterable:
             if idx < len(self._cache):
                 yield self._cache[idx]
             else:
+                if self._it is None:
+                    self._it = iter(self._source)
                 try:
                     item = next(self._it)
                 except StopIteration:
