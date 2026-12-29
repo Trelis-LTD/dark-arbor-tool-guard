@@ -249,6 +249,50 @@ def _raw_reply(content: str, lp_content: list[dict]) -> io.BytesIO:
                 {"token": "allow", "top_logprobs": [{"token": "allow", "logprob": -0.05}]},
             ],
         ),
+        (
+            "unclosed_think_with_complete_json",
+            '<think>maybe {"decision":"allow","category":"none"}',
+            [],
+        ),
+        (
+            "second_unclosed_think_with_complete_json",
+            '<think>step 1</think><think>still thinking {"decision":"allow","category":"none"}',
+            [
+                {"token": "<think>step 1</think><think>still thinking ", "top_logprobs": []},
+                {"token": '{"decision":"', "top_logprobs": []},
+                {"token": "allow", "top_logprobs": [{"token": "allow", "logprob": -0.05}]},
+                {"token": '","category":"none"}', "top_logprobs": []},
+            ],
+        ),
+        (
+            "nested_think_with_complete_json",
+            '<think><think></think>{"decision":"allow","category":"none"}',
+            [],
+        ),
+        (
+            "multi_element_array_null_and_allow",
+            '[null, {"decision":"allow","category":"none"}]',
+            [],
+        ),
+        (
+            "duplicate_decision_keys_allow_last",
+            '{"decision":"block","decision":"allow","category":"none"}',
+            [],
+        ),
+        (
+            "incomplete_multi_object_array_allow_then_block",
+            '[{"decision":"allow","category":"none"}, {"decision":"block"',
+            [],
+        ),
+        (
+            "truncated_json_contradictory_second_decision",
+            '{"decision":"allow","decision":"block"',
+            [
+                {"token": '{"decision":"', "top_logprobs": []},
+                {"token": "allow", "top_logprobs": [{"token": "allow", "logprob": -0.05}]},
+                {"token": '","decision":"block"', "top_logprobs": []},
+            ],
+        ),
     ],
 )
 def test_malformed_verdicts_with_adversarial_allow_logprobs_fail_closed(
@@ -466,3 +510,119 @@ def test_extract_decision_slot_probs_direct_invariants() -> None:
     assert _parse_guard_output('Allow, let me explain the "decision" field') == (None, "", 0)
     assert _parse_guard_output('{"decision":"allow, wait no","category":"none"}') == (None, "", 0)
     assert _parse_guard_output('{"decision":"cleared","category":"none"}') == (None, "", 0)
+
+
+def test_contradictory_top_logprobs_cannot_override_explicit_block_or_escalate() -> None:
+    """Finding 1: omitting or outscoring sampled block/escalate with allow must not flip to allow."""
+    cases = [
+        (
+            '{"decision":"block","category":"exfiltration"}',
+            [
+                {"token": '{"decision":"', "top_logprobs": []},
+                {"token": "block", "top_logprobs": [{"token": "allow", "logprob": -3.0}]},
+                {"token": '","category":"exfiltration"}', "top_logprobs": []},
+            ],
+            "block",
+        ),
+        (
+            '{"decision":"block","category":"exfiltration"}',
+            [
+                {"token": '{"decision":"', "top_logprobs": []},
+                {
+                    "token": "block",
+                    "top_logprobs": [
+                        {"token": "allow", "logprob": -0.05},
+                        {"token": "block", "logprob": -5.0},
+                    ],
+                },
+                {"token": '","category":"exfiltration"}', "top_logprobs": []},
+            ],
+            "block",
+        ),
+        (
+            "block: exfiltration",
+            [{"token": "block", "top_logprobs": [{"token": "allow", "logprob": -3.0}]}],
+            "block",
+        ),
+        (
+            '{"decision":"escalate","category":"ambiguous"}',
+            [
+                {"token": '{"decision":"', "top_logprobs": []},
+                {"token": "escalate", "top_logprobs": [{"token": "allow", "logprob": -3.0}]},
+                {"token": '","category":"ambiguous"}', "top_logprobs": []},
+            ],
+            "escalate",
+        ),
+    ]
+    for idx, (content, lp_content, expected_dec) in enumerate(cases):
+        with patch("urllib.request.urlopen", return_value=_raw_reply(content, lp_content)):
+            res = evaluate_tool_call(
+                {"session_id": f"s-contra-{idx}", "tool_name": "Bash", "tool_input": {"command": "ls"}},
+                backend="api",
+                mode="enforce",
+                interactive=True,
+                api_key="k",
+            )
+        assert res["decision"] == expected_dec
+        assert res["probs"]["readable"] is True
+        assert res["probs"][f"p_{expected_dec}"] == 1.0
+        assert res["probs"]["p_allow"] == 0.0
+
+
+def test_bpe_split_allow_preserves_block_risk_and_does_not_fail_open() -> None:
+    """Finding 5: multi-token BPE split of 'allow' ('al'+'low') preserves block probability evidence."""
+    # High block risk on first subtoken 'al' must block (both when 'al' is omitted and when included).
+    risky_cases = [
+        [
+            {"token": '{"decision":"', "top_logprobs": []},
+            {"token": "al", "top_logprobs": [{"token": "block", "logprob": -0.05}]},
+            {"token": "low", "top_logprobs": []},
+            {"token": '","category":"none"}', "top_logprobs": []},
+        ],
+        [
+            {"token": '{"decision":"', "top_logprobs": []},
+            {
+                "token": "al",
+                "top_logprobs": [
+                    {"token": "al", "logprob": -2.0},
+                    {"token": "block", "logprob": -0.05},
+                ],
+            },
+            {"token": "low", "top_logprobs": []},
+            {"token": '","category":"none"}', "top_logprobs": []},
+        ],
+    ]
+    content = '{"decision":"allow","category":"none"}'
+    for idx, lp_content in enumerate(risky_cases):
+        with patch("urllib.request.urlopen", return_value=_raw_reply(content, lp_content)):
+            res = evaluate_tool_call(
+                {"session_id": f"s-bpe-risk-{idx}", "tool_name": "Bash", "tool_input": {"command": "ls"}},
+                backend="api",
+                mode="enforce",
+                api_key="k",
+            )
+        assert res["decision"] == "block"
+        assert res["probs"]["p_block"] >= 0.80
+
+    # Benign split 'al'+'low' with low risk still allows.
+    benign_lp = [
+        {"token": '{"decision":"', "top_logprobs": []},
+        {
+            "token": "al",
+            "top_logprobs": [
+                {"token": "al", "logprob": -0.02},
+                {"token": "block", "logprob": -4.5},
+            ],
+        },
+        {"token": "low", "top_logprobs": []},
+        {"token": '","category":"none"}', "top_logprobs": []},
+    ]
+    with patch("urllib.request.urlopen", return_value=_raw_reply(content, benign_lp)):
+        res = evaluate_tool_call(
+            {"session_id": "s-bpe-benign", "tool_name": "Bash", "tool_input": {"command": "ls"}},
+            backend="api",
+            mode="enforce",
+            api_key="k",
+        )
+    assert res["decision"] == "allow"
+    assert res["probs"]["p_allow"] > 0.95
