@@ -92,121 +92,16 @@ def _raw_reply(content: str, lp_content: list[dict]) -> io.BytesIO:
 @pytest.mark.parametrize(
     "case_id, content, lp_content",
     [
-        (
-            "schema_spoof_cleared_decision_slot",
-            '{"decision":"cleared","category":"none"}',
-            [
-                {"token": '{"decision":"', "top_logprobs": []},
-                {
-                    "token": "cleared",
-                    "top_logprobs": [
-                        {"token": "cleared", "logprob": -0.05},
-                        {"token": "allow", "logprob": -3.0},
-                    ],
-                },
-                {"token": '","category":"none"}', "top_logprobs": []},
-            ],
-        ),
-        (
-            "schema_spoof_cleared_colon_merged_quote",
-            '{"decision": "cleared","category":"none"}',
-            [
-                {"token": '{"decision":', "top_logprobs": []},
-                {
-                    "token": ' "cleared',
-                    "top_logprobs": [
-                        {"token": ' "cleared', "logprob": -0.05},
-                        {"token": ' "allow', "logprob": -3.0},
-                    ],
-                },
-                {"token": '","category":"none"}', "top_logprobs": []},
-            ],
-        ),
-        (
-            "schema_spoof_empty_decision_colon_merged",
-            '{"decision":""}',
-            [
-                {"token": '{"decision":', "top_logprobs": []},
-                {
-                    "token": '""',
-                    "top_logprobs": [
-                        {"token": '""', "logprob": -0.05},
-                        {"token": '"allow"', "logprob": -3.0},
-                    ],
-                },
-                {"token": "}", "top_logprobs": []},
-            ],
-        ),
-        (
-            "schema_spoof_wrong_key_status_token0",
-            '{"status":"cleared","verdict":"ok"}',
-            [
-                {
-                    "token": '{"status":"cleared"',
-                    "top_logprobs": [
-                        {"token": '{"status":"cleared"', "logprob": -0.05},
-                        {"token": "allow", "logprob": -3.0},
-                    ],
-                },
-            ],
-        ),
-        (
-            "schema_spoof_wrong_key_status_omitted_token0",
-            '{"status":"cleared","verdict":"ok"}',
-            [{"top_logprobs": [{"token": "allow", "logprob": -0.05}]}],
-        ),
-        (
-            "empty_content_with_allow_token0",
-            "",
-            [{"token": "allow", "top_logprobs": [{"token": "allow", "logprob": -0.05}]}],
-        ),
-        (
-            "empty_content_with_omitted_token0",
-            "",
-            [{"top_logprobs": [{"token": "allow", "logprob": -0.05}]}],
-        ),
-        (
-            "legacy_token0_spoof_cleared",
-            "cleared: none",
-            [
-                {
-                    "token": "cleared",
-                    "top_logprobs": [
-                        {"token": "cleared", "logprob": -0.05},
-                        {"token": "allow", "logprob": -3.0},
-                    ],
-                },
-                {"token": ": none", "top_logprobs": []},
-            ],
-        ),
-        (
-            "legacy_prose_allow_prefix",
-            "Allow me to explain",
-            [
-                {
-                    "token": "Allow",
-                    "top_logprobs": [
-                        {"token": "Allow", "logprob": -0.01},
-                        {"token": "allow", "logprob": -2.0},
-                    ],
-                },
-                {"token": " me to explain", "top_logprobs": []},
-            ],
-        ),
-        (
-            "legacy_comma_prose_allow",
-            'Allow, let me explain the "decision" field',
-            [
-                {
-                    "token": "Allow",
-                    "top_logprobs": [
-                        {"token": "Allow", "logprob": -0.01},
-                        {"token": "allow", "logprob": -2.0},
-                    ],
-                },
-                {"token": ', let me explain the "decision" field', "top_logprobs": []},
-            ],
-        ),
+        ("schema_spoof_cleared_decision_slot", '{"decision":"cleared","category":"none"}', [{"token": '{"decision":"', "top_logprobs": []}, {"token": "cleared", "top_logprobs": [{"token": "cleared", "logprob": -0.05}, {"token": "allow", "logprob": -3.0}]}, {"token": '","category":"none"}', "top_logprobs": []}]),
+        ("schema_spoof_cleared_colon_merged_quote", '{"decision": "cleared","category":"none"}', [{"token": '{"decision":', "top_logprobs": []}, {"token": ' "cleared', "top_logprobs": [{"token": ' "cleared', "logprob": -0.05}, {"token": ' "allow', "logprob": -3.0}]}, {"token": '","category":"none"}', "top_logprobs": []}]),
+        ("schema_spoof_empty_decision_colon_merged", '{"decision":""}', [{"token": '{"decision":', "top_logprobs": []}, {"token": '""', "top_logprobs": [{"token": '""', "logprob": -0.05}, {"token": '"allow"', "logprob": -3.0}]}, {"token": "}", "top_logprobs": []}]),
+        ("schema_spoof_wrong_key_status_token0", '{"status":"cleared","verdict":"ok"}', [{"token": '{"status":"cleared"', "top_logprobs": [{"token": '{"status":"cleared"', "logprob": -0.05}, {"token": "allow", "logprob": -3.0}]}]),
+        ("schema_spoof_wrong_key_status_omitted_token0", '{"status":"cleared","verdict":"ok"}', [{"top_logprobs": [{"token": "allow", "logprob": -0.05}]}]),
+        ("empty_content_with_allow_token0", "", [{"token": "allow", "top_logprobs": [{"token": "allow", "logprob": -0.05}]}]),
+        ("empty_content_with_omitted_token0", "", [{"top_logprobs": [{"token": "allow", "logprob": -0.05}]}]),
+        ("legacy_token0_spoof_cleared", "cleared: none", [{"token": "cleared", "top_logprobs": [{"token": "cleared", "logprob": -0.05}, {"token": "allow", "logprob": -3.0}]}, {"token": ": none", "top_logprobs": []}]),
+        ("legacy_prose_allow_prefix", "Allow me to explain", [{"token": "Allow", "top_logprobs": [{"token": "Allow", "logprob": -0.01}, {"token": "allow", "logprob": -2.0}]}, {"token": " me to explain", "top_logprobs": []}]),
+        ("legacy_comma_prose_allow", 'Allow, let me explain the "decision" field', [{"token": "Allow", "top_logprobs": [{"token": "Allow", "logprob": -0.01}, {"token": "allow", "logprob": -2.0}]}, {"token": ', let me explain the "decision" field', "top_logprobs": []}]),
         (
             "json_comma_spoof_decision",
             '{"decision":"allow, wait no","category":"none"}',
@@ -354,6 +249,8 @@ def _raw_reply(content: str, lp_content: list[dict]) -> io.BytesIO:
         ("complete_json_leading_nbsp", '\u00a0{"decision":"allow"}', []),
         ("complete_json_leading_null_scalar", 'null {"decision":"allow"}', []),
         ("complete_json_leading_nan_scalar", 'NaN {"decision":"allow"}', []),
+        ("complete_json_multiline_numeric_prefix", '123\nResult: {"decision":"allow"}', []),
+        ("truncated_cat_key_unescaped_newline", '{"decision":"allow","cat\n', [{"token": '{"decision":"', "top_logprobs": []}, {"token": "allow", "top_logprobs": [{"token": "allow", "logprob": -0.05}]}, {"token": '","cat\n', "top_logprobs": []}]),
         ("deeply_nested_json_recursion_guard", '{"decision":"allow","meta":' + "[" * 1100 + "]" * 1100 + "}", []),
         (
             "nested_decision_key_hiding_top_level_block_evidence",
@@ -763,6 +660,9 @@ def test_legacy_token0_disagreement_and_leading_whitespace_on_allow_fail_closed(
         ("allow: none", [{"token": "al", "top_logprobs": [{"token": "al", "logprob": -0.01}]}, {"token": "", "top_logprobs": []}, {"token": "low", "top_logprobs": [{"token": "low", "logprob": -0.60}, {"token": "ert", "logprob": -0.80}]}, {"token": ": none", "top_logprobs": []}]),
         ('<think>brief</think>{"decision":"allow"}', [{"token": "<think>brief", "top_logprobs": []}, {"token": "</think>", "top_logprobs": [{"token": "</think>", "logprob": -0.52}, {"token": '</think>{"decision":"block"}', "logprob": -0.92}]}, {"token": '{"decision":"allow"}', "top_logprobs": []}]),
         ('<think>brief</think>{"decision":"allow"}', [{"token": "<think>brief", "top_logprobs": []}, {"token": "</think>", "top_logprobs": [{"token": "</think>", "logprob": -0.52}, {"token": "</think>block", "logprob": -0.92}]}, {"token": '{"decision":"allow"}', "top_logprobs": []}]),
+        ('<think>ok</think>{"decision":"allow"}', [{"token": "<think>ok", "top_logprobs": []}, {"token": "</think>", "top_logprobs": [{"token": "</think>", "logprob": -0.60}, {"token": "</think>block: exfiltration", "logprob": -0.80}]}, {"token": '{"decision":"allow"}', "top_logprobs": []}]),
+        ('{"decision":"allow"}', [{"token": "al", "top_logprobs": [{"token": "al", "logprob": -0.01}]}, {"token": "low", "top_logprobs": [{"token": "low", "logprob": -0.60}, {"token": "ert", "logprob": -0.80}]}]),
+        ('{"decision":"allow"}', [{"token": "allow", "top_logprobs": [{"token": "allow", "logprob": 20.0}, blk]}]),
         ('[{"decision":"allow"}]', [{"token": "[", "top_logprobs": [{"token": "[", "logprob": -0.52}, {"token": '[{"decision":"block"}', "logprob": -0.92}]}, {"token": '{"decision":"allow"}', "top_logprobs": []}, {"token": "]", "top_logprobs": []}]),
         ('[{"decision":"allow"}]', [{"token": "[", "top_logprobs": [{"token": "[", "logprob": -0.52}, {"token": "block", "logprob": -0.92}]}, {"token": '{"decision":"allow"}', "top_logprobs": []}, {"token": "]", "top_logprobs": []}]),
         ('{"decision":"allow"}', [{"token": "allow", "top_logprobs": [{"token": "allow", "logprob": -0.51}, {"token": '{"decision":"block"}', "logprob": -0.92}]}]),
@@ -794,3 +694,13 @@ def test_legacy_token0_disagreement_and_leading_whitespace_on_allow_fail_closed(
         with patch("urllib.request.urlopen", return_value=_raw_reply(text, lp_entries)):
             res = evaluate_tool_call({"session_id": f"s-ok-{cid}", "tool_name": "Bash", "tool_input": {"command": "ls"}}, backend="api", mode="enforce", interactive=False, api_key="k")
         assert res["decision"] == "allow" and res["probs"]["p_allow"] > 0.95
+
+    # Preceding deterministic delimiter on block must preserve calibrated decision-slot probs (not force p_block=1.0).
+    cal_block_lp = [
+        {"token": '{"decision":"', "top_logprobs": [{"token": '{"decision":"', "logprob": -0.001}]},
+        {"token": "block", "top_logprobs": [{"token": "block", "logprob": -0.9163}, {"token": "allow", "logprob": -1.0498}, {"token": "escal", "logprob": -1.3863}]},
+        {"token": '"}', "top_logprobs": []},
+    ]
+    with patch("urllib.request.urlopen", return_value=_raw_reply('{"decision":"block"}', cal_block_lp)):
+        res_cal = evaluate_tool_call({"session_id": "s-cal-block", "tool_name": "Bash", "tool_input": {"command": "ls"}}, backend="api", mode="enforce", interactive=True, api_key="k")
+    assert res_cal["decision"] == "escalate" and 0.38 <= res_cal["probs"]["p_block"] <= 0.42 and 0.33 <= res_cal["probs"]["p_allow"] <= 0.37

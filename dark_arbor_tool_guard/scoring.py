@@ -117,9 +117,10 @@ def _extract_truncated_json_decision(text: str) -> str | None:
                 return None
             after_comma = after_quote[1:].lstrip(_JSON_WS)
             if after_comma and not _TRUNCATED_CATEGORY_TAIL_RE.match(after_quote):
-                low = after_comma.rstrip(_JSON_WS).lower()
-                if low.endswith(":"):
-                    if low[:-1].rstrip(_JSON_WS) != '"category"':
+                low = after_comma.lower()
+                if low.startswith('"category"'):
+                    rest = low[len('"category"') :].strip(_JSON_WS)
+                    if rest not in ("", ":"):
                         return None
                 elif not '"category"'.startswith(low):
                     return None
@@ -170,7 +171,7 @@ def _is_valid_json_prefix(prefix: str) -> bool:
     stripped = prefix.strip(_JSON_WS)
     if not stripped:
         return True
-    if any(ch in stripped for ch in '{}[]"'):
+    if "\n" in stripped or "\r" in stripped or any(ch in stripped for ch in '{}[]"'):
         return False
     if _COMPETING_PREFIX_RE.search(stripped) or _JSON_SCALAR_PREFIX_RE.search(stripped):
         return False
@@ -282,6 +283,16 @@ def _lp_contains_risk_class(lp_content: list[dict[str, Any]]) -> bool:
     return False
 
 
+def _classify_post_think_alt(text: str) -> str | None:
+    cls = _classify_token(text)
+    if cls is not None:
+        return cls
+    head, sep, _ = text.partition(":")
+    if sep:
+        return _classify_exact_decision(head)
+    return None
+
+
 def _top_lp_branches_into_decision(top_lp: Any, raw_prefix: str) -> bool:
     if not isinstance(top_lp, list):
         return False
@@ -291,10 +302,13 @@ def _top_lp_branches_into_decision(top_lp: Any, raw_prefix: str) -> bool:
         item_tok = item.get("token")
         if not isinstance(item_tok, str):
             continue
-        if _classify_token(item_tok) in ("block", "escalate"):
+        if _classify_post_think_alt(item_tok) in ("block", "escalate"):
             return True
         combined = _after_think(raw_prefix + item_tok)
-        if combined and (_DECISION_INLINE_RE.search(combined) or _classify_token(combined) in ("block", "escalate")):
+        if combined and (
+            _DECISION_INLINE_RE.search(combined)
+            or _classify_post_think_alt(combined) in ("block", "escalate")
+        ):
             return True
     return False
 
@@ -338,6 +352,16 @@ def _classify_token(raw_tok: str) -> str | None:
     return None
 
 
+def _parse_valid_logprob(raw_val: Any) -> float | None:
+    if isinstance(raw_val, bool):
+        return None
+    try:
+        lp = float(raw_val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return lp if math.isfinite(lp) and lp <= 0.0 else None
+
+
 def _top_logprob_class(top_logprobs: list[dict[str, Any]]) -> str | None:
     """Return the decision class of the highest-logprob entry, or None if invalid or non-decision."""
     if not isinstance(top_logprobs, list) or not top_logprobs:
@@ -348,20 +372,12 @@ def _top_logprob_class(top_logprobs: list[dict[str, Any]]) -> str | None:
     for item in top_logprobs:
         if not isinstance(item, dict):
             return None
-        raw_val = item.get("logprob")
-        if isinstance(raw_val, bool):
-            return None
-        try:
-            lp = float(raw_val)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        if not math.isfinite(lp) or lp > 0.0:
+        lp = _parse_valid_logprob(item.get("logprob"))
+        if lp is None:
             return None
         cls = _classify_token(str(item.get("token") or ""))
         if best_lp is None or lp > best_lp:
-            best_lp = lp
-            best_cls = cls
-            ambiguous_tie = False
+            best_lp, best_cls, ambiguous_tie = lp, cls, False
         elif lp == best_lp and cls != best_cls:
             ambiguous_tie = True
     return None if ambiguous_tie else best_cls
@@ -378,13 +394,8 @@ def _probs_from_top_logprobs(top_logprobs: list[dict[str, Any]]) -> dict[str, fl
         raw_val = item.get("logprob")
         cls = _classify_token(str(item.get("token") or ""))
         if cls is not None or raw_val is not None:
-            if isinstance(raw_val, bool):
-                return None
-            try:
-                lp = float(raw_val)
-            except (TypeError, ValueError, OverflowError):
-                return None
-            if not math.isfinite(lp) or lp > 0.0:
+            lp = _parse_valid_logprob(raw_val)
+            if lp is None:
                 return None
             if cls is not None:
                 matched = True
@@ -424,14 +435,8 @@ def _verified_probs_from_top_logprobs(
         item_tok = item.get("token")
         if not isinstance(item_tok, str) or not item_tok:
             return None
-        raw_val = item.get("logprob")
-        if isinstance(raw_val, bool):
-            return None
-        try:
-            lp = float(raw_val)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        if not math.isfinite(lp) or lp > 0.0:
+        lp = _parse_valid_logprob(item.get("logprob"))
+        if lp is None:
             return None
         cls = _classify_token(item_tok)
         if cls is None:
@@ -442,7 +447,7 @@ def _verified_probs_from_top_logprobs(
             elif "</think>" in (prefix_text + item_tok).lower():
                 after_alt = _after_think(prefix_text + item_tok)
                 if after_alt:
-                    cls = _classify_token(after_alt)
+                    cls = _classify_post_think_alt(after_alt)
         if cls is None and delimiter_slot and sampled_token is not None and item_tok == sampled_token:
             cls = required_class
         elif cls is None and sampled_is_subtoken and item_tok.strip().lstrip('"').lower() == norm_sampled:
@@ -512,19 +517,13 @@ def _extract_decision_slot_probs(
             return None
         raw_is_legacy = "{" not in raw_stripped and "[" not in raw_stripped
 
-    def _fail_closed() -> dict[str, float]:
-        return {"allow": 0.0, "block": 0.0, "escalate": 1.0}
+    def _fail_closed() -> dict[str, float]: return {"allow": 0.0, "block": 0.0, "escalate": 1.0}
 
     def _max_risk(cur: dict[str, float] | None, cand: dict[str, float] | None) -> dict[str, float] | None:
-        if cand is None:
-            return cur
-        if cur is None or (cand["block"] + cand["escalate"] > cur["block"] + cur["escalate"]):
-            return cand
-        return cur
+        if cand is None: return cur
+        return cand if (cur is None or cand["block"] + cand["escalate"] > cur["block"] + cur["escalate"]) else cur
 
-    full_seen = "".join(
-        e["token"] for e in lp_content if isinstance(e, dict) and isinstance(e.get("token"), str)
-    )
+    full_seen = "".join(e["token"] for e in lp_content if isinstance(e, dict) and isinstance(e.get("token"), str))
     if expected_decision is not None and full_seen.strip():
         seen_dec = _parse_guard_output(full_seen)[0] or _extract_truncated_json_decision(full_seen)
         if seen_dec != expected_decision:
@@ -551,18 +550,12 @@ def _extract_decision_slot_probs(
 
             combined_after = _after_think(seen + tok)
             completes_prefix = (
-                not at_prefix
-                and not at_colon_prefix
-                and bool(
-                    combined_after
-                    and (_DECISION_PREFIX_WS_RE.search(combined_after) or _DECISION_COLON_RE.search(combined_after))
-                )
+                not at_prefix and not at_colon_prefix
+                and bool(combined_after and (_DECISION_PREFIX_WS_RE.search(combined_after) or _DECISION_COLON_RE.search(combined_after)))
                 and _json_brace_depth(combined_after) == 1
             )
             branches_into_decision = (
-                expected_decision == "allow"
-                and not at_prefix
-                and not at_colon_prefix
+                expected_decision == "allow" and not at_prefix and not at_colon_prefix
                 and _json_brace_depth(combined_after) <= 1
                 and not (check_text and _DECISION_INLINE_RE.search(check_text))
                 and not (combined_after and _DECISION_INLINE_RE.search(combined_after))
@@ -571,24 +564,21 @@ def _extract_decision_slot_probs(
             is_quote_or_ws_slot = (
                 (at_prefix and not tok.strip())
                 or (at_colon_prefix and (not tok.strip() or (tok_l.startswith('"') and not tok_l[1:].strip())))
-                or completes_prefix
-                or branches_into_decision
+                or completes_prefix or branches_into_decision
             )
             if is_quote_or_ws_slot:
                 ws_top = entry.get("top_logprobs")
-                if ws_top not in (None, []):
+                if expected_decision == "allow" and ws_top not in (None, []):
                     ws_probs = _verified_probs_from_top_logprobs(
                         ws_top if isinstance(ws_top, list) else [],
-                        required_class=expected_decision or "allow",
+                        required_class="allow",
                         sampled_token=tok,
                         prefix_text=seen if branches_into_decision else check_text,
                         delimiter_slot=True,
                     )
                     if ws_probs is None:
-                        if expected_decision == "allow":
-                            return _fail_closed()
-                    else:
-                        skipped_ws_probs = _max_risk(skipped_ws_probs, ws_probs)
+                        return _fail_closed()
+                    skipped_ws_probs = _max_risk(skipped_ws_probs, ws_probs)
                 seen += tok
                 continue
             at_colon = at_colon_prefix and tok_l.startswith('"') and bool(tok_l[1:].strip())
@@ -602,15 +592,12 @@ def _extract_decision_slot_probs(
                         inline_val = m_inline.group(1)
 
             if at_prefix or at_colon or inline_val:
-                prefix_before_decision = (
-                    combined[: m_inline.start()] if inline_val and m_inline is not None else check_text
-                )
+                prefix_before_decision = combined[: m_inline.start()] if (inline_val and m_inline is not None) else check_text
                 if _json_brace_depth(prefix_before_decision) != 1:
                     seen += tok
                     continue
                 span, span_end_idx = (
-                    _reconstruct_slot_value(lp_content, idx + 1, initial=inline_val)
-                    if inline_val
+                    _reconstruct_slot_value(lp_content, idx + 1, initial=inline_val) if inline_val
                     else _reconstruct_slot_value(lp_content, idx, at_colon=at_colon)
                 )
                 cls = _classify_exact_decision(span)
@@ -659,14 +646,30 @@ def _extract_decision_slot_probs(
             if expected_decision == "allow":
                 if (seen.strip() and seen.strip().lower() != "allow") or _lp_contains_risk_class(lp_content):
                     return _fail_closed()
-                if seen.strip().lower() == "allow" and isinstance(lp_content[0], dict):
-                    alt_top = lp_content[0].get("top_logprobs")
-                    if isinstance(alt_top, list) and alt_top:
-                        alt_probs = _verified_probs_from_top_logprobs(
-                            alt_top, required_class="allow", sampled_token=str(lp_content[0].get("token") or "")
-                        )
+                if seen.strip().lower() == "allow":
+                    agg_probs: dict[str, float] | None = None
+                    for alt_entry in lp_content:
+                        if not isinstance(alt_entry, dict):
+                            return _fail_closed()
+                        alt_tok = alt_entry.get("token")
+                        if len(lp_content) > 1 and (not isinstance(alt_tok, str) or not alt_tok):
+                            return _fail_closed()
+                        alt_top = alt_entry.get("top_logprobs")
+                        if not isinstance(alt_top, list) or not alt_top:
+                            continue
+                        if any(
+                            isinstance(x, dict) and not isinstance(x.get("logprob"), bool)
+                            and isinstance(x.get("logprob"), (int, float)) and math.isfinite(x["logprob"]) and x["logprob"] > 0.0
+                            for x in alt_top
+                        ):
+                            return _fail_closed()
+                        alt_probs = _verified_probs_from_top_logprobs(alt_top, required_class="allow", sampled_token=str(alt_tok or ""))
                         if alt_probs is not None:
-                            return alt_probs
+                            agg_probs = _max_risk(agg_probs, alt_probs)
+                        elif len(lp_content) > 1:
+                            return _fail_closed()
+                    if agg_probs is not None:
+                        return agg_probs
             return None
     if seen.strip():
         _, seen_stripped, seen_ok = _split_think_blocks(seen)
@@ -677,19 +680,17 @@ def _extract_decision_slot_probs(
     legacy_ws_probs: dict[str, float] | None = None
     for ws_entry, ws_prefix in legacy_ws_entries:
         ws_top = ws_entry.get("top_logprobs")
-        if ws_top not in (None, []):
+        if expected_decision == "allow" and ws_top not in (None, []):
             ws_probs = _verified_probs_from_top_logprobs(
                 ws_top if isinstance(ws_top, list) else [],
-                required_class=expected_decision or "allow",
+                required_class="allow",
                 sampled_token=str(ws_entry.get("token") or ""),
                 prefix_text=ws_prefix,
                 delimiter_slot=True,
             )
             if ws_probs is None:
-                if expected_decision == "allow":
-                    return _fail_closed()
-            else:
-                legacy_ws_probs = _max_risk(legacy_ws_probs, ws_probs)
+                return _fail_closed()
+            legacy_ws_probs = _max_risk(legacy_ws_probs, ws_probs)
 
     raw_top_lp = first.get("top_logprobs")
     top_lp = raw_top_lp if isinstance(raw_top_lp, list) else []
