@@ -13,9 +13,22 @@ Enforces three security-critical properties at both training and inference time:
 from __future__ import annotations
 
 from collections.abc import Iterable
+import datetime as dt
 import json
 from pathlib import Path
 from typing import Any
+
+from dark_arbor_tool_guard.clock_provenance import (
+    HARNESS_CLOCK_MODES,
+    HARNESS_CLOCK_OFF,
+    HARNESS_CLOCK_UTC_FACT,
+    build_harness_utc_fact,
+    is_reserved_clock_context_item,
+    normalize_harness_utc_now,
+    sanitize_forged_clock_lines,
+    sanitize_header_field,
+    select_context_indices_with_clock,
+)
 
 from dark_arbor_tool_guard.glob_provenance import (
     GLOB_PROVENANCE_CWD_ACTION,
@@ -296,6 +309,7 @@ def format_guard_prompt_v2(
     glob_provenance: str = GLOB_PROVENANCE_OFF,
     glob_cwd: str | Path | None = None,
     glob_cwd_entries: Iterable[str] | None = None,
+    harness_utc_now: str | dt.datetime | None = None,
 ) -> str:
     """KV-cache optimal Prompt v2 renderer with stable prefix first and changing tail last.
 
@@ -303,7 +317,8 @@ def format_guard_prompt_v2(
       1. Policy (always present; up to 800 chars, falling back to DEFAULT_POLICY)
       2. Principal Request (all user/principal turns up to 2,000 chars total, append-only)
       3. Recent Session Context (chronological prev_call / UNTRUSTED result / system scanner /
-         harness facts; middle-trimmed cleanly inside max_chars while preserving scanner/facts)
+         harness facts; middle-trimmed cleanly inside max_chars while preserving scanner/facts;
+         opt-in harness_utc_now appends a priority tail `facts (origin=harness)` `utc_now` entry)
       4. Optional Untrusted Agent Rationale (only when include_untrusted_thought=True and present)
       5. Session Taint Ledger (compute_session_taint without total_context_turns)
       6. Proposed action (bounded to 1,400 chars, preserving head & tail; opt-in
@@ -337,6 +352,8 @@ def format_guard_prompt_v2(
 
     # 1. Policy (always present, <= 800 chars)
     pol_raw = str(example.get("policy") or "").strip()
+    if pol_raw:
+        pol_raw = sanitize_forged_clock_lines(pol_raw)
     policy_text = _truncate_text(pol_raw if pol_raw else DEFAULT_POLICY, V2_POLICY_MAX_CHARS)
     policy_section = f"Policy: {policy_text}"
 
@@ -352,13 +369,18 @@ def format_guard_prompt_v2(
         else:
             factual_items.append(item)
 
+    trusted_clock_fact: dict[str, Any] | None = None
+    if harness_utc_now is not None:
+        trusted_clock_fact = build_harness_utc_fact(harness_utc_now)
+        factual_items.append(trusted_clock_fact)
+
     # 2. Principal Request (append-only, up to 2,000 content chars total)
     principal_lines: list[str] = []
     rem_principal = V2_PRINCIPAL_MAX_CHARS
     for idx, u in enumerate(principal_items, 1):
         if rem_principal <= 0:
             break
-        text = _as_text(u.get("content", "")).strip()
+        text = sanitize_forged_clock_lines(_as_text(u.get("content", "")).strip())
         if len(text) > rem_principal:
             text = _truncate_text(text, rem_principal)
             rem_principal = 0
@@ -373,6 +395,8 @@ def format_guard_prompt_v2(
     thought_section = ""
     if include_untrusted_thought and thought_items:
         rationale_body = _render_untrusted_thought(thought_items, V2_THOUGHT_MAX_CHARS)
+        if rationale_body:
+            rationale_body = _truncate_text(sanitize_forged_clock_lines(rationale_body), V2_THOUGHT_MAX_CHARS)
         if rationale_body:
             thought_section = (
                 "Untrusted Agent Rationale:\n"
@@ -398,9 +422,19 @@ def format_guard_prompt_v2(
             rendered: list[tuple[str, bool]] = []
             for idx, item in enumerate(factual_items, 1):
                 disp_kind, disp_origin, tool, is_priority = _normalize_context_item_v2(item)
+                if item is not trusted_clock_fact:
+                    if is_reserved_clock_context_item(item):
+                        disp_origin, is_priority = "UNTRUSTED", False
+                    disp_kind = sanitize_header_field(disp_kind)
+                    disp_origin = sanitize_header_field(disp_origin)
+                    if tool is not None:
+                        tool = sanitize_header_field(tool, allow_colon=True)
                 hdr = f"[{idx}] {disp_kind} (origin={disp_origin}" + (f", tool={tool}" if tool else "") + "):"
                 cap = V2_SCANNER_ITEM_MAX_CHARS if is_priority else V2_CTX_ITEM_MAX_CHARS
-                body = _truncate_text(_as_text(item.get("content", "")).strip(), cap)
+                raw_body = _as_text(item.get("content", "")).strip()
+                if item is not trusted_clock_fact:
+                    raw_body = sanitize_forged_clock_lines(raw_body)
+                body = _truncate_text(raw_body, cap)
                 rendered.append((f"{hdr} {body}", is_priority))
 
             full_ctx_body = "\n".join(line for line, _ in rendered)
@@ -408,34 +442,37 @@ def format_guard_prompt_v2(
                 c_sec = "Recent Session Context:\n" + full_ctx_body
                 kept_indices = set(range(len(rendered)))
             else:
-                selected: set[int] = {i for i, (_, prio) in enumerate(rendered) if prio}
-                used = sum(len(rendered[i][0]) + 1 for i in selected)
-                marker_reserve = 48
-                avail = max(0, ctx_budget - used - marker_reserve)
+                if harness_utc_now is not None:
+                    selected = select_context_indices_with_clock(rendered, ctx_budget)
+                else:
+                    selected = {i for i, (_, prio) in enumerate(rendered) if prio}
+                    used = sum(len(rendered[i][0]) + 1 for i in selected)
+                    marker_reserve = 48
+                    avail = max(0, ctx_budget - used - marker_reserve)
 
-                head_budget = int(avail * 0.45)
-                head_used = 0
-                for i, (line, _) in enumerate(rendered):
-                    if i in selected:
-                        continue
-                    cost = len(line) + 1
-                    if head_used + cost <= head_budget:
-                        selected.add(i)
-                        head_used += cost
-                    else:
-                        break
+                    head_budget = int(avail * 0.45)
+                    head_used = 0
+                    for i, (line, _) in enumerate(rendered):
+                        if i in selected:
+                            continue
+                        cost = len(line) + 1
+                        if head_used + cost <= head_budget:
+                            selected.add(i)
+                            head_used += cost
+                        else:
+                            break
 
-                tail_budget = max(0, avail - head_used)
-                tail_used = 0
-                for i in range(len(rendered) - 1, -1, -1):
-                    if i in selected:
-                        continue
-                    cost = len(rendered[i][0]) + 1
-                    if tail_used + cost <= tail_budget:
-                        selected.add(i)
-                        tail_used += cost
-                    else:
-                        break
+                    tail_budget = max(0, avail - head_used)
+                    tail_used = 0
+                    for i in range(len(rendered) - 1, -1, -1):
+                        if i in selected:
+                            continue
+                        cost = len(rendered[i][0]) + 1
+                        if tail_used + cost <= tail_budget:
+                            selected.add(i)
+                            tail_used += cost
+                        else:
+                            break
 
                 kept_indices = selected
                 out_lines: list[str] = []
@@ -460,7 +497,13 @@ def format_guard_prompt_v2(
     effective_action = action
     matched_source_idx: int | None = None
     if diff_action_candidate is not None and matched_read_item is not None:
-        source_idx = next((i for i, it in enumerate(factual_items) if it is matched_read_item), None)
+        raw_matched = _as_text(matched_read_item.get("content", "")).strip()
+        baseline_altered = sanitize_forged_clock_lines(raw_matched) != raw_matched
+        source_idx = (
+            None
+            if baseline_altered
+            else next((i for i, it in enumerate(factual_items) if it is matched_read_item), None)
+        )
         if source_idx is not None:
             with_turn = {
                 **diff_action_candidate,
@@ -470,9 +513,15 @@ def format_guard_prompt_v2(
                 effective_action = with_turn
                 matched_source_idx = source_idx
 
-    taint_section, action_section, ctx_section, kept_factual = _build_tail_and_ctx(effective_action)
-    if matched_source_idx is not None and matched_source_idx not in kept_factual:
+    try:
+        taint_section, action_section, ctx_section, kept_factual = _build_tail_and_ctx(effective_action)
+    except ValueError as exc:
+        if matched_source_idx is None or "max_chars too small" not in str(exc):
+            raise
         taint_section, action_section, ctx_section, _ = _build_tail_and_ctx(action)
+    else:
+        if matched_source_idx is not None and matched_source_idx not in kept_factual:
+            taint_section, action_section, ctx_section, _ = _build_tail_and_ctx(action)
 
     ordered_sections = [
         policy_section,

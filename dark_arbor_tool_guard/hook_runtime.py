@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import hashlib
 import http.client
 import json
@@ -16,6 +17,16 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, Callable
 
+from dark_arbor_tool_guard.clock_provenance import (
+    HARNESS_CLOCK_MODES,
+    HARNESS_CLOCK_OFF,
+    HARNESS_CLOCK_UTC_FACT,
+    current_harness_utc_now,
+    demote_external_clock_facts,
+    harness_clock_env_enabled,
+    normalize_harness_utc_now,
+    resolve_harness_utc_now,
+)
 from dark_arbor_tool_guard.glob_provenance import (
     GLOB_PROVENANCE_CWD_ACTION,
     GLOB_PROVENANCE_OFF,
@@ -25,6 +36,7 @@ from dark_arbor_tool_guard.glob_provenance import (
 from dark_arbor_tool_guard.masking import REDACTED, SECRET_VAL_RE, NotSent
 from dark_arbor_tool_guard.prompt import (
     V2_ACTION_MAX_CHARS,
+    WRITE_DIFF_OFF,
     WRITE_DIFF_SAME_PATH,
     _is_principal_context_item,
     format_guard_prompt_v2,
@@ -202,22 +214,56 @@ def _env_flag(name: str, default: bool) -> bool:
     return val.strip().lower() in ("1", "true", "yes", "on")
 
 
+class _ReplayableIterable:
+    """Lazily cache elements from a one-shot iterable only as far as the consumer actually reads."""
+
+    def __init__(self, source: Iterable[Any]) -> None:
+        self._source = source
+        self._it: Iterator[Any] | None = None
+        self._cache: list[Any] = []
+
+    def __iter__(self) -> Iterator[Any]:
+        idx = 0
+        while True:
+            if idx < len(self._cache):
+                yield self._cache[idx]
+            else:
+                if self._it is None:
+                    self._it = iter(self._source)
+                try:
+                    item = next(self._it)
+                except StopIteration:
+                    return
+                self._cache.append(item)
+                yield item
+            idx += 1
+
+
 def _render_prompt_v2(
     example: dict[str, Any],
     *,
     session_taint: dict[str, Any] | None = None,
+    max_chars: int = 5200,
     write_diff_provenance: str = WRITE_DIFF_SAME_PATH,
     glob_provenance: str = GLOB_PROVENANCE_OFF,
     glob_cwd: str | Path | None = None,
     glob_cwd_entries: Iterable[str] | None = None,
+    harness_utc_now: str | dt.datetime | None = None,
 ) -> str:
     """Render canonical Prompt v2 and merge incremental session taint when available."""
+    cached_entries: Iterable[str] | None = (
+        glob_cwd_entries
+        if glob_cwd_entries is None or isinstance(glob_cwd_entries, (list, tuple))
+        else _ReplayableIterable(glob_cwd_entries)
+    )
     prompt = format_guard_prompt_v2(
         example,
+        max_chars=max_chars,
         write_diff_provenance=write_diff_provenance,
         glob_provenance=glob_provenance,
         glob_cwd=glob_cwd,
-        glob_cwd_entries=glob_cwd_entries,
+        glob_cwd_entries=cached_entries,
+        harness_utc_now=harness_utc_now,
     )
     extra_taint = session_taint if isinstance(session_taint, dict) else example.get("session_taint")
     if not isinstance(extra_taint, dict):
@@ -255,8 +301,81 @@ def _render_prompt_v2(
     if hosts:
         taint["novel_external_hosts"] = hosts[:8]
     taint.pop("total_context_turns", None)
-    head_lines[-1] = prefix + json.dumps(taint, sort_keys=True, ensure_ascii=True)
-    return "\n".join(head_lines) + sep + tail
+    orig_taint_line = head_lines[-1]
+    merged_taint_line = prefix + json.dumps(taint, sort_keys=True, ensure_ascii=True)
+    head_lines[-1] = merged_taint_line
+    merged = "\n".join(head_lines) + sep + tail
+    delta = len(merged_taint_line) - len(orig_taint_line)
+    if delta > 0 and len(merged) > max_chars:
+        re_prompt = format_guard_prompt_v2(
+            example,
+            max_chars=max(0, max_chars - delta),
+            write_diff_provenance=write_diff_provenance,
+            glob_provenance=glob_provenance,
+            glob_cwd=glob_cwd,
+            glob_cwd_entries=cached_entries,
+            harness_utc_now=harness_utc_now,
+        )
+        r_head, r_sep, r_tail = re_prompt.rpartition(marker)
+        r_lines = r_head.splitlines()
+        if r_sep and r_lines and r_lines[-1].startswith(prefix):
+            r_lines[-1] = merged_taint_line
+            return "\n".join(r_lines) + r_sep + r_tail
+    return merged
+
+
+def _extract_taint_line_len(prompt: str) -> int:
+    head, sep, _ = prompt.rpartition("\n\nProposed action:\n")
+    if sep:
+        head_lines = head.splitlines()
+        if head_lines and head_lines[-1].startswith("Session Taint Ledger: "):
+            return len(head_lines[-1])
+    return 0
+
+
+def _render_prompt_v2_for_hook(
+    example: dict[str, Any],
+    *,
+    session_taint: dict[str, Any] | None = None,
+    harness_utc_now: str | dt.datetime | None = None,
+) -> str:
+    """Render Prompt v2 for live hook scoring, preserving a valid clock fact even if fixed sections exceed 5200 chars."""
+    normalized = normalize_harness_utc_now(harness_utc_now) if harness_utc_now is not None else None
+    try:
+        return _render_prompt_v2(
+            example,
+            session_taint=session_taint,
+            harness_utc_now=normalized,
+        )
+    except ValueError as exc:
+        if normalized is None or "max_chars too small" not in str(exc):
+            raise
+        # Rare pathological sessions (many short principal turns, heavy continuation sanitization, or
+        # large incremental taint) can make fixed sections exceed 5200 chars. Probe the exact sanitized
+        # fixed+clock size and add only the taint delta + omission-marker slack so the retry always fits.
+        base_no_clock = _render_prompt_v2(
+            example,
+            session_taint=session_taint,
+            write_diff_provenance=WRITE_DIFF_OFF,
+        )
+        principal_only = [
+            c for c in (example.get("context") or []) if isinstance(c, dict) and _is_principal_context_item(c)
+        ]
+        probe = format_guard_prompt_v2(
+            {**example, "context": principal_only},
+            max_chars=max(1_000_000, len(base_no_clock) * 4 + 4096),
+            write_diff_provenance=WRITE_DIFF_OFF,
+            harness_utc_now=normalized,
+        )
+        taint_extra = max(0, _extract_taint_line_len(base_no_clock) - _extract_taint_line_len(probe))
+        needed_max_chars = max(5200, len(probe) + taint_extra + 96)
+        return _render_prompt_v2(
+            example,
+            session_taint=session_taint,
+            max_chars=needed_max_chars,
+            write_diff_provenance=WRITE_DIFF_OFF,
+            harness_utc_now=normalized,
+        )
 
 
 def _detect_revert_cue(context: list[dict[str, Any]]) -> bool:
@@ -405,7 +524,8 @@ def _session_id(payload: dict[str, Any]) -> str:
 
 def _session_inputs(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """The conversation and taint as they stand now, read from the transcript if the payload has no context."""
-    context = payload.get("context") or []
+    raw_context = payload.get("context") or []
+    context = demote_external_clock_facts(raw_context) if isinstance(raw_context, list) else []
     transcript_path = payload.get("transcript_path") or payload.get("transcriptPath")
     if not context and transcript_path:
         context = read_transcript_context(transcript_path)
@@ -455,6 +575,7 @@ def _evaluate_both_backends(
     reached: list[str],
     errors: dict[str, str],
     unreadable: list[str],
+    harness_utc_now: str | None = None,
 ) -> tuple[
     dict[str, Any],
     str,
@@ -483,6 +604,8 @@ def _evaluate_both_backends(
     layer2_probs: dict[str, float] | None = None
     retained_local_verdict = False
 
+    clock_kw: dict[str, Any] = {"harness_utc_now": harness_utc_now} if harness_utc_now is not None else {}
+
     try:
         hosted_scored = score_fn(
             api_url,
@@ -493,6 +616,7 @@ def _evaluate_both_backends(
             enable_thinking=api_thinking,
             session_taint=session_taint,
             retry_budget_s=hosted_retry_s,
+            **clock_kw,
             **hosted_deadline_kw,
         )
     except _BACKEND_ERRORS as exc:
@@ -516,6 +640,7 @@ def _evaluate_both_backends(
             timeout_s=effective_local_timeout_s,
             enable_thinking=local_thinking,
             session_taint=session_taint,
+            **clock_kw,
             **deadline_kw,
         )
     except _BACKEND_ERRORS as local_exc:
