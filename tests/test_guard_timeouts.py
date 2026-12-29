@@ -266,10 +266,12 @@ def test_both_mode_malformed_responses_fallback_and_preserve_verdict(tmp_path: P
         with patch("urllib.request.urlopen", side_effect=[io.BytesIO(good), io.BytesIO(malformed_lp)]):
             res = evaluate_tool_call({**CALL, "session_id": "bad-lp-local"}, backend="both", api_key="k")
         assert res["shadow_decision"] == "allow" and _last(tmp_path)["errors"] == {}
-        # Hosted malformed nested logprobs -> parsed text verdict still kept, local still runs.
+        # Hosted malformed nested logprobs on an allow verdict -> fail closed (escalate), no crash, local still runs.
         with patch("urllib.request.urlopen", side_effect=[io.BytesIO(malformed_lp), io.BytesIO(good)]):
             res = evaluate_tool_call({**CALL, "session_id": "bad-lp-hosted"}, backend="both", api_key="k")
-        assert res["shadow_decision"] == "allow" and _last(tmp_path)["errors"] == {}
+        row_hosted = _last(tmp_path)
+        assert res["shadow_decision"] == "escalate" and row_hosted["errors"] == {}
+        assert row_hosted["layer1_probs"] == {"allow": 1.0, "block": 0.0, "escalate": 0.0}
 
     # Mixed-validity logprobs (including missing key and oversized ints causing OverflowError) must discard probs,
     # never allowing a surviving 'allow' candidate to reverse an explicit 'block' verdict in enforce mode.

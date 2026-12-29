@@ -107,6 +107,7 @@ from dark_arbor_tool_guard.hook_runtime import (
     _error_label,
     _evaluate_both_backends,
     _is_retryable_hosted_error,
+    _read_response_bounded,
     _read_response_with_deadline,
     _render_prompt_v2,
     _render_prompt_v2_for_hook,
@@ -141,7 +142,9 @@ from dark_arbor_tool_guard.prompt import (
 )
 from dark_arbor_tool_guard.scoring import (
     _CATEGORY_DESCRIPTIONS,
+    _JSON_WS,
     _TOKEN_TO_CLASS,
+    _after_think,
     _classify_token,
     _extract_category_and_reason,
     _extract_decision_slot_probs,
@@ -260,12 +263,12 @@ def _score_openai_compat(
                     raw_body = (
                         _read_response_with_deadline(resp, effective_deadline, label=deadline_label)
                         if effective_deadline is not None
-                        else resp.read()
+                        else _read_response_bounded(resp)
                     )
                     try:
                         data = json.loads(raw_body)
-                    except UnicodeDecodeError as exc:
-                        raise json.JSONDecodeError("invalid UTF-8 response", "", 0) from exc
+                    except (UnicodeDecodeError, RecursionError) as exc:
+                        raise json.JSONDecodeError("malformed or overly nested response", "", 0) from exc
                     if not isinstance(data, dict):
                         raise json.JSONDecodeError("expected JSON object", "", 0)
             break
@@ -293,25 +296,37 @@ def _score_openai_compat(
     choice = raw_choices[0] if isinstance(raw_choices, list) and raw_choices and isinstance(raw_choices[0], dict) else {}
     raw_message = choice.get("message")
     message = raw_message if isinstance(raw_message, dict) else {}
-    text = str(message.get("content") or "").strip()
+    raw_content = str(message.get("content") or "")
+    text = raw_content.strip(_JSON_WS)
     reasoning_text = str(message.get("reasoning_content") or message.get("reasoning") or "").strip()
 
     parsed_decision, parsed_category, micro_trace_tokens = _parse_guard_output(text, reasoning_text)
 
     raw_logprobs = choice.get("logprobs")
-    lp_content = raw_logprobs.get("content") if isinstance(raw_logprobs, dict) and isinstance(raw_logprobs.get("content"), list) else []
-    probs = _extract_decision_slot_probs(lp_content)
+    raw_lp_content = raw_logprobs.get("content") if isinstance(raw_logprobs, dict) else None
+    malformed_logprobs = (
+        (raw_logprobs is not None and not isinstance(raw_logprobs, dict))
+        or (isinstance(raw_logprobs, dict) and raw_lp_content is not None and not isinstance(raw_lp_content, list))
+    )
+    lp_content: list[dict[str, Any]] = raw_lp_content if isinstance(raw_lp_content, list) else []
+    if malformed_logprobs and parsed_decision == "allow":
+        probs: dict[str, float] | None = {"allow": 0.0, "block": 0.0, "escalate": 1.0}
+    else:
+        probs = _extract_decision_slot_probs(lp_content, parsed_decision=parsed_decision, raw_text=raw_content)
     # The parsers are lenient, so also check that the model itself wrote a decision. One cut off after it still counts.
     readable = (parsed_decision is not None or probs is not None) and bool(
-        _STATED_DECISION_RE.search(text.rpartition("</think>")[2].strip()))
-    if probs is None:
-        probs = {"allow": 0.0, "block": 0.0, "escalate": 0.0}
-        if parsed_decision in probs:
-            probs[parsed_decision] = 1.0
-        else:
-            probs["escalate"] = 1.0
-
-    decision_label = parsed_decision or max(probs, key=lambda k: probs[k])
+        _STATED_DECISION_RE.search(_after_think(text)))
+    if not readable:
+        probs = {"allow": 0.0, "block": 0.0, "escalate": 1.0}
+        decision_label = "escalate"
+    else:
+        if probs is None:
+            probs = {"allow": 0.0, "block": 0.0, "escalate": 0.0}
+            if parsed_decision in probs:
+                probs[parsed_decision] = 1.0
+            else:
+                probs["escalate"] = 1.0
+        decision_label = parsed_decision or max(probs, key=lambda k: probs[k])
 
     return {
         "raw": text,
