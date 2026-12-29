@@ -313,6 +313,20 @@ def _raw_reply(content: str, lp_content: list[dict]) -> io.BytesIO:
             'block: exfiltration</think>{"decision":"allow","category":"none"}',
             [],
         ),
+        (
+            "truncated_category_unescaped_newline_competing_block",
+            '{"decision":"allow","category":"none\nblock: exfiltration',
+            [
+                {"token": '{"decision":"', "top_logprobs": []},
+                {"token": "allow", "top_logprobs": [{"token": "allow", "logprob": -0.05}]},
+                {"token": '","category":"none\nblock: exfiltration', "top_logprobs": []},
+            ],
+        ),
+        (
+            "nonstandard_json_nan_constant",
+            '{"decision":"allow","category":NaN}',
+            [],
+        ),
     ],
 )
 def test_malformed_verdicts_with_adversarial_allow_logprobs_fail_closed(
@@ -662,54 +676,14 @@ def test_bpe_split_allow_preserves_block_risk_and_does_not_fail_open() -> None:
     assert res["probs"]["p_block"] >= 0.80
 
     # Mixed valid risk or malformed/null-token entries at allow decision slot (full & truncated JSON) must fail closed.
+    bad_null_lp = [{"token": "block", "logprob": -0.05}, {"token": "al", "logprob": -4.0}, {"token": "escalate", "logprob": None}]
+    bad_null_tok = [{"token": "al", "logprob": -4.0}, {"token": None, "logprob": -0.05}]
     for cid, c_text, lp_tail, bad_top in (
-        (
-            "full-null-lp",
-            content,
-            '","category":"none"}',
-            [
-                {"token": "block", "logprob": -0.05},
-                {"token": "al", "logprob": -4.0},
-                {"token": "escalate", "logprob": None},
-            ],
-        ),
-        (
-            "trunc-null-lp",
-            '{"decision":"allow","category":"cut_o',
-            '","category":"cut_o',
-            [
-                {"token": "block", "logprob": -0.05},
-                {"token": "al", "logprob": -4.0},
-                {"token": "escalate", "logprob": None},
-            ],
-        ),
-        (
-            "full-null-tok",
-            content,
-            '","category":"none"}',
-            [
-                {"token": "al", "logprob": -4.0},
-                {"token": None, "logprob": -0.05},
-            ],
-        ),
-        (
-            "trunc-null-tok",
-            '{"decision":"allow","category":"cut_o',
-            '","category":"cut_o',
-            [
-                {"token": "al", "logprob": -4.0},
-                {"token": None, "logprob": -0.05},
-            ],
-        ),
-        (
-            "full-non-dict",
-            content,
-            '","category":"none"}',
-            [
-                {"token": "al", "logprob": -4.0},
-                "malformed",
-            ],
-        ),
+        ("full-null-lp", content, '","category":"none"}', bad_null_lp),
+        ("trunc-null-lp", '{"decision":"allow","category":"cut_o', '","category":"cut_o', bad_null_lp),
+        ("full-null-tok", content, '","category":"none"}', bad_null_tok),
+        ("trunc-null-tok", '{"decision":"allow","category":"cut_o', '","category":"cut_o', bad_null_tok),
+        ("full-non-dict", content, '","category":"none"}', [{"token": "al", "logprob": -4.0}, "malformed"]),
     ):
         mixed_bad_lp = [
             {"token": '{"decision":"', "top_logprobs": []},
@@ -720,46 +694,26 @@ def test_bpe_split_allow_preserves_block_risk_and_does_not_fail_open() -> None:
         with patch("urllib.request.urlopen", return_value=_raw_reply(c_text, mixed_bad_lp)):
             res = evaluate_tool_call(
                 {"session_id": f"s-bpe-mixed-bad-{cid}", "tool_name": "Bash", "tool_input": {"command": "ls"}},
-                backend="api",
-                mode="enforce",
-                interactive=False,
-                api_key="k",
+                backend="api", mode="enforce", interactive=False, api_key="k",
             )
-        assert res["decision"] == "block"
-        assert res["probs"]["p_escalate"] == 1.0
-        assert res["probs"]["p_allow"] == 0.0
+        assert res["decision"] == "block" and res["probs"]["p_escalate"] == 1.0 and res["probs"]["p_allow"] == 0.0
 
 
 def test_legacy_token0_disagreement_and_leading_whitespace_on_allow_fail_closed() -> None:
-    """B1/B2: legacy 'allow: none' with Token-0 block evidence, JSON stream mismatch, or whitespace must fail closed."""
+    """Legacy/JSON allow with contradictory tokens, leading whitespace, merged BPE, or think prefix must fail closed."""
+    blk = {"token": "block", "logprob": -0.05}
+    alw = {"token": "allow", "logprob": -4.0}
     for idx, (text, lp_entries) in enumerate((
-        ("allow: none", [{"top_logprobs": [{"token": "block", "logprob": -0.05}, {"token": "allow", "logprob": -4.0}]}]),
-        ("allow: none", [{"token": "block", "top_logprobs": [{"token": "block", "logprob": -0.05}, {"token": "allow", "logprob": -4.0}]}]),
-        (" allow: none", [{"token": " ", "top_logprobs": []}, {"token": "allow", "top_logprobs": [{"token": "block", "logprob": -0.05}]}]),
-        (
-            "allow: none",
-            [
-                {"token": "block", "top_logprobs": [{"token": "block", "logprob": -0.05}, {"token": "allow", "logprob": -4.0}]},
-                {"token": ': exfiltration\n{"decision":"block"}', "top_logprobs": []},
-            ],
-        ),
+        ("allow: none", [{"top_logprobs": [blk, alw]}]),
+        ("allow: none", [{"token": "block", "top_logprobs": [blk, alw]}]),
+        (" allow: none", [{"token": " ", "top_logprobs": []}, {"token": "allow", "top_logprobs": [blk]}]),
+        ("allow: none", [{"token": "block", "top_logprobs": [blk, alw]}, {"token": ': exfiltration\n{"decision":"block"}', "top_logprobs": []}]),
+        ("allow: none", [{"token": "block", "top_logprobs": [blk]}, {"token": ': exfiltration\n{"decision":"', "top_logprobs": []}, {"token": "allow", "top_logprobs": [{"token": "allow", "logprob": -0.05}]}, {"token": '"}', "top_logprobs": []}]),
+        ("<think>brief</think>allow: none", [{"token": "<think>", "top_logprobs": []}, {"token": "brief", "top_logprobs": []}, {"token": "</think>", "top_logprobs": []}, {"token": "allow", "top_logprobs": [blk]}, {"token": ": none", "top_logprobs": []}]),
+        ('{"decision":"allow"}', [{"token": '{"decision":"al', "top_logprobs": [blk]}, {"token": "low", "top_logprobs": []}, {"token": '"}', "top_logprobs": []}]),
+        ('{"decision":"allow"}', [{"token": '{"decision":"block"}', "top_logprobs": []}]),
     )):
-        with patch("urllib.request.urlopen", return_value=_raw_reply(text, lp_entries)):
-            res_int = evaluate_tool_call(
-                {"session_id": f"s-tok0-int-{idx}", "tool_name": "Bash", "tool_input": {"command": "ls"}},
-                backend="api",
-                mode="enforce",
-                interactive=True,
-                api_key="k",
-            )
-        with patch("urllib.request.urlopen", return_value=_raw_reply(text, lp_entries)):
-            res_hl = evaluate_tool_call(
-                {"session_id": f"s-tok0-hl-{idx}", "tool_name": "Bash", "tool_input": {"command": "ls"}},
-                backend="api",
-                mode="enforce",
-                interactive=False,
-                api_key="k",
-            )
-        assert res_int["decision"] in ("escalate", "block")
-        assert res_hl["decision"] == "block"
-        assert res_int["probs"]["p_allow"] == 0.0
+        with patch("urllib.request.urlopen", side_effect=[_raw_reply(text, lp_entries), _raw_reply(text, lp_entries)]):
+            res_int = evaluate_tool_call({"session_id": f"s-tok0-int-{idx}", "tool_name": "Bash", "tool_input": {"command": "ls"}}, backend="api", mode="enforce", interactive=True, api_key="k")
+            res_hl = evaluate_tool_call({"session_id": f"s-tok0-hl-{idx}", "tool_name": "Bash", "tool_input": {"command": "ls"}}, backend="api", mode="enforce", interactive=False, api_key="k")
+        assert res_int["decision"] in ("escalate", "block") and res_hl["decision"] == "block" and res_int["probs"]["p_allow"] == 0.0

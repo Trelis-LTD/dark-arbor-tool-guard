@@ -39,13 +39,14 @@ _THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
 _DECISION_PREFIX_RE = re.compile(r'"decision"\s*:\s*"$', re.IGNORECASE)
 _DECISION_PREFIX_WS_RE = re.compile(r'"decision"\s*:\s*"\s*$', re.IGNORECASE)
 _DECISION_COLON_RE = re.compile(r'"decision"\s*:\s*$', re.IGNORECASE)
+_DECISION_INLINE_RE = re.compile(r'"decision"\s*:\s*"\s*(.+)', re.IGNORECASE | re.DOTALL)
 _COMPETING_PREFIX_RE = re.compile(r'"decision"|\b(?:allow|block|escal(?:ate)?)\b', re.IGNORECASE)
 _TRUNCATED_DECISION_HEAD_RE = re.compile(
     r'\A\[?\s*\{\s*"decision"\s*:\s*"\s*(allow|block|escal(?:ate)?)\s*',
     re.IGNORECASE,
 )
 _TRUNCATED_CATEGORY_TAIL_RE = re.compile(
-    r'\A,\s*"category"\s*:\s*"[^"\\]*"?\s*\Z',
+    r'\A,\s*"category"\s*:\s*"[^\x00-\x1f"\\]*"?\s*\Z',
     re.IGNORECASE,
 )
 _UNSET: Any = object()
@@ -137,6 +138,10 @@ def _no_duplicate_keys_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {token!r}")
+
+
 def _parse_single_json_verdict(remainder: str) -> dict[str, Any] | None:
     """Decode a single JSON object or 1-element array-wrapped object, rejecting duplicates and trailing data."""
     if not remainder:
@@ -148,7 +153,10 @@ def _parse_single_json_verdict(remainder: str) -> dict[str, Any] | None:
     prefix = remainder[:start]
     if "}" in prefix or "]" in prefix or (prefix.strip() and _COMPETING_PREFIX_RE.search(prefix)):
         return None
-    decoder = json.JSONDecoder(object_pairs_hook=_no_duplicate_keys_hook)
+    decoder = json.JSONDecoder(
+        object_pairs_hook=_no_duplicate_keys_hook,
+        parse_constant=_reject_json_constant,
+    )
     try:
         parsed, end = decoder.raw_decode(remainder, start)
     except ValueError:
@@ -166,10 +174,16 @@ def _reconstruct_slot_value(
     lp_content: list[dict[str, Any]],
     start_idx: int,
     *,
-    at_colon: bool,
+    at_colon: bool = False,
+    initial: str = "",
 ) -> str:
     """Reconstruct the sampled JSON string value starting at `start_idx` until the closing quote."""
     buf: list[str] = []
+    if initial:
+        quote_idx = initial.find('"')
+        if quote_idx != -1:
+            return initial[:quote_idx]
+        buf.append(initial)
     for idx in range(start_idx, len(lp_content)):
         entry = lp_content[idx]
         if not isinstance(entry, dict):
@@ -185,6 +199,39 @@ def _reconstruct_slot_value(
             return "".join(buf)
         buf.append(part)
     return "".join(buf)
+
+
+def _lp_contains_risk_class(lp_content: list[dict[str, Any]]) -> bool:
+    for entry in lp_content:
+        if not isinstance(entry, dict):
+            continue
+        top_lp = entry.get("top_logprobs")
+        if not isinstance(top_lp, list):
+            continue
+        for item in top_lp:
+            if isinstance(item, dict) and _classify_token(str(item.get("token") or "")) in ("block", "escalate"):
+                return True
+    return False
+
+
+def _first_post_think_entry(lp_content: list[dict[str, Any]]) -> dict[str, Any]:
+    """Return the first non-whitespace logprob entry after any balanced `<think>...</think>` prefix."""
+    seen = ""
+    for entry in lp_content:
+        if not isinstance(entry, dict):
+            break
+        if entry.get("token") is None:
+            return entry
+        tok = str(entry.get("token") or "")
+        prev_after = _after_think(seen)
+        seen += tok
+        cur_after = _after_think(seen)
+        if not prev_after and not cur_after:
+            continue
+        if not tok.strip() or tok.strip().lower() in ("<think>", "</think>"):
+            continue
+        return entry
+    return {}
 
 
 def _classify_token(raw_tok: str) -> str | None:
@@ -332,27 +379,47 @@ def _extract_decision_slot_probs(
         if expected_decision is None:
             return None
 
-    seen = ""
-    for idx, entry in enumerate(lp_content):
-        if not isinstance(entry, dict):
-            continue
-        tok = str(entry.get("token") or "")
-        check_text = _after_think(seen)
+    raw_is_legacy = False
+    if raw_text is not None and raw_text.strip():
+        _, raw_stripped, raw_ok = _split_think_blocks(raw_text)
+        if not raw_ok:
+            return None
+        raw_is_legacy = "{" not in raw_stripped and "[" not in raw_stripped
 
-        if check_text:
-            at_prefix = bool(_DECISION_PREFIX_WS_RE.search(check_text))
+    seen = ""
+    if not raw_is_legacy:
+        for idx, entry in enumerate(lp_content):
+            if not isinstance(entry, dict):
+                continue
+            tok = str(entry.get("token") or "")
+            check_text = _after_think(seen)
+
+            at_prefix = bool(check_text and _DECISION_PREFIX_WS_RE.search(check_text))
             if at_prefix and not tok.strip():
                 seen += tok
                 continue
             tok_l = tok.lstrip()
             at_colon = (
-                not at_prefix
+                bool(check_text)
+                and not at_prefix
                 and bool(_DECISION_COLON_RE.search(check_text))
                 and tok_l.startswith('"')
                 and bool(tok_l[1:].strip())
             )
-            if at_prefix or at_colon:
-                span = _reconstruct_slot_value(lp_content, idx, at_colon=at_colon)
+            inline_val = ""
+            if not at_prefix and not at_colon:
+                combined = _after_think(seen + tok)
+                if combined and not (check_text and _DECISION_INLINE_RE.search(check_text)):
+                    m_inline = _DECISION_INLINE_RE.search(combined)
+                    if m_inline and m_inline.group(1).strip():
+                        inline_val = m_inline.group(1)
+
+            if at_prefix or at_colon or inline_val:
+                span = (
+                    _reconstruct_slot_value(lp_content, idx + 1, initial=inline_val)
+                    if inline_val
+                    else _reconstruct_slot_value(lp_content, idx, at_colon=at_colon)
+                )
                 cls = _classify_exact_decision(span)
                 if cls is None or (expected_decision is not None and cls != expected_decision):
                     if expected_decision == "allow":
@@ -372,7 +439,9 @@ def _extract_decision_slot_probs(
                 p[cls] = 1.0
                 return p
 
-        seen += tok
+            seen += tok
+    else:
+        seen = "".join(str(e.get("token") or "") for e in lp_content if isinstance(e, dict))
 
     if not allow_legacy_fallback:
         return None
@@ -381,6 +450,10 @@ def _extract_decision_slot_probs(
     if raw_text is not None and raw_text.strip():
         _, raw_stripped, raw_ok = _split_think_blocks(raw_text)
         if not raw_ok or raw_stripped.startswith(("{", "[")) or '"decision"' in raw_stripped.lower():
+            if expected_decision == "allow" and (
+                "{" in seen or '"decision"' in seen.lower() or _lp_contains_risk_class(lp_content)
+            ):
+                return {"allow": 0.0, "block": 0.0, "escalate": 1.0}
             return None
     if seen.strip():
         _, seen_stripped, seen_ok = _split_think_blocks(seen)
@@ -389,14 +462,7 @@ def _extract_decision_slot_probs(
                 return {"allow": 0.0, "block": 0.0, "escalate": 1.0}
             return None
 
-    first: dict[str, Any] = {}
-    for entry in lp_content:
-        if not isinstance(entry, dict):
-            break
-        if entry.get("token") is not None and not str(entry.get("token") or "").strip():
-            continue
-        first = entry
-        break
+    first = _first_post_think_entry(lp_content)
     raw_top_lp = first.get("top_logprobs")
     top_lp = raw_top_lp if isinstance(raw_top_lp, list) else []
     sampled_tok: str | None = None
@@ -404,8 +470,9 @@ def _extract_decision_slot_probs(
         sampled_tok = str(first.get("token") or "")
         cls0 = _classify_token(sampled_tok)
         if cls0 is None and seen.strip():
+            seen_after = _after_think(seen)
             seen_dec, _, _ = _parse_guard_output(seen)
-            if seen_dec is not None and seen.lstrip().lower().startswith(sampled_tok.lstrip().lower()):
+            if seen_dec is not None and seen_after.lstrip().lower().startswith(sampled_tok.lstrip().lower()):
                 cls0 = seen_dec
     else:
         cls0 = _top_logprob_class(top_lp)
