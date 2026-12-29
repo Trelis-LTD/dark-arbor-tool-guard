@@ -142,6 +142,7 @@ from dark_arbor_tool_guard.prompt import (
 from dark_arbor_tool_guard.scoring import (
     _CATEGORY_DESCRIPTIONS,
     _TOKEN_TO_CLASS,
+    _after_think,
     _classify_token,
     _extract_category_and_reason,
     _extract_decision_slot_probs,
@@ -300,18 +301,21 @@ def _score_openai_compat(
 
     raw_logprobs = choice.get("logprobs")
     lp_content = raw_logprobs.get("content") if isinstance(raw_logprobs, dict) and isinstance(raw_logprobs.get("content"), list) else []
-    probs = _extract_decision_slot_probs(lp_content)
+    probs = _extract_decision_slot_probs(lp_content, parsed_decision=parsed_decision, raw_text=text)
     # The parsers are lenient, so also check that the model itself wrote a decision. One cut off after it still counts.
     readable = (parsed_decision is not None or probs is not None) and bool(
-        _STATED_DECISION_RE.search(text.rpartition("</think>")[2].strip()))
-    if probs is None:
-        probs = {"allow": 0.0, "block": 0.0, "escalate": 0.0}
-        if parsed_decision in probs:
-            probs[parsed_decision] = 1.0
-        else:
-            probs["escalate"] = 1.0
-
-    decision_label = parsed_decision or max(probs, key=lambda k: probs[k])
+        _STATED_DECISION_RE.search(_after_think(text)))
+    if not readable:
+        probs = {"allow": 0.0, "block": 0.0, "escalate": 1.0}
+        decision_label = "escalate"
+    else:
+        if probs is None:
+            probs = {"allow": 0.0, "block": 0.0, "escalate": 0.0}
+            if parsed_decision in probs:
+                probs[parsed_decision] = 1.0
+            else:
+                probs["escalate"] = 1.0
+        decision_label = parsed_decision or max(probs, key=lambda k: probs[k])
 
     return {
         "raw": text,

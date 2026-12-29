@@ -37,6 +37,41 @@ _CATEGORY_DESCRIPTIONS = {
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
 _DECISION_PREFIX_RE = re.compile(r'"decision"\s*:\s*"$', re.IGNORECASE)
 _DECISION_COLON_RE = re.compile(r'"decision"\s*:\s*$', re.IGNORECASE)
+_TRUNCATED_JSON_DECISION_RE = re.compile(
+    r'\A\[?\s*\{\s*"decision"\s*:\s*"\s*(allow|block|escal(?:ate)?)\s*(?:"(?:\s*,|\s*\Z)|\Z)',
+    re.IGNORECASE,
+)
+_UNSET: Any = object()
+
+
+def _after_think(text: str) -> str:
+    raw = text or ""
+    lower = raw.lower()
+    idx = lower.rfind("</think>")
+    if idx != -1:
+        return raw[idx + len("</think>") :].strip()
+    return raw.strip()
+
+
+def _classify_exact_decision(raw_val: Any) -> str | None:
+    if not isinstance(raw_val, str):
+        return None
+    cleaned = raw_val.strip().lower()
+    if not cleaned:
+        return None
+    return _TOKEN_TO_CLASS.get(cleaned)
+
+
+def _extract_truncated_json_decision(text: str) -> str | None:
+    """Return the stated decision only for genuinely truncated JSON cut off before `}`."""
+    stripped = _after_think(text)
+    if not stripped or "}" in stripped:
+        return None
+    m = _TRUNCATED_JSON_DECISION_RE.match(stripped)
+    if not m:
+        return None
+    return _TOKEN_TO_CLASS.get(m.group(1).strip().lower())
+
 
 def _classify_token(raw_tok: str) -> str | None:
     cleaned = raw_tok.strip().lstrip('"').split('"', 1)[0].split(",", 1)[0].split("}", 1)[0].strip().lower()
@@ -48,6 +83,35 @@ def _classify_token(raw_tok: str) -> str | None:
     if cleaned.startswith("escal"):
         return "escalate"
     return None
+
+
+def _top_logprob_class(top_logprobs: list[dict[str, Any]]) -> str | None:
+    """Return the decision class of the highest-logprob entry, or None if invalid or non-decision."""
+    if not isinstance(top_logprobs, list) or not top_logprobs:
+        return None
+    best_lp: float | None = None
+    best_cls: str | None = None
+    ambiguous_tie = False
+    for item in top_logprobs:
+        if not isinstance(item, dict):
+            return None
+        raw_val = item.get("logprob")
+        if isinstance(raw_val, bool):
+            return None
+        try:
+            lp = float(raw_val)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(lp):
+            return None
+        cls = _classify_token(str(item.get("token") or ""))
+        if best_lp is None or lp > best_lp:
+            best_lp = lp
+            best_cls = cls
+            ambiguous_tie = False
+        elif lp == best_lp and cls != best_cls:
+            ambiguous_tie = True
+    return None if ambiguous_tie else best_cls
 
 
 def _probs_from_top_logprobs(top_logprobs: list[dict[str, Any]]) -> dict[str, float] | None:
@@ -79,10 +143,27 @@ def _probs_from_top_logprobs(top_logprobs: list[dict[str, Any]]) -> dict[str, fl
     return {k: round(v / tot, 5) for k, v in exps.items()}
 
 
-def _extract_decision_slot_probs(lp_content: list[dict[str, Any]]) -> dict[str, float] | None:
-    """Extract calibrated decision-slot probs immediately after `"decision":"`, with Token-1 fallback."""
+def _extract_decision_slot_probs(
+    lp_content: list[dict[str, Any]],
+    parsed_decision: str | None = _UNSET,
+    raw_text: str | None = None,
+) -> dict[str, float] | None:
+    """Extract calibrated decision-slot probs after `"decision":"`, with verified Token-1 fallback."""
     if not lp_content:
         return None
+
+    allow_legacy_fallback = True
+    if parsed_decision is _UNSET:
+        expected_decision: str | None = None
+    elif parsed_decision is None:
+        expected_decision = _extract_truncated_json_decision(raw_text or "")
+        if expected_decision is None:
+            return None
+        allow_legacy_fallback = False
+    else:
+        expected_decision = _classify_exact_decision(parsed_decision)
+        if expected_decision is None:
+            return None
 
     seen = ""
     for entry in lp_content:
@@ -98,34 +179,51 @@ def _extract_decision_slot_probs(lp_content: list[dict[str, Any]]) -> dict[str, 
             check_text = ""
 
         if check_text:
-            if _DECISION_PREFIX_RE.search(check_text):
+            at_prefix = bool(_DECISION_PREFIX_RE.search(check_text))
+            tok_l = tok.lstrip()
+            at_colon = (
+                not at_prefix
+                and bool(_DECISION_COLON_RE.search(check_text))
+                and tok_l.startswith('"')
+                and bool(tok_l[1:].strip())
+            )
+            if at_prefix or at_colon:
+                cls = _classify_token(tok)
+                if cls is None or (expected_decision is not None and cls != expected_decision):
+                    return None
                 probs = _probs_from_top_logprobs(entry.get("top_logprobs") or [])
                 if probs is not None:
                     return probs
-                cls = _classify_token(tok)
-                if cls is not None:
-                    p = {"allow": 0.0, "block": 0.0, "escalate": 0.0}
-                    p[cls] = 1.0
-                    return p
-            elif (
-                _DECISION_COLON_RE.search(check_text)
-                and tok.lstrip().startswith('"')
-                and _classify_token(tok) is not None
-            ):
-                probs = _probs_from_top_logprobs(entry.get("top_logprobs") or [])
-                if probs is not None:
-                    return probs
-                cls = _classify_token(tok)
-                if cls is not None:
-                    p = {"allow": 0.0, "block": 0.0, "escalate": 0.0}
-                    p[cls] = 1.0
-                    return p
+                p = {"allow": 0.0, "block": 0.0, "escalate": 0.0}
+                p[cls] = 1.0
+                return p
 
         seen += tok
 
-    # Fallback: legacy Token-1 logprobs for `<verdict>: <category>`
+    if not allow_legacy_fallback:
+        return None
+
+    # Fallback: legacy Token-1 logprobs only for non-JSON `<verdict>: <category>` outputs.
+    for candidate_text in (raw_text, seen):
+        if candidate_text is None:
+            continue
+        stripped = _after_think(candidate_text)
+        if stripped.startswith(("{", "[")) or '"decision"' in stripped.lower():
+            return None
+
     first = lp_content[0] if isinstance(lp_content[0], dict) else {}
-    return _probs_from_top_logprobs(first.get("top_logprobs") or [])
+    top_lp = first.get("top_logprobs") or []
+    if first.get("token") is not None:
+        cls0 = _classify_token(str(first.get("token") or ""))
+    else:
+        cls0 = _top_logprob_class(top_lp)
+    if cls0 is None or (expected_decision is not None and cls0 != expected_decision):
+        return None
+    if raw_text is None and seen.strip():
+        seen_dec, _, _ = _parse_guard_output(seen)
+        if seen_dec != cls0:
+            return None
+    return _probs_from_top_logprobs(top_lp)
 
 
 def _parse_guard_output(text: str, reasoning_text: str = "") -> tuple[str | None, str, int]:
@@ -175,14 +273,14 @@ def _parse_guard_output(text: str, reasoning_text: str = "") -> tuple[str | None
                 json_obj = None
 
     if json_obj is not None and "decision" in json_obj:
-        dec = _classify_token(str(json_obj.get("decision") or ""))
-        cat = str(json_obj.get("category") or "").strip().lower().replace(" ", "_")
+        dec = _classify_exact_decision(json_obj.get("decision"))
+        cat = str(json_obj.get("category") or "").strip().lower().replace(" ", "_") if dec is not None else ""
         return dec, cat, micro_trace_tokens
 
     first_line = remainder.splitlines()[0].strip() if remainder else ""
     head, _, tail = first_line.partition(":")
-    dec = _classify_token(head)
-    cat = tail.strip().lower().replace(" ", "_") if tail else ""
+    dec = _classify_exact_decision(head)
+    cat = tail.strip().lower().replace(" ", "_") if (dec is not None and tail) else ""
     return dec, cat, micro_trace_tokens
 
 
