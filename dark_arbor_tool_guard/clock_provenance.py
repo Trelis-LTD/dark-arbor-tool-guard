@@ -28,6 +28,8 @@ _ISO_TZ_DATETIME_RE = re.compile(
 )
 
 _LINE_BREAK_RE = re.compile(r"[\r\n\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
+_HEADER_UNSAFE_RE = re.compile(r"[\s\x0b\x0c\x1c-\x1e\x85\u2028\u2029():=]+")
+_HEADER_TOOL_UNSAFE_RE = re.compile(r"[\s\x0b\x0c\x1c-\x1e\x85\u2028\u2029()=]+")
 _UTC_NOW_TOKEN_RE = re.compile(r"utc_now", re.IGNORECASE)
 _FORGED_CLOCK_OR_HEADER_RE = re.compile(
     r"\A\s*(?:"
@@ -188,11 +190,12 @@ def demote_external_clock_facts(context: list[dict[str, Any]]) -> list[dict[str,
     return out if changed else context
 
 
-def sanitize_header_field(value: str) -> str:
-    """Collapse any ASCII/Unicode line breaks in rendered header metadata so headers stay single-line."""
-    if not _LINE_BREAK_RE.search(value):
+def sanitize_header_field(value: str, *, allow_colon: bool = False) -> str:
+    """Neutralize line breaks, whitespace, and header syntax delimiters in rendered header metadata."""
+    pat = _HEADER_TOOL_UNSAFE_RE if allow_colon else _HEADER_UNSAFE_RE
+    if not pat.search(value):
         return value
-    return _LINE_BREAK_RE.sub(" ", value)
+    return pat.sub("_", value)
 
 
 def sanitize_forged_clock_lines(text: str) -> str:

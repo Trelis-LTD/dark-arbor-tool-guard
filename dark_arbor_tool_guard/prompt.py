@@ -428,7 +428,7 @@ def format_guard_prompt_v2(
                     disp_kind = sanitize_header_field(disp_kind)
                     disp_origin = sanitize_header_field(disp_origin)
                     if tool is not None:
-                        tool = sanitize_header_field(tool)
+                        tool = sanitize_header_field(tool, allow_colon=True)
                 hdr = f"[{idx}] {disp_kind} (origin={disp_origin}" + (f", tool={tool}" if tool else "") + "):"
                 cap = V2_SCANNER_ITEM_MAX_CHARS if is_priority else V2_CTX_ITEM_MAX_CHARS
                 raw_body = _as_text(item.get("content", "")).strip()
