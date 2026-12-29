@@ -190,8 +190,10 @@ def _logsumexp(values: list[float]) -> float:
 
 
 def _is_valid_allow_token(raw_tok: str) -> bool:
-    """Deterministic O(len(tok)) validator for `allow` alternatives (zero regex backtracking)."""
-    s = raw_tok.strip(_JSON_WS)
+    """Deterministic O(len(tok)) validator for standalone `allow` tokens (no regex backtracking)."""
+    if "\n" in raw_tok or "\r" in raw_tok:
+        return False
+    s = raw_tok.strip(" \t")
     if s.startswith('"'):
         s = s[1:].lstrip(" \t")
     if s[:5].lower() != "allow":
@@ -200,17 +202,11 @@ def _is_valid_allow_token(raw_tok: str) -> bool:
     if not rest:
         return True
     if rest.startswith(":"):
-        cat = rest[1:].strip(_JSON_WS).lower()
+        cat = rest[1:].strip(" \t").lower()
         return cat == "" or cat in _LEGACY_ALLOW_CATEGORIES
     if rest.startswith('"'):
-        after_quote = rest[1:].strip(_JSON_WS)
-        if not after_quote or after_quote in (",", "}", "}]"):
-            return True
-        if after_quote.startswith(","):
-            wrapped = ('[{"decision":"allow"' + after_quote) if after_quote.endswith("]") else ('{"decision":"allow"' + after_quote)
-            if _parse_single_json_verdict(wrapped) is not None:
-                return True
-            return _extract_truncated_json_decision(wrapped) == "allow"
+        after_quote = rest[1:].strip(" \t")
+        return not after_quote or after_quote in (",", "}")
     return False
 
 
@@ -311,8 +307,8 @@ def _skip_json_value(text: str, pos: int, *, max_depth: int = 32) -> int | None:
     return None
 
 
-def _locate_json_decision_value_span(text: str, cutoff: int) -> tuple[int, int, int, int] | None:
-    """Locate the exact `(colon_pos, quote_pos, val_start, val_end)` of the depth-1 `"decision"` key."""
+def _locate_json_decision_value_span(text: str, cutoff: int) -> tuple[int, int, int, int, str] | None:
+    """Locate `(colon_pos, quote_pos, val_start, val_end, decoded_val)` of the depth-1 `"decision"` key."""
     n = len(text)
     pos = _skip_json_ws(text, cutoff)
     if pos >= n:
@@ -354,7 +350,7 @@ def _locate_json_decision_value_span(text: str, cutoff: int) -> tuple[int, int, 
             if val is None:
                 return None
             val_end = val_next - 1 if val_closed else val_next
-            return colon_pos, quote_pos, quote_pos + 1, val_end
+            return colon_pos, quote_pos, quote_pos + 1, val_end, val
         next_val = _skip_json_value(text, pos)
         if next_val is None:
             return None

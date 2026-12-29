@@ -8,6 +8,7 @@ from typing import Any
 from dark_arbor_tool_guard.scoring_parse import (
     _COMPETING_PREFIX_RE,
     _DECISION_INLINE_RE,
+    _JSON_WS,
     _MAX_LOGPROB_TEXT_CHARS,
     _MAX_LOGPROB_TOKENS,
     _MAX_TOP_LOGPROBS_PER_TOKEN,
@@ -25,6 +26,8 @@ from dark_arbor_tool_guard.scoring_parse import (
     _split_think_blocks,
     _think_block_spans,
 )
+
+_MAX_ALT_PREFIX_WORK_BYTES = 524_288
 
 
 def _fail_closed() -> dict[str, float]:
@@ -82,48 +85,48 @@ def _classify_candidate_alternative(
     *,
     outside_think: bool = True,
 ) -> str | None:
-    """Structurally classify a `top_logprobs` alternative using the same RFC 8259 parsers as output scoring."""
+    """Structurally classify a `top_logprobs` alternative using the exact same RFC 8259 parsers as output scoring."""
     raw_combined = prefix_text + item_tok
-    _, after_alt, think_ok = _split_think_blocks(raw_combined)
-    if not think_ok:
-        return None
-    if not after_alt:
+    _, after_alt, think_ok = _split_think_blocks(raw_combined, rstrip=False)
+    if not think_ok or not after_alt:
         return None
 
-    # 1. Exact complete verdict (handles escaped keys like `{"decisi\u006fn":"block"}` and rejects spoofed prose/multiline allow).
+    # 1. Complete verdict (handles escaped keys/values, merged JSON tokens, and rejects prose/nested/incomplete allow).
     dec = _parse_guard_output(after_alt)[0]
     if dec is not None:
         return dec
 
-    # 2. Structurally valid truncated JSON verdict (handles split `{"decision` + `":"block`, escaped keys, etc.).
+    # 2. Structurally valid truncated JSON verdict (handles split tokens, escaped keys/values, any field order).
     trunc = _extract_truncated_json_decision(after_alt)
     if trunc is not None:
         return trunc
 
-    # 3. Split JSON fragment ONLY when `prefix_text` itself carries an open partial key inside an object
-    #    (e.g. `...,"decision` + `":"block`); never slice inside `item_tok` when `prefix_text` is whitespace or `</think>`.
-    prefix_after = _after_think(prefix_text) if prefix_text else ""
-    if prefix_after and not after_alt.startswith(("{", "[")):
-        for quote_pos in (prefix_after.rfind('"decision'), prefix_after.rfind('"decisi')):
-            if quote_pos != -1:
-                frag = "{" + after_alt[quote_pos:]
-                frag_dec = _parse_guard_output(frag)[0] or _extract_truncated_json_decision(frag)
-                if frag_dec is not None:
-                    return frag_dec
-
-    # 4. General JSON prefix with extra keys before `"decision"` (e.g. `{"a":1,"decision":"block`):
+    # 3. General JSON object with extra keys before `"decision"` (e.g. `{"extra":1,"decision":"allow`):
     #    locate the genuine RFC 8259 `"decision"` value structurally (never matching escaped decoy keys).
+    prefix_after = _after_think(prefix_text) if prefix_text else ""
     if after_alt.startswith(("{", "[")):
         slot = _locate_json_decision_value_span(after_alt, 0)
         if slot is not None:
-            _, _, val_start, val_end = slot
-            slot_cls = _classify_exact_decision(after_alt[val_start:val_end])
+            _, _, val_start, val_end, decoded_val = slot
+            slot_cls = _classify_exact_decision(decoded_val)
             if slot_cls in ("block", "escalate"):
                 return slot_cls
-            if slot_cls == "allow" and prefix_text and _is_valid_allow_token(after_alt[val_start:]):
-                return "allow"
+            # Only allow incomplete plain-object extra-key continuations when `prefix_after` is genuinely inside JSON;
+            # never revive rejected complete objects (nested keys), incomplete arrays, or trailing `]`/`\n`.
+            if (
+                slot_cls == "allow"
+                and prefix_after.startswith("{")
+                and after_alt.startswith("{")
+                and not after_alt.rstrip(_JSON_WS).endswith(("}", "]"))
+            ):
+                tail_after_val = after_alt[val_end:]
+                if not tail_after_val or (
+                    tail_after_val.startswith('"')
+                    and tail_after_val[1:].strip(_JSON_WS) in ("", ",")
+                ):
+                    return "allow"
 
-    # 5. Legacy post-think token when outside `<think>` or right after `</think>`.
+    # 4. Legacy post-think token when outside `<think>` or right after `</think>`.
     if outside_think or "</think>" in raw_combined.lower():
         post_cls = _classify_post_think_alt(after_alt)
         if post_cls in ("block", "escalate"):
@@ -154,7 +157,7 @@ def _boundary_prefix(
     spans: list[tuple[int, int]],
     span_idx: int,
 ) -> tuple[str, bool]:
-    """Return `(bounded_prefix, outside_think)` in O(1) using the tracked `span_idx`."""
+    """Return `(prefix_preserving_structure, outside_think)` in O(1) span lookup."""
     if span_idx < len(spans):
         open_start, close_end = spans[span_idx]
         if open_start < offset < close_end:
@@ -162,7 +165,7 @@ def _boundary_prefix(
             return "<think>" + full_seen[max(body_start, offset - 16) : offset], False
         if offset <= open_start:
             return "", True
-    return full_seen[max(cutoff, offset - 64) : offset], True
+    return full_seen[cutoff:offset], True
 
 
 def _first_post_think_entry(
@@ -170,20 +173,20 @@ def _first_post_think_entry(
     full_seen: str,
     cutoff: int,
     spans: list[tuple[int, int]],
-) -> tuple[int, dict[str, Any], str, list[tuple[dict[str, Any], int, int]]]:
-    """Return `(idx, first_entry, post_cutoff_token, boundary_entries_with_offset_and_span_idx)` in O(N)."""
+) -> tuple[int, dict[str, Any], str, int, int, list[tuple[dict[str, Any], int, int]]]:
+    """Return `(idx, first_entry, post_cutoff_token, first_offset, first_span_idx, boundaries)` in O(N)."""
     offset = 0
     boundaries: list[tuple[dict[str, Any], int, int]] = []
     span_idx = 0
     for idx, entry in enumerate(lp_content):
         if not isinstance(entry, dict):
             break
-        if entry.get("token") is None:
-            return (idx, entry, "", boundaries) if offset >= cutoff else (-1, {}, "", boundaries)
-        tok = str(entry.get("token") or "")
-        end = offset + len(tok)
         while span_idx < len(spans) and spans[span_idx][1] <= offset:
             span_idx += 1
+        if entry.get("token") is None:
+            return (idx, entry, "", offset, span_idx, boundaries) if offset >= cutoff else (-1, {}, "", 0, 0, boundaries)
+        tok = str(entry.get("token") or "")
+        end = offset + len(tok)
         inside_span = span_idx < len(spans) and spans[span_idx][0] < offset < spans[span_idx][1]
         if end < cutoff:
             if not inside_span or (span_idx < len(spans) and end >= spans[span_idx][1]):
@@ -198,10 +201,10 @@ def _first_post_think_entry(
         elif end > cutoff:
             post_slice = tok[max(0, cutoff - offset) :]
             if post_slice.strip():
-                return idx, entry, post_slice, boundaries
+                return idx, entry, post_slice, offset, span_idx, boundaries
             boundaries.append((entry, offset, span_idx))
         offset = end
-    return -1, {}, "", boundaries
+    return -1, {}, "", 0, 0, boundaries
 
 
 def _top_logprob_class(top_logprobs: list[dict[str, Any]]) -> str | None:
@@ -266,6 +269,10 @@ def _verified_probs_from_top_logprobs(
     norm_sampled = sampled_token.strip().lstrip('"').lower() if sampled_token is not None else ""
     sampled_is_subtoken = bool(norm_sampled) and _classify_token(sampled_token or "") is None
 
+    prefix_after_think = _after_think(prefix_text) if prefix_text else ""
+    in_json_context = prefix_after_think.startswith(("{", "["))
+    outside_think = not prefix_text.lstrip().lower().startswith("<think>")
+
     for item in top_logprobs:
         if not isinstance(item, dict):
             return None
@@ -275,15 +282,19 @@ def _verified_probs_from_top_logprobs(
         lp = _parse_valid_logprob(item.get("logprob"))
         if lp is None:
             return None
-        cls = _classify_token(item_tok)
-        if cls == "allow" and not _is_valid_allow_token(item_tok):
-            cls = None
-        if cls is None:
-            cls = _classify_candidate_alternative(
-                prefix_text,
-                item_tok,
-                outside_think=not prefix_text.lstrip().lower().startswith("<think>"),
-            )
+        if in_json_context:
+            # Always validate JSON-context alternatives against the actual enclosing prefix structure.
+            cls = _classify_candidate_alternative(prefix_text, item_tok, outside_think=outside_think)
+            if cls is None and not delimiter_slot:
+                bare_cls = _classify_token(item_tok)
+                if bare_cls in ("block", "escalate"):
+                    cls = bare_cls
+        else:
+            cls = _classify_token(item_tok)
+            if cls == "allow" and not _is_valid_allow_token(item_tok):
+                cls = None
+            if cls is None:
+                cls = _classify_candidate_alternative(prefix_text, item_tok, outside_think=outside_think)
         if cls is None and delimiter_slot and sampled_token is not None and item_tok == sampled_token:
             cls = required_class
         elif cls is None and sampled_is_subtoken and item_tok.strip().lstrip('"').lower() == norm_sampled:
@@ -374,11 +385,12 @@ def _extract_json_slot_probs(
     slot = _locate_json_decision_value_span(full_seen, cutoff)
     if slot is None:
         return False, None
-    colon_pos, _quote_pos, val_start, val_end = slot
+    colon_pos, _quote_pos, val_start, val_end, decoded_val = slot
 
     offset = 0
     span_idx = 0
     skipped_ws_probs: dict[str, float] | None = None
+    work_budget = _MAX_ALT_PREFIX_WORK_BYTES
 
     for idx, entry in enumerate(lp_content):
         if not isinstance(entry, dict):
@@ -429,7 +441,7 @@ def _extract_json_slot_probs(
                 offset = end
                 continue
         else:
-            branch_prefix = full_seen[max(cutoff, offset - 64) : offset]
+            branch_prefix = full_seen[cutoff:offset]
             branch_outside_think = True
 
         # Phase 2: Token is before the non-whitespace decision value (prefix / colon / quote / leading ws).
@@ -440,6 +452,9 @@ def _extract_json_slot_probs(
         if not in_value_non_ws:
             ws_top = entry.get("top_logprobs")
             if expected_decision == "allow" and ws_top not in (None, []):
+                work_budget -= len(branch_prefix) * len(ws_top)
+                if work_budget < 0:
+                    return True, _fail_closed()
                 is_delim_boundary = end > colon_pos or (overlap_start < overlap_end)
                 if is_delim_boundary or _top_lp_branches_into_decision(
                     ws_top, branch_prefix, outside_think=branch_outside_think
@@ -458,8 +473,7 @@ def _extract_json_slot_probs(
             continue
 
         # Phase 3: Decision-slot token overlapping the genuine top-level `"decision"` string value.
-        span_val = full_seen[val_start:val_end]
-        cls = _classify_exact_decision(span_val)
+        cls = _classify_exact_decision(decoded_val)
         if cls is None or (expected_decision is not None and cls != expected_decision):
             return True, (_fail_closed() if expected_decision == "allow" else None)
 
@@ -606,7 +620,9 @@ def _extract_decision_slot_probs(
         if not seen_ok or seen_stripped.startswith(("{", "[")) or '"decision"' in seen_stripped.lower():
             return _fail_closed() if expected_decision == "allow" else None
 
-    first_idx, first, post_tok, legacy_ws_entries = _first_post_think_entry(lp_content, full_seen, cutoff, spans)
+    first_idx, first, post_tok, first_offset, first_span_idx, legacy_ws_entries = _first_post_think_entry(
+        lp_content, full_seen, cutoff, spans
+    )
     legacy_ws_probs: dict[str, float] | None = None
     for ws_entry, ws_offset, ws_span_idx in legacy_ws_entries:
         ws_top = ws_entry.get("top_logprobs")
@@ -653,7 +669,14 @@ def _extract_decision_slot_probs(
         elif seen_dec not in (None, cls0) or _COMPETING_PREFIX_RE.search(full_seen):
             return _fail_closed() if expected_decision == "allow" else None
 
-    probs = _verified_probs_from_top_logprobs(top_lp, required_class=cls0, sampled_token=sampled_tok)
+    first_prefix = (
+        _boundary_prefix(full_seen, first_offset, cutoff, spans, first_span_idx)[0]
+        if first_idx >= 0 and first_offset < cutoff
+        else ""
+    )
+    probs = _verified_probs_from_top_logprobs(
+        top_lp, required_class=cls0, sampled_token=sampled_tok, prefix_text=first_prefix
+    )
     if probs is None and cls0 == "allow" and raw_top_lp not in (None, []):
         return _fail_closed()
 

@@ -7,6 +7,7 @@ import datetime as dt
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import signal
@@ -482,6 +483,16 @@ def _wall_clock_deadline(deadline: float | None, *, label: str) -> Iterator[None
                 signal.setitimer(signal.ITIMER_REAL, max(0.001, left), prev_interval)
             elif prev_interval > 0:
                 signal.setitimer(signal.ITIMER_REAL, prev_interval, prev_interval)
+
+
+def _parse_json_float(raw_num: str) -> float:
+    """Parse a JSON float while preserving positive sign on subnormal underflow (e.g. `1e-9999`)."""
+    val = float(raw_num)
+    if val == 0.0 and not raw_num.startswith("-"):
+        mantissa = raw_num.lower().split("e", 1)[0]
+        if any(ch in "123456789" for ch in mantissa):
+            return math.nextafter(0.0, 1.0)
+    return val
 
 
 def _read_response_bounded(resp: Any, *, max_bytes: int = _MAX_RESPONSE_BYTES) -> bytes:

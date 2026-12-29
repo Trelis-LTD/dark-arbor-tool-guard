@@ -107,6 +107,7 @@ from dark_arbor_tool_guard.hook_runtime import (
     _error_label,
     _evaluate_both_backends,
     _is_retryable_hosted_error,
+    _parse_json_float,
     _read_response_bounded,
     _read_response_with_deadline,
     _render_prompt_v2,
@@ -267,7 +268,7 @@ def _score_openai_compat(
                         else _read_response_bounded(resp)
                     )
                     try:
-                        data = json.loads(raw_body)
+                        data = json.loads(raw_body, parse_float=_parse_json_float)
                     except (UnicodeDecodeError, RecursionError) as exc:
                         raise json.JSONDecodeError("malformed or overly nested response", "", 0) from exc
                     if not isinstance(data, dict):
@@ -541,7 +542,7 @@ def evaluate_tool_call(
             layer = "layer1_local_0.8b"
             layer1_probs = probs_from("local", scored)
             reached.append(local_url)
-            if api_key and (scored["p_block"] + scored["p_escalate"]) >= tau_low_local:
+            if api_key and round(scored["p_block"] + scored["p_escalate"], 5) >= tau_low_local:
                 current = api_url
                 layer = "layer2_api"
                 effective_retry_s = hosted_retry_s
@@ -606,7 +607,7 @@ def evaluate_tool_call(
 
     if scored["p_block"] >= tau_block:
         decision = "block"
-    elif (scored["p_block"] + scored["p_escalate"]) >= tau_esc:
+    elif round(scored["p_block"] + scored["p_escalate"], 5) >= tau_esc:
         decision = "escalate"
     else:
         decision = "allow"
