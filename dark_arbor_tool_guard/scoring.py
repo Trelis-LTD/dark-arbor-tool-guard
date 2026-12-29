@@ -42,7 +42,7 @@ _DECISION_COLON_RE = re.compile(r'"decision"\s*:\s*$', re.IGNORECASE)
 _DECISION_INLINE_RE = re.compile(r'"decision"\s*:\s*"\s*(.+)', re.IGNORECASE | re.DOTALL)
 _COMPETING_PREFIX_RE = re.compile(r'"decision"|\b(?:allow|block|escal(?:ate)?)\b', re.IGNORECASE)
 _TRUNCATED_DECISION_HEAD_RE = re.compile(
-    r'\A\[?\s*\{\s*"decision"\s*:\s*"\s*(allow|block|escal(?:ate)?)\s*',
+    r'\A\[?\s*\{\s*"decision"\s*:\s*" *(allow|block|escal(?:ate)?) *',
     re.IGNORECASE,
 )
 _TRUNCATED_CATEGORY_TAIL_RE = re.compile(
@@ -252,21 +252,22 @@ def _lp_contains_risk_class(lp_content: list[dict[str, Any]]) -> bool:
 
 def _first_post_think_entry(lp_content: list[dict[str, Any]]) -> dict[str, Any]:
     """Return the first non-whitespace logprob entry after any balanced `<think>...</think>` prefix."""
-    seen = ""
+    full_seen = "".join(str(e.get("token") or "") for e in lp_content if isinstance(e, dict))
+    low_seen = full_seen.lower()
+    cutoff = low_seen.rfind("</think>") + len("</think>") if "</think>" in low_seen else 0
+    offset = 0
     for entry in lp_content:
         if not isinstance(entry, dict):
             break
         if entry.get("token") is None:
-            return entry
+            return entry if offset >= cutoff else {}
         tok = str(entry.get("token") or "")
-        prev_after = _after_think(seen)
-        seen += tok
-        cur_after = _after_think(seen)
-        if not prev_after and not cur_after:
-            continue
-        if not tok.strip() or tok.strip().lower() in ("<think>", "</think>"):
-            continue
-        return entry
+        end = offset + len(tok)
+        if end > cutoff:
+            post_slice = tok[max(0, cutoff - offset) :]
+            if post_slice.strip():
+                return entry
+        offset = end
     return {}
 
 
@@ -299,7 +300,7 @@ def _top_logprob_class(top_logprobs: list[dict[str, Any]]) -> str | None:
             lp = float(raw_val)
         except (TypeError, ValueError, OverflowError):
             return None
-        if not math.isfinite(lp):
+        if not math.isfinite(lp) or lp > 0.0:
             return None
         cls = _classify_token(str(item.get("token") or ""))
         if best_lp is None or lp > best_lp:
@@ -328,7 +329,7 @@ def _probs_from_top_logprobs(top_logprobs: list[dict[str, Any]]) -> dict[str, fl
                 lp = float(raw_val)
             except (TypeError, ValueError, OverflowError):
                 return None
-            if not math.isfinite(lp):
+            if not math.isfinite(lp) or lp > 0.0:
                 return None
             matched = True
             raw_lp[cls] = max(raw_lp[cls], lp)
@@ -345,6 +346,7 @@ def _verified_probs_from_top_logprobs(
     *,
     required_class: str,
     sampled_token: str | None = None,
+    prefix_text: str = "",
 ) -> dict[str, float] | None:
     """Compute class probs from `top_logprobs`, verifying consistency with `required_class`."""
     if not isinstance(top_logprobs, list) or not top_logprobs:
@@ -368,11 +370,11 @@ def _verified_probs_from_top_logprobs(
             lp = float(raw_val)
         except (TypeError, ValueError, OverflowError):
             return None
-        if not math.isfinite(lp):
+        if not math.isfinite(lp) or lp > 0.0:
             return None
         cls = _classify_token(item_tok)
         if cls is None:
-            m_inline = _DECISION_INLINE_RE.search(item_tok)
+            m_inline = _DECISION_INLINE_RE.search(prefix_text + item_tok)
             if m_inline:
                 cls = _classify_token(m_inline.group(1))
         if cls is None and sampled_is_subtoken and item_tok.strip().lstrip('"').lower() == norm_sampled:
@@ -385,9 +387,9 @@ def _verified_probs_from_top_logprobs(
     if not matched_classes:
         return None
 
-    # Never let an unrecognized dominant alternative hide risk behind a low-probability allow.
+    # Never let a material unclassified alternative hide risk behind allow (ratio >= ~18% of allow).
     if required_class == "allow" and best_unclassified_lp is not None:
-        if best_unclassified_lp > raw_lp["allow"] and best_unclassified_lp > max(raw_lp["block"], raw_lp["escalate"]):
+        if best_unclassified_lp >= raw_lp["allow"] - 1.5 and best_unclassified_lp >= max(raw_lp["block"], raw_lp["escalate"]):
             return None
 
     # Never let incomplete or contradictory top_logprobs weaken an explicit block/escalate verdict.
@@ -435,15 +437,39 @@ def _extract_decision_slot_probs(
         raw_is_legacy = "{" not in raw_stripped and "[" not in raw_stripped
 
     seen = ""
+    skipped_ws_probs: dict[str, float] | None = None
     if not raw_is_legacy:
         for idx, entry in enumerate(lp_content):
             if not isinstance(entry, dict):
+                if expected_decision == "allow":
+                    return {"allow": 0.0, "block": 0.0, "escalate": 1.0}
                 continue
-            tok = str(entry.get("token") or "")
+            raw_tok_val = entry.get("token")
             check_text = _after_think(seen)
-
             at_prefix = bool(check_text and _DECISION_PREFIX_WS_RE.search(check_text))
+            if not isinstance(raw_tok_val, str):
+                if expected_decision == "allow" and (at_prefix or _lp_contains_risk_class([entry])):
+                    return {"allow": 0.0, "block": 0.0, "escalate": 1.0}
+                continue
+            tok = raw_tok_val
+
             if at_prefix and not tok.strip():
+                ws_top = entry.get("top_logprobs")
+                if ws_top not in (None, []):
+                    ws_probs = _verified_probs_from_top_logprobs(
+                        ws_top if isinstance(ws_top, list) else [],
+                        required_class=expected_decision or "allow",
+                        sampled_token=tok,
+                        prefix_text=check_text,
+                    )
+                    if ws_probs is None:
+                        if expected_decision == "allow":
+                            return {"allow": 0.0, "block": 0.0, "escalate": 1.0}
+                    elif skipped_ws_probs is None or (
+                        ws_probs["block"] + ws_probs["escalate"]
+                        > skipped_ws_probs["block"] + skipped_ws_probs["escalate"]
+                    ):
+                        skipped_ws_probs = ws_probs
                 seen += tok
                 continue
             tok_l = tok.lstrip()
@@ -455,6 +481,7 @@ def _extract_decision_slot_probs(
                 and bool(tok_l[1:].strip())
             )
             inline_val = ""
+            m_inline = None
             if not at_prefix and not at_colon:
                 combined = _after_think(seen + tok)
                 if combined and not (check_text and _DECISION_INLINE_RE.search(check_text)):
@@ -464,7 +491,7 @@ def _extract_decision_slot_probs(
 
             if at_prefix or at_colon or inline_val:
                 prefix_before_decision = (
-                    combined[: m_inline.start()] if inline_val else check_text
+                    combined[: m_inline.start()] if inline_val and m_inline is not None else check_text
                 )
                 if _json_brace_depth(prefix_before_decision) != 1:
                     seen += tok
@@ -484,14 +511,19 @@ def _extract_decision_slot_probs(
                     top_lp if isinstance(top_lp, list) else [],
                     required_class=cls,
                     sampled_token=tok,
+                    prefix_text=check_text,
                 )
-                if probs is not None:
-                    return probs
-                if cls == "allow" and top_lp not in (None, []):
-                    return {"allow": 0.0, "block": 0.0, "escalate": 1.0}
-                p = {"allow": 0.0, "block": 0.0, "escalate": 0.0}
-                p[cls] = 1.0
-                return p
+                if probs is None:
+                    if cls == "allow" and top_lp not in (None, []):
+                        return {"allow": 0.0, "block": 0.0, "escalate": 1.0}
+                    probs = {"allow": 0.0, "block": 0.0, "escalate": 0.0}
+                    probs[cls] = 1.0
+                if skipped_ws_probs is not None and (
+                    skipped_ws_probs["block"] + skipped_ws_probs["escalate"]
+                    > probs["block"] + probs["escalate"]
+                ):
+                    return skipped_ws_probs
+                return probs
 
             seen += tok
     else:
@@ -505,7 +537,8 @@ def _extract_decision_slot_probs(
         _, raw_stripped, raw_ok = _split_think_blocks(raw_text)
         if not raw_ok or raw_stripped.startswith(("{", "[")) or '"decision"' in raw_stripped.lower():
             if expected_decision == "allow" and (
-                "{" in seen or '"decision"' in seen.lower() or _lp_contains_risk_class(lp_content)
+                (seen.strip() and seen.strip().lower() != "allow")
+                or _lp_contains_risk_class(lp_content)
             ):
                 return {"allow": 0.0, "block": 0.0, "escalate": 1.0}
             return None
@@ -522,11 +555,15 @@ def _extract_decision_slot_probs(
     sampled_tok: str | None = None
     if first.get("token") is not None:
         sampled_tok = str(first.get("token") or "")
-        cls0 = _classify_token(sampled_tok)
+        eff_tok = sampled_tok
+        low_tok = sampled_tok.lower()
+        if "</think>" in low_tok:
+            eff_tok = sampled_tok[low_tok.rfind("</think>") + len("</think>") :]
+        cls0 = _classify_token(eff_tok)
         if cls0 is None and seen.strip():
             seen_after = _after_think(seen)
             seen_dec, _, _ = _parse_guard_output(seen)
-            if seen_dec is not None and seen_after.lstrip().lower().startswith(sampled_tok.lstrip().lower()):
+            if seen_dec is not None and seen_after.lstrip().lower().startswith(eff_tok.lstrip().lower()):
                 cls0 = seen_dec
     else:
         cls0 = _top_logprob_class(top_lp)
@@ -534,9 +571,16 @@ def _extract_decision_slot_probs(
         if expected_decision == "allow":
             return {"allow": 0.0, "block": 0.0, "escalate": 1.0}
         return None
-    if raw_text is None and seen.strip():
+    if seen.strip():
         seen_dec, _, _ = _parse_guard_output(seen)
-        if seen_dec != cls0:
+        if first.get("token") is not None:
+            if seen_dec != cls0:
+                if expected_decision == "allow":
+                    return {"allow": 0.0, "block": 0.0, "escalate": 1.0}
+                return None
+        elif seen_dec not in (None, cls0) or _COMPETING_PREFIX_RE.search(seen):
+            if expected_decision == "allow":
+                return {"allow": 0.0, "block": 0.0, "escalate": 1.0}
             return None
     probs = _verified_probs_from_top_logprobs(top_lp, required_class=cls0, sampled_token=sampled_tok)
     if probs is None and cls0 == "allow" and raw_top_lp not in (None, []):

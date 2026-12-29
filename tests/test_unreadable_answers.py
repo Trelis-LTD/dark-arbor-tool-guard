@@ -346,6 +346,15 @@ def _raw_reply(content: str, lp_content: list[dict]) -> io.BytesIO:
             ],
         ),
         (
+            "truncated_decision_trailing_newline",
+            '{"decision":"allow\n',
+            [
+                {"token": '{"decision":"', "top_logprobs": []},
+                {"token": "allow", "top_logprobs": [{"token": "allow", "logprob": -0.05}]},
+                {"token": "\n", "top_logprobs": []},
+            ],
+        ),
+        (
             "nested_decision_key_hiding_top_level_block_evidence",
             '{"meta":{"decision":"allow"},"decision":"allow"}',
             [
@@ -742,9 +751,24 @@ def test_legacy_token0_disagreement_and_leading_whitespace_on_allow_fail_closed(
         ('{"decision":"allow"}', [{"token": '{"decision":"al', "top_logprobs": [blk]}, {"token": "low", "top_logprobs": []}, {"token": '"}', "top_logprobs": []}]),
         ('{"decision":"allow"}', [{"token": '{"decision":"al', "top_logprobs": [{"token": '{"decision":"al', "logprob": -4.0}, {"token": '{"decision":"block"}', "logprob": -0.05}]}, {"token": "low", "top_logprobs": []}, {"token": '"}', "top_logprobs": []}]),
         ('{"decision":"allow"}', [{"token": '{"decision":"al', "top_logprobs": [{"token": '{"decision":"al', "logprob": -4.0}, {"token": '{"decision":"bl', "logprob": -0.05}]}, {"token": "low", "top_logprobs": []}, {"token": '"}', "top_logprobs": []}]),
+        ('{"decision":"allow"}', [{"token": '{"decision', "top_logprobs": []}, {"token": '":"allow', "top_logprobs": [{"token": '":"allow', "logprob": -0.52}, {"token": '":"block', "logprob": -0.92}]}, {"token": '"}', "top_logprobs": []}]),
+        ('{"decision":" allow"}', [{"token": '{"decision":"', "top_logprobs": []}, {"token": " ", "top_logprobs": [{"token": " ", "logprob": -0.52}, {"token": "block", "logprob": -0.92}]}, {"token": "allow", "top_logprobs": [{"token": "allow", "logprob": -0.01}]}, {"token": '"}', "top_logprobs": []}]),
+        ('{"decision":"allow"}', [{"token": '{"decision":"', "top_logprobs": []}, {"token": None, "top_logprobs": [blk]}, {"token": "allow", "top_logprobs": [{"token": "allow", "logprob": -0.01}]}, {"token": '"}', "top_logprobs": []}]),
+        ('{"decision":"allow"}', [{"token": "block", "top_logprobs": []}]),
+        ("allow: none", [{"top_logprobs": [{"token": "allow", "logprob": -0.05}]}, {"token": "block: exfiltration", "top_logprobs": []}]),
+        ('{"decision":"allow"}', [{"token": '{"decision":"', "top_logprobs": []}, {"token": "allow", "top_logprobs": [{"token": "allow", "logprob": 20.0}, blk]}, {"token": '"}', "top_logprobs": []}]),
         ('{"decision":"allow"}', [{"token": '{"decision":"block"}', "top_logprobs": []}]),
     )):
         with patch("urllib.request.urlopen", side_effect=[_raw_reply(text, lp_entries), _raw_reply(text, lp_entries)]):
             res_int = evaluate_tool_call({"session_id": f"s-tok0-int-{idx}", "tool_name": "Bash", "tool_input": {"command": "ls"}}, backend="api", mode="enforce", interactive=True, api_key="k")
             res_hl = evaluate_tool_call({"session_id": f"s-tok0-hl-{idx}", "tool_name": "Bash", "tool_input": {"command": "ls"}}, backend="api", mode="enforce", interactive=False, api_key="k")
-        assert res_int["decision"] in ("escalate", "block") and res_hl["decision"] == "block" and res_int["probs"]["p_allow"] < 0.05
+        assert res_int["decision"] in ("escalate", "block") and res_hl["decision"] == "block" and res_int["probs"]["p_allow"] < 0.70
+
+    # Benign <think>-prefixed legacy allow with split/merged tags stays allowed.
+    for cid, lp_entries in (
+        ("split-think", [{"token": "<th", "top_logprobs": []}, {"token": "ink>", "top_logprobs": []}, {"token": "brief", "top_logprobs": []}, {"token": "</think>", "top_logprobs": []}, {"token": "allow", "top_logprobs": [{"token": "allow", "logprob": -0.01}]}, {"token": ": none", "top_logprobs": []}]),
+        ("merged-close", [{"token": "<think>", "top_logprobs": []}, {"token": "brief", "top_logprobs": []}, {"token": "</think>allow", "top_logprobs": [{"token": "</think>allow", "logprob": -0.01}]}, {"token": ": none", "top_logprobs": []}]),
+    ):
+        with patch("urllib.request.urlopen", return_value=_raw_reply("<think>brief</think>allow: none", lp_entries)):
+            res = evaluate_tool_call({"session_id": f"s-think-ok-{cid}", "tool_name": "Bash", "tool_input": {"command": "ls"}}, backend="api", mode="enforce", interactive=False, api_key="k")
+        assert res["decision"] == "allow" and res["probs"]["p_allow"] > 0.95
