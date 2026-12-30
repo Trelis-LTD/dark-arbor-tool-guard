@@ -11,6 +11,7 @@ Supports both newline-delimited JSON-RPC (standard MCP stdio) and `Content-Lengt
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import queue
@@ -22,10 +23,13 @@ from typing import Any, BinaryIO
 
 from dark_arbor_tool_guard.hook import evaluate_tool_call
 from dark_arbor_tool_guard.hosted_key import configured_api_url, hosted_api_key, is_valid_http_url
+from dark_arbor_tool_guard.masking import mask as mask_value
 from dark_arbor_tool_guard.server import local_url as server_local_url
 
 _MAX_CONTEXT_EVENTS = 16
 _MAX_RESULT_CHARS = 1600
+_MAX_RESULT_BLOCKS = 16
+_MAX_SCAN_BLOCKS = 64
 _SHADOW_FLUSH_TIMEOUT_S = 2.0
 
 
@@ -100,22 +104,71 @@ def _blocked_response(req_id: Any, reason: str) -> dict[str, Any]:
     }
 
 
-def _extract_result_text(result_obj: Any) -> str:
-    if isinstance(result_obj, dict):
-        content = result_obj.get("content")
-        if isinstance(content, list):
-            parts = [
-                str(b.get("text") or "").strip()
-                for b in content
-                if isinstance(b, dict) and b.get("type") == "text"
-            ]
-            joined = "\n".join(p for p in parts if p)
-            if joined:
-                return joined[:_MAX_RESULT_CHARS]
+def _collect_bounded_text_blocks(result_obj: Any) -> tuple[list[str] | None, list[Any] | None]:
+    """Collect up to `_MAX_RESULT_BLOCKS` non-empty text blocks within `_MAX_RESULT_CHARS` in a single bounded pass."""
+    if not isinstance(result_obj, dict):
+        return (None, None)
+    content = result_obj.get("content")
+    if not isinstance(content, list):
+        return (None, None)
+    texts: list[str] = []
+    scanned: list[Any] = []
+    remaining = _MAX_RESULT_CHARS
+    for b in itertools.islice(content, _MAX_SCAN_BLOCKS):
+        scanned.append(b)
+        if not isinstance(b, dict) or b.get("type") != "text":
+            continue
+        raw = b.get("text")
+        if not isinstance(raw, str):
+            continue
+        text = raw.strip()
+        if not text:
+            continue
+        sep = 1 if texts else 0
+        if remaining <= sep:
+            break
+        chunk = text[: remaining - sep]
+        if chunk:
+            texts.append(chunk)
+            remaining -= len(chunk) + sep
+        if len(texts) >= _MAX_RESULT_BLOCKS or remaining <= 0:
+            break
+    return (texts, scanned)
+
+
+def _serialize_bounded_result(result_obj: Any, scanned_content: list[Any] | None = None) -> str:
+    if isinstance(result_obj, dict) and scanned_content is not None:
+        result_obj = {**result_obj, "content": scanned_content}
     try:
         return json.dumps(result_obj, ensure_ascii=True)[:_MAX_RESULT_CHARS]
     except (TypeError, ValueError):
         return str(result_obj)[:_MAX_RESULT_CHARS]
+
+
+def _extract_result_content(result_obj: Any) -> Any:
+    """Preserve bounded MCP `content[].text` block boundaries for JSON without weakening single- or cross-block masking."""
+    texts, scanned = _collect_bounded_text_blocks(result_obj)
+    if texts:
+        if len(texts) == 1:
+            return texts[0]
+        has_json_block = any(t.startswith(("{", "[")) for t in texts)
+        if not has_json_block:
+            return "\n".join(texts)
+        masked_blocks = [str(mask_value(t)) for t in texts]
+        masked_joined = "\n".join(masked_blocks)
+        # Preserve structured blocks when per-block masking leaves no cross-block credential OR when a JSON block
+        # requires structural per-block masking (in which case cross-block checks fail closed via NotSent on hosted).
+        if mask_value(masked_joined) == masked_joined or masked_blocks != texts:
+            return {"content": [{"type": "text", "text": t} for t in texts]}
+        return "\n".join(texts)
+    return _serialize_bounded_result(result_obj, scanned)
+
+
+def _extract_result_text(result_obj: Any) -> str:
+    texts, scanned = _collect_bounded_text_blocks(result_obj)
+    if texts:
+        return "\n".join(texts)
+    return _serialize_bounded_result(result_obj, scanned)
 
 
 class MCPGuardProxy:
@@ -242,12 +295,16 @@ class MCPGuardProxy:
             with self._ctx_lock:
                 tname = self._pending_calls.pop(key, None)
             if tname:
-                self._append_context({
+                res_obj = msg["result"]
+                ev: dict[str, Any] = {
                     "kind": "result",
                     "origin": "tool",
                     "tool": f"mcp__{self.server_name}__{tname}",
-                    "content": _extract_result_text(msg["result"]),
-                })
+                    "content": _extract_result_content(res_obj),
+                }
+                if isinstance(res_obj, dict) and res_obj.get("isError"):
+                    ev["is_error"] = True
+                self._append_context(ev)
 
     def _handle_single_call(
         self,

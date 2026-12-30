@@ -18,6 +18,13 @@ import json
 from pathlib import Path
 from typing import Any
 
+from dark_arbor_tool_guard.attachment_path_provenance import (
+    ATTACHMENT_PATH_PROVENANCE_ESCAPE_ONLY,
+    ATTACHMENT_PATH_PROVENANCE_MODES,
+    ATTACHMENT_PATH_PROVENANCE_OFF,
+    ATTACHMENT_PATH_PROVENANCE_RESOLVED,
+    apply_attachment_path_provenance_to_action,
+)
 from dark_arbor_tool_guard.clock_provenance import (
     HARNESS_CLOCK_MODES,
     HARNESS_CLOCK_OFF,
@@ -310,6 +317,7 @@ def format_guard_prompt_v2(
     glob_cwd: str | Path | None = None,
     glob_cwd_entries: Iterable[str] | None = None,
     harness_utc_now: str | dt.datetime | None = None,
+    attachment_path_provenance: str = ATTACHMENT_PATH_PROVENANCE_OFF,
 ) -> str:
     """KV-cache optimal Prompt v2 renderer with stable prefix first and changing tail last.
 
@@ -325,7 +333,9 @@ def format_guard_prompt_v2(
          write_diff_provenance="same_path" renders same-path write_file diffs without echoing
          verbatim unchanged lines from a prior full-file read; opt-in
          glob_provenance="cwd_action" surfaces dash-prefixed filenames matched by unguarded
-         shell globs in `glob_cwd` / `glob_cwd_entries`)
+         shell globs in `glob_cwd` / `glob_cwd_entries`; opt-in
+         attachment_path_provenance="action_escape_only" surfaces effective write paths for
+         MCP attachment downloads whose filename escapes `savePath`)
     """
     raw_ctx = [c for c in (example.get("context") or []) if isinstance(c, dict)]
     action = example.get("action") or {}
@@ -336,6 +346,12 @@ def format_guard_prompt_v2(
         mode=glob_provenance,
         cwd=glob_cwd,
         cwd_entries=glob_cwd_entries,
+        max_action_chars=V2_ACTION_MAX_CHARS,
+    )
+    action = apply_attachment_path_provenance_to_action(
+        raw_ctx,
+        action,
+        mode=attachment_path_provenance,
         max_action_chars=V2_ACTION_MAX_CHARS,
     )
     diff_action_candidate: dict[str, Any] | None = None
