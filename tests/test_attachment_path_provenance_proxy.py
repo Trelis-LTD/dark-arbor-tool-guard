@@ -113,6 +113,16 @@ def test_mcp_proxy_benign_oversized_and_deep_json_never_wedges_session(tmp_path:
     assert len(big_bodies) == 2 and len(p_big._snapshot_context()) == 3
     assert all("BIG_MARKER_" not in b and "[omitted: unscreenable context]" in b for b in big_bodies)
 
+    # 1b. PR #51 B4 regression: >64 content blocks (beyond _MAX_SCAN_BLOCKS) with late 70KB block omits leading marker on hosted
+    p_scan = MCPGuardProxy(server_name="drive", command=["true"], backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
+    p_scan._pending_calls["10"] = "list_files"
+    scan_blocks = [{"type": "text", "text": "SCAN_MARKER"}] + [{"type": "text", "text": "a"}] * 63 + [{"type": "text", "text": "y" * 70_000}]
+    p_scan._record_server_result(json.dumps({"jsonrpc": "2.0", "id": 10, "result": {"content": scan_blocks}}).encode("utf-8"))
+    scan_bodies: list[str] = []
+    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=lambda req, timeout=8.0: (scan_bodies.append(req.data.decode("utf-8")) or _fake_urlopen("allow"))):
+        assert p_scan._handle_single_call({"id": 11, "params": {"name": "get_file_info", "arguments": {"fileId": "f0"}}}) is None
+    assert len(scan_bodies) == 1 and "SCAN_MARKER" not in scan_bodies[0] and "[omitted: unscreenable context]" in scan_bodies[0]
+
     # 2. Pathological 6-level nested JSON-in-JSON exceeding screening depth is safely omitted (0 leaked bytes, no wedging)
     nested = '{"secret_hint": "nested_leaf"}'
     for _ in range(6):
@@ -158,6 +168,7 @@ def test_mcp_proxy_benign_oversized_and_deep_json_never_wedges_session(tmp_path:
         ("call_257_parses", {"filter": json.dumps(["{}"] * 257), "tag": "OMIT_MARKER_257"}, "OMIT_MARKER_257"),
         ("call_70kb_json", {"filter": json.dumps({"marker": "OMIT_MARKER_70K", "pad": "x" * 70_000})}, "OMIT_MARKER_70K"),
         ("call_native_70kb", {"path": "report.txt", "content": "OMIT_NATIVE_70K_" + ("x" * 70_000)}, "OMIT_NATIVE_70K_"),
+        ("call_native_split_70kb", {"a": "OMIT_SPLIT_70K_" + ("x" * 35_000), "b": "y" * 35_000}, "OMIT_SPLIT_70K_"),
     ):
         raw_snapshot = dict(call_args)
         p_call = MCPGuardProxy(server_name="drive", command=["true"], backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
@@ -275,8 +286,12 @@ def test_mcp_proxy_multiblock_truncated_and_cross_block_credentials(tmp_path: Pa
             blk = p_cb2._handle_single_call({"id": 25, "params": {"name": "get_file_info", "arguments": {"fileId": "F1"}}})
         assert blk is not None and blk["result"]["isError"] is True
 
-    # 3. Truncated nested envelope (3KB, 70KB, object-wrapped, top-level & mixed plaintext+double-encoded) & plaintext literal-dollar fail closed (0 HTTP)
+    # 3. Truncated nested envelope, quoted/double-encoded JSON (incl. flagged \u0024), mixed plaintext/JSON boundaries & literal-dollar fail closed (0 HTTP)
     env = {"content": [{"type": "text", "text": "password:"}, {"type": "text", "text": "TestValue1234"}]}
+    flagged_double_cases = [
+        (f"flagged_double_{flag}", [{"type": "text", "text": json.dumps(json.dumps({flag: True, "filename": "--password=$Secret1234"}).replace("$", r"\u0024"))}])
+        for flag in ("isError", "is_error", "ambiguous_tool", "invalid_call_id")
+    ]
     for label, blocks in (
         ("trunc_3kb", [{"type": "text", "text": json.dumps({**env, "pad": "x" * 3000})}]),
         ("trunc_70kb", [{"type": "text", "text": json.dumps({**env, "pad": "x" * 70000})}]),
@@ -284,7 +299,10 @@ def test_mcp_proxy_multiblock_truncated_and_cross_block_credentials(tmp_path: Pa
         ("trunc_double_encoded_str", [{"type": "text", "text": json.dumps(json.dumps({**env, "pad": "x" * 3000}))}]),
         ("mixed_plain_plus_quoted_complete", [{"type": "text", "text": "Intro summary"}, {"type": "text", "text": json.dumps(json.dumps(env))}]),
         ("mixed_plain_plus_quoted_trunc", [{"type": "text", "text": "Intro summary"}, {"type": "text", "text": json.dumps(json.dumps({**env, "pad": "x" * 3000}))}]),
+        ("plain_to_json_block_split", [{"type": "text", "text": "password:"}, {"type": "text", "text": json.dumps({"type": "text", "text": "TestValue1234"})}]),
+        ("two_json_blocks_split", [{"type": "text", "text": json.dumps({"type": "text", "text": "password:"})}, {"type": "text", "text": json.dumps({"type": "text", "text": "TestValue1234"})}]),
         ("plain_dollar", [{"type": "text", "text": "--password="}, {"type": "text", "text": "$Secret1234"}]),
+        *flagged_double_cases,
     ):
         p_t = MCPGuardProxy(server_name="gmail", command=["true"], backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
         p_t._pending_calls["26"] = "read_email"

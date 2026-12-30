@@ -363,6 +363,45 @@ def _screen_truncated_json_str(
         check_residual(joined_masked)
 
 
+def _extract_logical_block_texts(raw_text: str, parse_budget: list[int]) -> list[str]:
+    """Decode logical text fragments from a serialized JSON text-block/envelope without breaking plain JSON masking."""
+    cur: Any = raw_text
+    for _ in range(2):
+        if not isinstance(cur, str):
+            break
+        stripped = cur.strip()
+        if stripped.startswith('"'):
+            inner = _unwrap_quoted_json_str(stripped, parse_budget, _ScreeningBudgetError)
+            if inner is None:
+                return [raw_text]
+            cur = inner
+            continue
+        if stripped.startswith(("{", "[")):
+            parsed = _try_parse_json_structured(stripped, parse_budget=parse_budget)
+            if parsed is None:
+                return [raw_text]
+            cur = parsed
+            break
+        return [cur]
+    if isinstance(cur, dict):
+        if isinstance(cur.get("text"), str) and cur["text"].strip():
+            return [cur["text"]]
+        if isinstance(cur.get("content"), list):
+            out = [b["text"] for b in cur["content"] if isinstance(b, dict) and isinstance(b.get("text"), str) and b["text"].strip()]
+            if out:
+                return out
+    elif isinstance(cur, list):
+        out = []
+        for el in cur:
+            if isinstance(el, str) and el.strip():
+                out.append(el)
+            elif isinstance(el, dict) and isinstance(el.get("text"), str) and el["text"].strip():
+                out.append(el["text"])
+        if out:
+            return out
+    return [raw_text]
+
+
 def _screen_context_cross_block_credentials(context: list[dict[str, Any]], *, check_residual: Any) -> None:
     """Screen nested/serialized structured context items for cross-block credentials independently of tool/action type."""
     from dark_arbor_tool_guard.masking import mask
@@ -377,6 +416,7 @@ def _screen_context_cross_block_credentials(context: list[dict[str, Any]], *, ch
             raise NotSent("context item contained an unredacted cross-block or residual credential")
         if item.get("oversized_unscreened"):
             raise _ScreeningBudgetError("context item exceeded raw credential-screening size budget")
+        item_chars = 0
         work: list[tuple[Any, int]] = [(item.get("content"), 0)]
         while work:
             if nodes_left <= 0:
@@ -384,6 +424,10 @@ def _screen_context_cross_block_credentials(context: list[dict[str, Any]], *, ch
             obj, depth = work.pop()
             nodes_left -= 1
             if isinstance(obj, str):
+                if depth == 0:
+                    item_chars += len(obj)
+                    if item_chars > _MAX_RESULT_JSON_CHARS:
+                        raise _ScreeningBudgetError("context item exceeded credential-screening size budget")
                 if len(obj) > _MAX_RESULT_JSON_CHARS:
                     raise _ScreeningBudgetError("context string exceeded credential-screening budget")
                 stripped = obj.strip()
@@ -410,6 +454,10 @@ def _screen_context_cross_block_credentials(context: list[dict[str, Any]], *, ch
             elif isinstance(obj, dict):
                 if len(obj) > nodes_left:
                     raise _ScreeningBudgetError("context structure exceeded credential-screening budget")
+                if depth == 0:
+                    item_chars += sum(len(k) for k in obj if isinstance(k, str))
+                    if item_chars > _MAX_RESULT_JSON_CHARS:
+                        raise _ScreeningBudgetError("context item exceeded credential-screening size budget")
                 for v in obj.values():
                     if isinstance(v, (dict, list, str)):
                         work.append((v, depth))
@@ -421,6 +469,10 @@ def _screen_context_cross_block_credentials(context: list[dict[str, Any]], *, ch
                     if isinstance(b, dict):
                         if b.get("type") in ("text", "input_text") and isinstance(b.get("text"), str) and b["text"].strip():
                             blk_texts.append(b["text"])
+                            if depth == 0:
+                                item_chars += len(b["text"])
+                                if item_chars > _MAX_RESULT_JSON_CHARS:
+                                    raise _ScreeningBudgetError("context item exceeded credential-screening size budget")
                             if len(b["text"]) > _MAX_RESULT_JSON_CHARS or b["text"].strip().startswith(("{", "[", '"')):
                                 work.append((b["text"], depth))
                         else:
@@ -429,17 +481,24 @@ def _screen_context_cross_block_credentials(context: list[dict[str, Any]], *, ch
                         work.append((b, depth))
                     elif isinstance(b, str) and b.strip():
                         blk_texts.append(b)
+                        if depth == 0:
+                            item_chars += len(b)
+                            if item_chars > _MAX_RESULT_JSON_CHARS:
+                                raise _ScreeningBudgetError("context item exceeded credential-screening size budget")
                         if len(b) > _MAX_RESULT_JSON_CHARS or b.strip().startswith(("{", "[", '"')):
                             work.append((b, depth))
                 if len(blk_texts) > 1:
-                    joined = "\n".join(blk_texts)
-                    if len(joined) > chars_left[0]:
-                        raise _ScreeningBudgetError("context text blocks exceeded credential-screening budget")
-                    chars_left[0] -= len(joined)
-                    joined_masked = "\n".join(str(mask(t)) for t in blk_texts)
-                    if mask(joined_masked) != joined_masked:
-                        raise NotSent("context text blocks may contain a cross-block credential")
-                    check_residual(joined_masked)
+                    logical = [lt for t in blk_texts for lt in _extract_logical_block_texts(t, parse_budget)]
+                    groups = (blk_texts, logical) if logical != blk_texts else (blk_texts,)
+                    for grp in groups:
+                        joined = "\n".join(grp)
+                        if len(joined) > chars_left[0]:
+                            raise _ScreeningBudgetError("context text blocks exceeded credential-screening budget")
+                        chars_left[0] -= len(joined)
+                        joined_masked = "\n".join(str(mask(t)) for t in grp)
+                        if mask(joined_masked) != joined_masked:
+                            raise NotSent("context text blocks may contain a cross-block credential")
+                        check_residual(joined_masked)
 
 
 def classify_mcp_result_credential_risk(extracted_content: Any) -> str:
@@ -508,10 +567,15 @@ def _screen_context_results_for_residual_secrets(
                 if cur:
                     check_residual(mask(cur))
                     stripped = cur.strip()
-                    if stripped.startswith(("{", "[")) and depth < _MAX_ENVELOPE_DEPTH + 2:
-                        parsed = _try_parse_json_structured(stripped, parse_budget=parse_budget)
-                        if parsed is not None:
-                            stack.append((parsed, depth + 1))
+                    if depth < _MAX_ENVELOPE_DEPTH + 2:
+                        if stripped.startswith('"'):
+                            inner = _unwrap_quoted_json_str(stripped, parse_budget, _ScreeningBudgetError)
+                            if inner is not None:
+                                stack.append((inner, depth + 1))
+                        elif stripped.startswith(("{", "[")):
+                            parsed = _try_parse_json_structured(stripped, parse_budget=parse_budget)
+                            if parsed is not None:
+                                stack.append((parsed, depth + 1))
             elif isinstance(cur, dict):
                 if len(cur) * 2 > nodes_left:
                     raise _ScreeningBudgetError("attachment metadata exceeded credential-screening budget")

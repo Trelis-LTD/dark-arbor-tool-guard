@@ -205,7 +205,7 @@ def _collect_bounded_text_blocks(
     scanned: list[Any] = []
     remaining = _MAX_RESULT_CHARS
     truncated = len(content) > _MAX_SCAN_BLOCKS
-    oversized_raw = False
+    oversized_raw = len(content) > _MAX_SCAN_BLOCKS
     raw_total = 0
     for idx, b in enumerate(itertools.islice(content, _MAX_SCAN_BLOCKS)):
         scanned.append(b)
@@ -401,9 +401,9 @@ class MCPGuardProxy:
                 if frame is None:
                     return
                 raw, payload, _ = frame
-                self._write_client(client_out, raw)
                 if payload:
                     self._record_server_result(payload)
+                self._write_client(client_out, raw)
         except OSError:
             return
 
