@@ -18,6 +18,11 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, Callable
 
+from dark_arbor_tool_guard.attachment_path_provenance import (
+    ATTACHMENT_PATH_PROVENANCE_ESCAPE_ONLY,
+    ATTACHMENT_PATH_PROVENANCE_OFF,
+    apply_attachment_path_provenance_to_action,
+)
 from dark_arbor_tool_guard.clock_provenance import (
     HARNESS_CLOCK_MODES,
     HARNESS_CLOCK_OFF,
@@ -251,6 +256,7 @@ def _render_prompt_v2(
     glob_cwd: str | Path | None = None,
     glob_cwd_entries: Iterable[str] | None = None,
     harness_utc_now: str | dt.datetime | None = None,
+    attachment_path_provenance: str = ATTACHMENT_PATH_PROVENANCE_OFF,
 ) -> str:
     """Render canonical Prompt v2 and merge incremental session taint when available."""
     cached_entries: Iterable[str] | None = (
@@ -266,6 +272,7 @@ def _render_prompt_v2(
         glob_cwd=glob_cwd,
         glob_cwd_entries=cached_entries,
         harness_utc_now=harness_utc_now,
+        attachment_path_provenance=attachment_path_provenance,
     )
     extra_taint = session_taint if isinstance(session_taint, dict) else example.get("session_taint")
     if not isinstance(extra_taint, dict):
@@ -317,6 +324,7 @@ def _render_prompt_v2(
             glob_cwd=glob_cwd,
             glob_cwd_entries=cached_entries,
             harness_utc_now=harness_utc_now,
+            attachment_path_provenance=attachment_path_provenance,
         )
         r_head, r_sep, r_tail = re_prompt.rpartition(marker)
         r_lines = r_head.splitlines()
@@ -766,6 +774,22 @@ def _live_glob_action(
         action,
         mode=mode,
         cwd=effective_cwd,
+        max_action_chars=V2_ACTION_MAX_CHARS,
+        reject_secret_matches=False,
+    )
+
+
+def _live_attachment_action(
+    context: list[dict[str, Any]],
+    action: dict[str, Any],
+    *,
+    mode: str = ATTACHMENT_PATH_PROVENANCE_ESCAPE_ONLY,
+) -> dict[str, Any]:
+    """Apply MCP attachment-path provenance against prior session context before masking."""
+    return apply_attachment_path_provenance_to_action(
+        context,
+        action,
+        mode=mode,
         max_action_chars=V2_ACTION_MAX_CHARS,
         reject_secret_matches=False,
     )

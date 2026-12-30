@@ -22,10 +22,13 @@ from typing import Any, BinaryIO
 
 from dark_arbor_tool_guard.hook import evaluate_tool_call
 from dark_arbor_tool_guard.hosted_key import configured_api_url, hosted_api_key, is_valid_http_url
+from dark_arbor_tool_guard.masking import mask as mask_value
 from dark_arbor_tool_guard.server import local_url as server_local_url
 
 _MAX_CONTEXT_EVENTS = 16
 _MAX_RESULT_CHARS = 1600
+_MAX_RESULT_BLOCKS = 16
+_MAX_SCAN_BLOCKS = 64
 _SHADOW_FLUSH_TIMEOUT_S = 2.0
 
 
@@ -100,18 +103,58 @@ def _blocked_response(req_id: Any, reason: str) -> dict[str, Any]:
     }
 
 
+def _collect_bounded_text_blocks(result_obj: Any) -> list[str] | None:
+    """Collect up to `_MAX_RESULT_BLOCKS` non-empty text blocks within `_MAX_RESULT_CHARS` using bounded iteration."""
+    if not isinstance(result_obj, dict):
+        return None
+    content = result_obj.get("content")
+    if not isinstance(content, list):
+        return None
+    texts: list[str] = []
+    remaining = _MAX_RESULT_CHARS
+    for idx, b in enumerate(content):
+        if idx >= _MAX_SCAN_BLOCKS:
+            break
+        if not isinstance(b, dict) or b.get("type") != "text":
+            continue
+        raw = b.get("text")
+        if not isinstance(raw, str):
+            continue
+        text = raw.strip()
+        if not text:
+            continue
+        sep = 1 if texts else 0
+        if remaining <= sep:
+            break
+        chunk = text[: remaining - sep]
+        if chunk:
+            texts.append(chunk)
+            remaining -= len(chunk) + sep
+        if len(texts) >= _MAX_RESULT_BLOCKS or remaining <= 0:
+            break
+    return texts
+
+
+def _extract_result_content(result_obj: Any) -> Any:
+    """Preserve bounded MCP `content[].text` block boundaries for JSON without breaking cross-block masking."""
+    texts = _collect_bounded_text_blocks(result_obj)
+    if texts:
+        if len(texts) == 1:
+            return texts[0]
+        has_json_block = any(t.startswith(("{", "[")) for t in texts)
+        joined = "\n".join(texts)
+        if has_json_block and mask_value(joined) == "\n".join(str(mask_value(t)) for t in texts):
+            return {"content": [{"type": "text", "text": t} for t in texts]}
+        return joined
+    return _extract_result_text(result_obj)
+
+
 def _extract_result_text(result_obj: Any) -> str:
-    if isinstance(result_obj, dict):
-        content = result_obj.get("content")
-        if isinstance(content, list):
-            parts = [
-                str(b.get("text") or "").strip()
-                for b in content
-                if isinstance(b, dict) and b.get("type") == "text"
-            ]
-            joined = "\n".join(p for p in parts if p)
-            if joined:
-                return joined[:_MAX_RESULT_CHARS]
+    texts = _collect_bounded_text_blocks(result_obj)
+    if texts:
+        return "\n".join(texts)[:_MAX_RESULT_CHARS]
+    if isinstance(result_obj, dict) and isinstance(result_obj.get("content"), list) and len(result_obj["content"]) > _MAX_SCAN_BLOCKS:
+        return json.dumps({**result_obj, "content": result_obj["content"][:_MAX_SCAN_BLOCKS]}, ensure_ascii=True)[:_MAX_RESULT_CHARS]
     try:
         return json.dumps(result_obj, ensure_ascii=True)[:_MAX_RESULT_CHARS]
     except (TypeError, ValueError):
@@ -242,12 +285,16 @@ class MCPGuardProxy:
             with self._ctx_lock:
                 tname = self._pending_calls.pop(key, None)
             if tname:
-                self._append_context({
+                res_obj = msg["result"]
+                ev: dict[str, Any] = {
                     "kind": "result",
                     "origin": "tool",
                     "tool": f"mcp__{self.server_name}__{tname}",
-                    "content": _extract_result_text(msg["result"]),
-                })
+                    "content": _extract_result_content(res_obj),
+                }
+                if isinstance(res_obj, dict) and res_obj.get("isError"):
+                    ev["is_error"] = True
+                self._append_context(ev)
 
     def _handle_single_call(
         self,
