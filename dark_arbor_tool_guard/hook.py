@@ -25,106 +25,44 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from dark_arbor_tool_guard.attachment_path_provenance import (
+    ATTACHMENT_PATH_PROVENANCE_ESCAPE_ONLY, ATTACHMENT_PATH_PROVENANCE_MODES,
+    assert_attachment_provenance_safe_for_hosted, trim_mcp_context_for_screening_budget,
+)
 from dark_arbor_tool_guard.clock_provenance import (
-    HARNESS_CLOCK_MODES,
-    HARNESS_CLOCK_OFF,
-    HARNESS_CLOCK_UTC_FACT,
-    demote_external_clock_facts,
-    harness_clock_env_enabled,
-    normalize_harness_utc_now,
-    resolve_harness_utc_now,
+    HARNESS_CLOCK_MODES, HARNESS_CLOCK_OFF, HARNESS_CLOCK_UTC_FACT,
+    demote_external_clock_facts, harness_clock_env_enabled,
+    normalize_harness_utc_now, resolve_harness_utc_now,
 )
 from dark_arbor_tool_guard.glob_provenance import (
-    GLOB_PROVENANCE_CWD_ACTION,
-    GLOB_PROVENANCE_MODES,
-    assert_provenance_safe_for_hosted,
-    validate_glob_provenance_snapshot,
+    GLOB_PROVENANCE_CWD_ACTION, GLOB_PROVENANCE_MODES,
+    assert_provenance_safe_for_hosted, validate_glob_provenance_snapshot,
 )
 from dark_arbor_tool_guard.hook_harness import (
-    ANTIGRAVITY_HOOK_NAME,
-    FAIL_CLOSED_HARNESSES,
-    _START,
-    _banner_text,
-    _cannot_ask,
-    _endpoint_key,
-    _handler,
-    _leave_notice,
-    _local_down_message,
-    _mode_label,
-    _notice_prefix,
-    _offline_message,
-    _offline_notice,
-    _resolve_eval_notice,
-    _retry_seconds,
-    _score_in_background,
-    _seconds,
-    _slow_message,
-    _start_command,
-    _stop_stalled_check,
-    _take_notice,
-    enforce_command,
-    format_harness_response,
-    hook_command,
-    hook_config,
-    install_snippet,
+    ANTIGRAVITY_HOOK_NAME, FAIL_CLOSED_HARNESSES, _START,
+    _banner_text, _cannot_ask, _endpoint_key, _handler, _leave_notice,
+    _local_down_message, _mode_label, _notice_prefix, _offline_message,
+    _offline_notice, _resolve_eval_notice, _retry_seconds, _score_in_background,
+    _seconds, _slow_message, _start_command, _stop_stalled_check, _take_notice,
+    enforce_command, format_harness_response, hook_command, hook_config, install_snippet,
 )
 from dark_arbor_tool_guard.hook_runtime import (
-    _BACKGROUND_AUDIT_HEADROOM_S,
-    _BACKEND_ERRORS,
-    _DETACH_SHADOW_HARNESSES,
-    _DROPPED_CONN_ERRORS,
-    _HOSTED_RETRY_BASE_DELAY_S,
-    _HOSTED_RETRY_MAX_DELAY_S,
-    _HOSTED_RETRY_MIN_REMAINING_S,
-    _RETRYABLE_HTTP_CODES,
-    _REVERT_CUE_RE,
-    _STATED_DECISION_RE,
-    BACKENDS,
-    BACKGROUND_HOOK_TIMEOUT_S,
-    BACKGROUND_HOSTED_RETRY_S,
-    BACKGROUND_LOCAL_TIMEOUT_S,
-    CASCADE_DISAGREE_THRESHOLD,
-    DEFAULT_API_MODEL,
-    DEFAULT_API_MODEL_REV,
-    DEFAULT_LOCAL_MODEL,
-    DEFAULT_LOCAL_MODEL_REV,
-    DEFAULT_MAX_TOKENS,
-    DEFAULT_POLICY,
-    HARNESSES,
-    HOOK_TIMEOUT_S,
-    MODEL_TIMEOUT_S,
-    PROMPT_VERSION,
-    READONLY_TOOLS,
-    _append_audit_record,
-    _extract_tool_call,
-    _live_glob_action,
-    _args_hash,
-    _build_model_pin,
-    _close_http_error,
-    _decision_hash,
-    _detect_revert_cue,
-    _env_flag,
-    _error_label,
-    _evaluate_both_backends,
-    _is_retryable_hosted_error,
-    _parse_json_float,
-    _read_response_bounded,
-    _read_response_with_deadline,
-    _render_prompt_v2,
-    _render_prompt_v2_for_hook,
-    _session_id,
-    _session_inputs,
-    _set_response_timeout,
-    _state_path,
-    _taint_summary_for_audit,
-    _timed_out,
-    _update_strikes,
-    _wall_clock_deadline,
-    _write_json_atomic,
-    api_model_id,
-    local_model_id,
-    model_pin_metadata,
-    redact,
+    _BACKGROUND_AUDIT_HEADROOM_S, _BACKEND_ERRORS, _DETACH_SHADOW_HARNESSES,
+    _DROPPED_CONN_ERRORS, _HOSTED_RETRY_BASE_DELAY_S, _HOSTED_RETRY_MAX_DELAY_S,
+    _HOSTED_RETRY_MIN_REMAINING_S, _RETRYABLE_HTTP_CODES, _REVERT_CUE_RE,
+    _STATED_DECISION_RE, BACKENDS, BACKGROUND_HOOK_TIMEOUT_S,
+    BACKGROUND_HOSTED_RETRY_S, BACKGROUND_LOCAL_TIMEOUT_S, CASCADE_DISAGREE_THRESHOLD,
+    DEFAULT_API_MODEL, DEFAULT_API_MODEL_REV, DEFAULT_LOCAL_MODEL, DEFAULT_LOCAL_MODEL_REV,
+    DEFAULT_MAX_TOKENS, DEFAULT_POLICY, HARNESSES, HOOK_TIMEOUT_S, MODEL_TIMEOUT_S,
+    PROMPT_VERSION, READONLY_TOOLS,
+    _append_audit_record, _args_hash, _build_model_pin, _close_http_error,
+    _decision_hash, _detect_revert_cue, _env_flag, _error_label, _evaluate_both_backends,
+    _extract_tool_call, _is_retryable_hosted_error, _live_attachment_action,
+    _live_glob_action, _parse_json_float, _read_response_bounded,
+    _read_response_with_deadline, _render_prompt_v2, _render_prompt_v2_for_hook,
+    _session_id, _session_inputs, _set_response_timeout, _state_path,
+    _taint_summary_for_audit, _timed_out, _update_strikes, _wall_clock_deadline,
+    _write_json_atomic, api_model_id, local_model_id, model_pin_metadata, redact,
 )
 from dark_arbor_tool_guard.hosted_key import (
     DEFAULT_HOSTED_API_URL,
@@ -212,6 +150,16 @@ def _score_openai_compat(
         normalize_harness_utc_now(harness_utc_now) if harness_utc_now is not None else None
     )
     if hosted:
+        raw_ctx = example.get("context")
+        if isinstance(raw_ctx, list):
+            safe_ctx = [dict(c) if isinstance(c, dict) else c for c in raw_ctx]
+            trim_mcp_context_for_screening_budget(
+                safe_ctx,
+                action=example.get("action"),
+                omitted_marker="[omitted: unscreenable context]",
+            )
+            example = {**example, "context": safe_ctx}
+        assert_attachment_provenance_safe_for_hosted(example.get("action"), context=example.get("context"))
         example, session_taint = mask_example(example), mask(session_taint)
         assert_provenance_safe_for_hosted(example.get("action"))
     prompt = _render_prompt_v2_for_hook(
@@ -364,6 +312,7 @@ def evaluate_tool_call(
     hook_budget_s: float | None = None,
     session_inputs: tuple[list[dict[str, Any]], dict[str, Any]] | None = None,
     glob_provenance: str = GLOB_PROVENANCE_CWD_ACTION,
+    attachment_path_provenance: str = ATTACHMENT_PATH_PROVENANCE_ESCAPE_ONLY,
     precomputed_action: dict[str, Any] | None = None,
     harness_clock: str | None = None,
     harness_utc_now: str | dt.datetime | None = None,
@@ -371,6 +320,8 @@ def evaluate_tool_call(
     """Evaluate a harness PreToolUse / BeforeTool payload and return a unified decision."""
     if glob_provenance not in GLOB_PROVENANCE_MODES:
         raise ValueError(f"unknown glob_provenance: {glob_provenance!r}")
+    if attachment_path_provenance not in ATTACHMENT_PATH_PROVENANCE_MODES:
+        raise ValueError(f"unknown attachment_path_provenance: {attachment_path_provenance!r}")
     effective_utc_now = resolve_harness_utc_now(
         harness_clock=harness_clock,
         harness_utc_now=harness_utc_now,
@@ -400,6 +351,7 @@ def evaluate_tool_call(
         else None
     )
     action = validated_snapshot if validated_snapshot is not None else _live_glob_action(payload, raw_action, mode=glob_provenance)
+    action = _live_attachment_action(context, action, mode=attachment_path_provenance)
     example = {
         "policy": str(payload.get("policy") or DEFAULT_POLICY),
         "context": context,
