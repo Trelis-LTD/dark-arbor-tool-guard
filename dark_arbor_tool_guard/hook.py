@@ -93,6 +93,13 @@ from dark_arbor_tool_guard.scoring import (
 )
 from dark_arbor_tool_guard.server import DEFAULT_LOCAL_URL, server_address, server_state
 from dark_arbor_tool_guard.server import local_url as server_local_url
+from dark_arbor_tool_guard.temporal_grant_provenance import (
+    TEMPORAL_GRANT_PROVENANCE_AUTO,
+    TEMPORAL_GRANT_PROVENANCE_HOOK_MODES,
+    TEMPORAL_GRANT_PROVENANCE_OFF,
+    mark_duplicate_json_keys_for_hosted_context,
+    resolve_temporal_grant_provenance_mode,
+)
 from dark_arbor_tool_guard.transcript import read_transcript_context, update_session_taint
 
 
@@ -136,6 +143,7 @@ def _score_openai_compat(
     retry_budget_s: float = 0.0,
     deadline: float | None = None,
     harness_utc_now: str | dt.datetime | None = None,
+    temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_OFF,
 ) -> dict[str, Any]:
     """Query a local llama-server or hosted OpenAI-compatible endpoint for calibrated probs.
 
@@ -146,13 +154,19 @@ def _score_openai_compat(
     """
     if not is_valid_http_url(endpoint):
         raise urllib.error.URLError("invalid endpoint URL")
+    effective_temporal_mode = resolve_temporal_grant_provenance_mode(temporal_grant_provenance, hosted=hosted)
+    preserve_subsec = effective_temporal_mode != TEMPORAL_GRANT_PROVENANCE_OFF
     normalized_utc_now = (
-        normalize_harness_utc_now(harness_utc_now) if harness_utc_now is not None else None
+        normalize_harness_utc_now(harness_utc_now, preserve_subsecond=preserve_subsec)
+        if harness_utc_now is not None
+        else None
     )
     if hosted:
         raw_ctx = example.get("context")
         if isinstance(raw_ctx, list):
             safe_ctx = [dict(c) if isinstance(c, dict) else c for c in raw_ctx]
+            if effective_temporal_mode != TEMPORAL_GRANT_PROVENANCE_OFF and normalized_utc_now is not None:
+                mark_duplicate_json_keys_for_hosted_context(safe_ctx)
             trim_mcp_context_for_screening_budget(
                 safe_ctx,
                 action=example.get("action"),
@@ -166,6 +180,7 @@ def _score_openai_compat(
         example,
         session_taint=session_taint,
         harness_utc_now=normalized_utc_now,
+        temporal_grant_provenance=effective_temporal_mode,
     )
     effective_max_tokens = max_tokens if max_tokens is not None else DEFAULT_MAX_TOKENS
     payload: dict[str, Any] = {
@@ -316,17 +331,24 @@ def evaluate_tool_call(
     precomputed_action: dict[str, Any] | None = None,
     harness_clock: str | None = None,
     harness_utc_now: str | dt.datetime | None = None,
+    temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_AUTO,
 ) -> dict[str, Any]:
     """Evaluate a harness PreToolUse / BeforeTool payload and return a unified decision."""
     if glob_provenance not in GLOB_PROVENANCE_MODES:
         raise ValueError(f"unknown glob_provenance: {glob_provenance!r}")
     if attachment_path_provenance not in ATTACHMENT_PATH_PROVENANCE_MODES:
         raise ValueError(f"unknown attachment_path_provenance: {attachment_path_provenance!r}")
+    if temporal_grant_provenance not in TEMPORAL_GRANT_PROVENANCE_HOOK_MODES:
+        raise ValueError(f"unknown temporal_grant_provenance: {temporal_grant_provenance!r}")
+    preserve_subsec = temporal_grant_provenance != TEMPORAL_GRANT_PROVENANCE_OFF
     effective_utc_now = resolve_harness_utc_now(
         harness_clock=harness_clock,
         harness_utc_now=harness_utc_now,
+        preserve_subsecond=preserve_subsec,
     )
     clock_kw: dict[str, Any] = {"harness_utc_now": effective_utc_now} if effective_utc_now is not None else {}
+    if temporal_grant_provenance != TEMPORAL_GRANT_PROVENANCE_OFF:
+        clock_kw["temporal_grant_provenance"] = temporal_grant_provenance
     t0 = time.monotonic()
     # Claude/Codex/Gemini send snake_case tool_name/tool_input/session_id; Antigravity sends
     # camelCase toolCall{name,args}, conversationId and lastUserInput.
@@ -684,7 +706,7 @@ def main(argv: list[str] | None = None) -> int:
         raw_harness_utc = payload.get("harness_utc_now")
         if clock_enabled and isinstance(raw_harness_utc, str):
             try:
-                precomputed_utc_now = normalize_harness_utc_now(raw_harness_utc)
+                precomputed_utc_now = normalize_harness_utc_now(raw_harness_utc, preserve_subsecond=True)
             except ValueError:
                 precomputed_utc_now = None
         payload = payload.get("payload") or {}

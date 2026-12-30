@@ -23,10 +23,15 @@ from typing import Any, BinaryIO
 
 from dark_arbor_tool_guard.attachment_path_metadata import _MAX_RESULT_JSON_CHARS
 from dark_arbor_tool_guard.attachment_path_provenance import classify_mcp_result_credential_risk
+from dark_arbor_tool_guard.clock_provenance import HARNESS_CLOCK_MODES
 from dark_arbor_tool_guard.hook import evaluate_tool_call
 from dark_arbor_tool_guard.hosted_key import configured_api_url, hosted_api_key, is_valid_http_url
 from dark_arbor_tool_guard.masking import mask as mask_value
 from dark_arbor_tool_guard.server import local_url as server_local_url
+from dark_arbor_tool_guard.temporal_grant_provenance import (
+    TEMPORAL_GRANT_PROVENANCE_AUTO,
+    TEMPORAL_GRANT_PROVENANCE_HOOK_MODES,
+)
 
 _MAX_CONTEXT_EVENTS = 16
 _MAX_RESULT_CHARS = 1600
@@ -34,6 +39,8 @@ _MAX_RESULT_BLOCKS = 16
 _MAX_SCAN_BLOCKS = 64
 _SHADOW_FLUSH_TIMEOUT_S = 2.0
 _UNTRUSTED_FLAGS = ("is_error", "isError", "ambiguous_tool", "invalid_call_id")
+_INCOMPLETE_BLOCK_FLAGS = ("truncated", "is_truncated", "lossy", "omitted", "parse_gap", "history_trimmed", "incomplete")
+_ALLOWED_MCP_RESULT_META_KEYS = frozenset({"content", "_meta", *_UNTRUSTED_FLAGS})
 _OMITTED_UNSCREENABLE_RESULT = "[omitted: unscreenable MCP tool result]"
 _MAX_RECURSION_ID_SCAN_BYTES = 4_000_000
 
@@ -210,10 +217,14 @@ def _collect_bounded_text_blocks(
     for idx, b in enumerate(itertools.islice(content, _MAX_SCAN_BLOCKS)):
         scanned.append(b)
         if not isinstance(b, dict) or b.get("type") != "text":
+            truncated = True
             continue
         raw = b.get("text")
         if not isinstance(raw, str):
+            truncated = True
             continue
+        if any(b.get(f) for f in _INCOMPLETE_BLOCK_FLAGS):
+            truncated = True
         raw_total += len(raw)
         if len(raw) > _MAX_RESULT_JSON_CHARS or raw_total > _MAX_RESULT_JSON_CHARS:
             oversized_raw = True
@@ -268,6 +279,10 @@ def _extract_result_content_with_meta(result_obj: Any) -> tuple[Any, bool, dict[
     """Return `(bounded_content, was_truncated, collapsed_flags, has_cross_block_secret, oversized_raw)`."""
     blocks, scanned, truncated, oversized_raw = _collect_bounded_text_blocks(result_obj)
     if blocks:
+        if isinstance(result_obj, dict) and any(
+            k not in _ALLOWED_MCP_RESULT_META_KEYS and result_obj[k] is not None for k in result_obj
+        ):
+            truncated = True
         if len(blocks) == 1:
             return (blocks[0][0], truncated, blocks[0][1], False, oversized_raw)
         texts = [t for t, _ in blocks]
@@ -280,9 +295,12 @@ def _extract_result_content_with_meta(result_obj: Any) -> tuple[Any, bool, dict[
             return ("\n".join(texts), truncated, all_flags, cross_block_secret, oversized_raw)
         if not cross_block_secret or masked_blocks != texts:
             return ({"content": [{"type": "text", "text": t, **bf} for t, bf in blocks]}, truncated, {}, cross_block_secret, oversized_raw)
-        return ("\n".join(texts), truncated, all_flags, cross_block_secret, oversized_raw)
+        return ("\n".join(texts), True, all_flags, cross_block_secret, oversized_raw)
     raw, was_truncated, raw_over = _serialize_bounded_result(result_obj, scanned)
-    return (raw, was_truncated, {}, False, oversized_raw or raw_over)
+    has_extra_struct = isinstance(result_obj, dict) and any(
+        k not in _ALLOWED_MCP_RESULT_META_KEYS and result_obj[k] is not None for k in result_obj
+    )
+    return (raw, bool(was_truncated or truncated or has_extra_struct), {}, False, oversized_raw or raw_over)
 
 
 def _extract_result_content(result_obj: Any) -> Any:
@@ -311,14 +329,22 @@ class MCPGuardProxy:
         api_url: str | None = None,
         api_key: str | None = None,
         shadow_flush_timeout_s: float = _SHADOW_FLUSH_TIMEOUT_S,
+        harness_clock: str | None = None,
+        temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_AUTO,
     ) -> None:
         if not command:
             raise ValueError("mcp-proxy requires a server command after `--`")
+        if harness_clock is not None and harness_clock not in HARNESS_CLOCK_MODES:
+            raise ValueError(f"unknown harness_clock: {harness_clock!r}")
+        if temporal_grant_provenance not in TEMPORAL_GRANT_PROVENANCE_HOOK_MODES:
+            raise ValueError(f"unknown temporal_grant_provenance: {temporal_grant_provenance!r}")
         self.server_name = server_name
         self.command = list(command)
         self.backend = backend
         self.mode = mode
         self.model = model
+        self.harness_clock = harness_clock
+        self.temporal_grant_provenance = temporal_grant_provenance
         self.local_url = local_url or server_local_url()
         self.api_url = configured_api_url(api_url)
         if self.backend in ("api", "cascade") and not is_valid_http_url(self.api_url):
@@ -332,6 +358,7 @@ class MCPGuardProxy:
         self._stdout_lock = threading.Lock()
         self._ctx_lock = threading.Lock()
         self._context: list[dict[str, Any]] = []
+        self._history_trimmed = False
         self._pending_calls: dict[str, str] = {}
         self._shadow_q: queue.Queue[tuple[str, Any, list[dict[str, Any]]] | None] = queue.Queue()
         self._shadow_worker: threading.Thread | None = None
@@ -341,10 +368,13 @@ class MCPGuardProxy:
             self._context.append(event)
             if len(self._context) > _MAX_CONTEXT_EVENTS:
                 self._context = self._context[-_MAX_CONTEXT_EVENTS:]
+                self._history_trimmed = True
 
     def _snapshot_context(self) -> list[dict[str, Any]]:
         with self._ctx_lock:
-            return [dict(e) for e in self._context]
+            if not self._history_trimmed:
+                return [dict(e) for e in self._context]
+            return [{**e, "history_trimmed": True} if e.get("kind") == "result" else dict(e) for e in self._context]
 
     def _score_call(
         self,
@@ -373,6 +403,8 @@ class MCPGuardProxy:
             interactive=True,
             harness="mcp-proxy",
             extra_audit=extra_audit,
+            harness_clock=self.harness_clock,
+            temporal_grant_provenance=self.temporal_grant_provenance,
         )
 
     def _shadow_loop(self) -> None:
@@ -438,13 +470,15 @@ class MCPGuardProxy:
                 tname = self._pending_calls.pop(key, None)
             if tname:
                 res_obj = msg["result"]
-                extracted, _was_truncated, collapsed_flags, cross_block_secret, oversized_raw = _extract_result_content_with_meta(res_obj)
+                extracted, was_truncated, collapsed_flags, cross_block_secret, oversized_raw = _extract_result_content_with_meta(res_obj)
                 ev: dict[str, Any] = {
                     "kind": "result",
                     "origin": "tool",
                     "tool": f"mcp__{self.server_name}__{tname}",
                     "content": extracted,
                 }
+                if was_truncated:
+                    ev["temporal_scan_incomplete"] = True
                 if isinstance(res_obj, dict):
                     for flag in _UNTRUSTED_FLAGS:
                         if res_obj.get(flag):

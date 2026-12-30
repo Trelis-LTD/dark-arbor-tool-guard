@@ -371,7 +371,13 @@ def _score_in_background(
             if harness_clock is None
             else bool(harness_clock)
         )
-        harness_utc_now = current_harness_utc_now() if clock_on else None
+        if clock_on:
+            try:
+                harness_utc_now: str | None = current_harness_utc_now(preserve_subsecond=True)
+            except TypeError:
+                harness_utc_now = current_harness_utc_now()
+        else:
+            harness_utc_now = None
         with tempfile.TemporaryFile() as fh:
             envelope: dict[str, Any] = {
                 "payload": payload,
