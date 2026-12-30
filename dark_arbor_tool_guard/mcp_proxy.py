@@ -11,6 +11,7 @@ Supports both newline-delimited JSON-RPC (standard MCP stdio) and `Content-Lengt
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import queue
@@ -20,13 +21,19 @@ import threading
 import uuid
 from typing import Any, BinaryIO
 
+from dark_arbor_tool_guard.attachment_path_provenance import classify_mcp_result_credential_risk
 from dark_arbor_tool_guard.hook import evaluate_tool_call
 from dark_arbor_tool_guard.hosted_key import configured_api_url, hosted_api_key, is_valid_http_url
+from dark_arbor_tool_guard.masking import mask as mask_value
 from dark_arbor_tool_guard.server import local_url as server_local_url
 
 _MAX_CONTEXT_EVENTS = 16
 _MAX_RESULT_CHARS = 1600
+_MAX_RESULT_BLOCKS = 16
+_MAX_SCAN_BLOCKS = 64
 _SHADOW_FLUSH_TIMEOUT_S = 2.0
+_UNTRUSTED_FLAGS = ("is_error", "isError", "ambiguous_tool", "invalid_call_id")
+_OMITTED_UNSCREENABLE_RESULT = "[omitted: unscreenable MCP tool result]"
 
 
 def read_jsonrpc_frame(stream: BinaryIO) -> tuple[bytes, bytes, str] | None:
@@ -100,22 +107,92 @@ def _blocked_response(req_id: Any, reason: str) -> dict[str, Any]:
     }
 
 
-def _extract_result_text(result_obj: Any) -> str:
-    if isinstance(result_obj, dict):
-        content = result_obj.get("content")
-        if isinstance(content, list):
-            parts = [
-                str(b.get("text") or "").strip()
-                for b in content
-                if isinstance(b, dict) and b.get("type") == "text"
-            ]
-            joined = "\n".join(p for p in parts if p)
-            if joined:
-                return joined[:_MAX_RESULT_CHARS]
+def _collect_bounded_text_blocks(
+    result_obj: Any,
+) -> tuple[list[tuple[str, dict[str, bool]]] | None, list[Any] | None, bool]:
+    """Collect up to `_MAX_RESULT_BLOCKS` non-empty text blocks within `_MAX_RESULT_CHARS`, preserving rejection flags."""
+    if not isinstance(result_obj, dict):
+        return (None, None, False)
+    content = result_obj.get("content")
+    if not isinstance(content, list):
+        return (None, None, False)
+    blocks: list[tuple[str, dict[str, bool]]] = []
+    scanned: list[Any] = []
+    remaining = _MAX_RESULT_CHARS
+    truncated = len(content) > _MAX_SCAN_BLOCKS
+    for idx, b in enumerate(itertools.islice(content, _MAX_SCAN_BLOCKS)):
+        scanned.append(b)
+        if not isinstance(b, dict) or b.get("type") != "text":
+            continue
+        raw = b.get("text")
+        if not isinstance(raw, str):
+            continue
+        text = raw.strip()
+        if not text:
+            continue
+        sep = 1 if blocks else 0
+        if remaining <= sep:
+            truncated = True
+            break
+        if len(text) > remaining - sep:
+            truncated = True
+        chunk = text[: remaining - sep]
+        if chunk:
+            bflags = {f: True for f in _UNTRUSTED_FLAGS if b.get(f)}
+            blocks.append((chunk, bflags))
+            remaining -= len(chunk) + sep
+        if len(blocks) >= _MAX_RESULT_BLOCKS or remaining <= 0:
+            if idx + 1 < len(content):
+                truncated = True
+            break
+    return (blocks, scanned, truncated)
+
+
+def _serialize_bounded_result(result_obj: Any, scanned_content: list[Any] | None = None) -> tuple[str, bool]:
+    was_truncated = False
+    if isinstance(result_obj, dict) and scanned_content is not None:
+        raw_content = result_obj.get("content")
+        if isinstance(raw_content, list) and len(raw_content) > len(scanned_content):
+            was_truncated = True
+        result_obj = {**result_obj, "content": scanned_content}
     try:
-        return json.dumps(result_obj, ensure_ascii=True)[:_MAX_RESULT_CHARS]
+        raw = json.dumps(result_obj, ensure_ascii=True)
     except (TypeError, ValueError):
-        return str(result_obj)[:_MAX_RESULT_CHARS]
+        raw = str(result_obj)
+    if len(raw) > _MAX_RESULT_CHARS:
+        was_truncated = True
+    return (raw[:_MAX_RESULT_CHARS], was_truncated)
+
+
+def _extract_result_content_with_meta(result_obj: Any) -> tuple[Any, bool, dict[str, bool]]:
+    """Return `(bounded_content, was_truncated, collapsed_flags)` preserving JSON envelopes and rejection flags."""
+    blocks, scanned, truncated = _collect_bounded_text_blocks(result_obj)
+    if blocks:
+        if len(blocks) == 1:
+            return (blocks[0][0], truncated, blocks[0][1])
+        texts = [t for t, _ in blocks]
+        all_flags = {f: True for _, bf in blocks for f in bf}
+        has_json_block = any(t.startswith(("{", "[")) for t in texts)
+        if not has_json_block:
+            return ("\n".join(texts), truncated, all_flags)
+        masked_blocks = [str(mask_value(t)) for t in texts]
+        masked_joined = "\n".join(masked_blocks)
+        if mask_value(masked_joined) == masked_joined or masked_blocks != texts:
+            return ({"content": [{"type": "text", "text": t, **bf} for t, bf in blocks]}, truncated, {})
+        return ("\n".join(texts), truncated, all_flags)
+    raw, was_truncated = _serialize_bounded_result(result_obj, scanned)
+    return (raw, was_truncated, {})
+
+
+def _extract_result_content(result_obj: Any) -> Any:
+    return _extract_result_content_with_meta(result_obj)[0]
+
+
+def _extract_result_text(result_obj: Any) -> str:
+    blocks, scanned, _ = _collect_bounded_text_blocks(result_obj)
+    if blocks:
+        return "\n".join(t for t, _ in blocks)
+    return _serialize_bounded_result(result_obj, scanned)[0]
 
 
 class MCPGuardProxy:
@@ -242,12 +319,26 @@ class MCPGuardProxy:
             with self._ctx_lock:
                 tname = self._pending_calls.pop(key, None)
             if tname:
-                self._append_context({
+                res_obj = msg["result"]
+                extracted, _was_truncated, collapsed_flags = _extract_result_content_with_meta(res_obj)
+                ev: dict[str, Any] = {
                     "kind": "result",
                     "origin": "tool",
                     "tool": f"mcp__{self.server_name}__{tname}",
-                    "content": _extract_result_text(msg["result"]),
-                })
+                    "content": extracted,
+                }
+                if isinstance(res_obj, dict):
+                    for flag in _UNTRUSTED_FLAGS:
+                        if res_obj.get(flag):
+                            ev["is_error" if flag == "isError" else flag] = True
+                for flag in collapsed_flags:
+                    ev["is_error" if flag == "isError" else flag] = True
+                risk = classify_mcp_result_credential_risk(extracted)
+                if risk == "credential":
+                    ev["screen_not_sent"] = True
+                elif risk == "budget_exceeded":
+                    ev["content"] = _OMITTED_UNSCREENABLE_RESULT
+                self._append_context(ev)
 
     def _handle_single_call(
         self,
