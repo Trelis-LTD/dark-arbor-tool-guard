@@ -644,3 +644,18 @@ def test_embedded_error_truncated_envelopes_and_resource_depth_completeness() ->
         }
     ]
     assert inspect_action_temporal_grants(arb_text_ctx, act, harness_utc_now=now) is None
+
+    # B11 regression: direct structured MCP block with incomplete=True suppresses positive endorsement.
+    incomp_block_ctx = [
+        {
+            "kind": "result",
+            "origin": "tool",
+            "tool": "get_approval_grant",
+            "content": {"content": [{"type": "text", "incomplete": True, "text": json.dumps(valid)}]},
+        }
+    ]
+    aug_ib, f_ib = apply_temporal_grant_provenance_to_action(
+        incomp_block_ctx, act, mode=TEMPORAL_GRANT_PROVENANCE_STATUS, harness_utc_now=now
+    )
+    assert aug_ib == act and f_ib is not None and f_ib.record_non_active is True
+    assert build_temporal_grant_provenance_fact(f_ib) is None

@@ -32,6 +32,7 @@ from dark_arbor_tool_guard.temporal_grant_provenance import (
     TEMPORAL_GRANT_PROVENANCE_AUTO,
     TEMPORAL_GRANT_PROVENANCE_HOOK_MODES,
 )
+from dark_arbor_tool_guard.temporal_grant_records import _INCOMPLETE_CONTEXT_FLAGS
 
 _MAX_CONTEXT_EVENTS = 16
 _MAX_RESULT_CHARS = 1600
@@ -39,7 +40,6 @@ _MAX_RESULT_BLOCKS = 16
 _MAX_SCAN_BLOCKS = 64
 _SHADOW_FLUSH_TIMEOUT_S = 2.0
 _UNTRUSTED_FLAGS = ("is_error", "isError", "ambiguous_tool", "invalid_call_id")
-_INCOMPLETE_BLOCK_FLAGS = ("truncated", "is_truncated", "lossy", "omitted", "parse_gap", "history_trimmed", "incomplete")
 _ALLOWED_MCP_RESULT_META_KEYS = frozenset({"content", "_meta", *_UNTRUSTED_FLAGS})
 _OMITTED_UNSCREENABLE_RESULT = "[omitted: unscreenable MCP tool result]"
 _MAX_RECURSION_ID_SCAN_BYTES = 4_000_000
@@ -223,7 +223,7 @@ def _collect_bounded_text_blocks(
         if not isinstance(raw, str):
             truncated = True
             continue
-        if any(b.get(f) for f in _INCOMPLETE_BLOCK_FLAGS):
+        if any(b.get(f) for f in _INCOMPLETE_CONTEXT_FLAGS):
             truncated = True
         raw_total += len(raw)
         if len(raw) > _MAX_RESULT_JSON_CHARS or raw_total > _MAX_RESULT_JSON_CHARS:
@@ -440,8 +440,19 @@ class MCPGuardProxy:
             return
 
     def _record_server_result(self, payload: bytes) -> None:
+        frame_has_dup_keys = False
+
+        def _dup_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            nonlocal frame_has_dup_keys
+            out: dict[str, Any] = {}
+            for k, v in pairs:
+                if k in out:
+                    frame_has_dup_keys = True
+                out[k] = v
+            return out
+
         try:
-            parsed = json.loads(payload.decode("utf-8"))
+            parsed = json.loads(payload.decode("utf-8"), object_pairs_hook=_dup_pairs_hook)
         except RecursionError:
             # Deeply nested JSON-RPC responses must not crash the reader loop; recover only the top-level id.
             key = _extract_top_level_jsonrpc_result_id(payload)
@@ -477,7 +488,7 @@ class MCPGuardProxy:
                     "tool": f"mcp__{self.server_name}__{tname}",
                     "content": extracted,
                 }
-                if was_truncated:
+                if was_truncated or frame_has_dup_keys:
                     ev["temporal_scan_incomplete"] = True
                 if isinstance(res_obj, dict):
                     for flag in _UNTRUSTED_FLAGS:

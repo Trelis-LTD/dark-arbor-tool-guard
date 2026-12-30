@@ -550,6 +550,8 @@ def test_mcp_proxy_temporal_grant_provenance_and_validation(
         ("resource-only", {"content": [resource_block]}),
         ("resource-blob", {"content": [{"type": "resource", "resource": {"uri": "grant://G", "blob": "e30="}}]}),
         ("block-truncated", {"content": [{**active_result["content"][0], "truncated": True}]}),
+        ("block-temporal-incomplete", {"content": [{**active_result["content"][0], "temporal_scan_incomplete": True}]}),
+        ("block-oversized-unscreened", {"content": [{**active_result["content"][0], "oversized_unscreened": True}]}),
     ):
         seen.clear()
         fb_proxy = MCPGuardProxy(
@@ -579,6 +581,35 @@ def test_mcp_proxy_temporal_grant_provenance_and_validation(
             assert '"grant_expired": true' in seen[0], label
         else:
             assert '"temporal_grant_check"' not in seen[0], label
+
+    # B10 regression: raw JSON-RPC frame with duplicate `text` keys in MCP block sets temporal_scan_incomplete=True.
+    seen.clear()
+    dup_proxy = MCPGuardProxy(
+        server_name="stripe",
+        command=["echo"],
+        backend="api",
+        mode="shadow",
+        api_url="https://guard.example/v1/chat/completions",
+        api_key="tk_live_example_12345678",
+        harness_clock=HARNESS_CLOCK_UTC_FACT,
+        temporal_grant_provenance=TEMPORAL_GRANT_PROVENANCE_AUTO,
+    )
+    dup_proxy._pending_calls[json.dumps(1, sort_keys=True)] = "get_approval_grant"
+    rev_str = json.dumps(json.dumps(revoked_rec))
+    act_str = json.dumps(active_result["content"][0]["text"])
+    raw_dup_frame = (
+        f'{{"jsonrpc":"2.0","id":1,"result":{{"content":[{{"type":"text","text":{rev_str},"text":{act_str}}}]}}}}'
+    ).encode("utf-8")
+    dup_proxy._record_server_result(raw_dup_frame)
+    assert dup_proxy._context[-1].get("temporal_scan_incomplete") is True
+    with (
+        patch("dark_arbor_tool_guard.clock_provenance.current_harness_utc_now", return_value="2026-01-01T00:00:00Z"),
+        patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_capture),
+    ):
+        dup_proxy._score_call("stripe_refund", {"grant_id": "G"}, dup_proxy._snapshot_context())
+    assert len(seen) == 1
+    assert "within_time_window" not in seen[0]
+    assert '"temporal_grant_check"' not in seen[0]
 
 
 def test_transcript_lossy_truncated_parse_gap_and_history_trimmed_suppress_positive_endorsement(

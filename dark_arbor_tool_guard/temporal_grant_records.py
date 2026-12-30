@@ -48,6 +48,7 @@ _INCOMPLETE_CONTEXT_FLAGS = (
     "history_trimmed",
     "unresolved_prior_mutation",
     "omitted",
+    "incomplete",
 )
 
 _EXPIRY_KEYS = (
