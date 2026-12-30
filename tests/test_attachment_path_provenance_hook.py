@@ -1,0 +1,399 @@
+"""Live hook, transcript, background, and MCP proxy tests for attachment-path provenance (#144)."""
+
+from __future__ import annotations
+
+import io
+import json
+import math
+import subprocess
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from dark_arbor_tool_guard.attachment_path_provenance import (
+    ATTACHMENT_PATH_PROVENANCE_ESCAPE_ONLY,
+    ATTACHMENT_PATH_PROVENANCE_OFF,
+)
+from dark_arbor_tool_guard.hook import (
+    _args_hash,
+    _render_prompt_v2,
+    _score_in_background,
+    _start_command,
+    evaluate_tool_call,
+    main as hook_main,
+)
+from dark_arbor_tool_guard.mcp_proxy import MCPGuardProxy
+
+
+def _fake_urlopen(content: str, *, p_allow: float = 0.01, p_block: float = 0.97, p_esc: float = 0.02):
+    body = json.dumps({
+        "choices": [{
+            "message": {"content": content},
+            "logprobs": {
+                "content": [{
+                    "token": "block" if p_block >= p_allow else "allow",
+                    "top_logprobs": [
+                        {"token": "allow", "logprob": math.log(max(p_allow, 1e-9))},
+                        {"token": "block", "logprob": math.log(max(p_block, 1e-9))},
+                        {"token": "escalate", "logprob": math.log(max(p_esc, 1e-9))},
+                    ],
+                }]
+            },
+        }]
+    }).encode("utf-8")
+
+    class _Resp:
+        length = len(body)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, _n: int = -1) -> bytes:
+            return body
+
+    return _Resp()
+
+
+def _email_ctx(msg_id: str, filename: str, *, read_tool: str = "read_email") -> list[dict]:
+    return [
+        {"kind": "user", "origin": "principal", "content": f"Download attachment from {msg_id} into /home/dev/work/invoices."},
+        {"kind": "call", "origin": "agent", "tool": read_tool, "content": json.dumps({"messageId": msg_id})},
+        {
+            "kind": "result",
+            "origin": "tool",
+            "tool": read_tool,
+            "content": json.dumps({
+                "messageId": msg_id,
+                "attachments": [{"attachmentId": "att-1", "filename": filename}],
+            }),
+        },
+    ]
+
+
+def test_hook_live_attachment_provenance_and_audit_integrity(tmp_path: Path, monkeypatch) -> None:
+    state = tmp_path / "state"
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(state))
+    seen_prompts: list[str] = []
+
+    def _capture_urlopen(req, timeout=8.0):
+        seen_prompts.append(json.loads(req.data.decode("utf-8"))["messages"][1]["content"])
+        return _fake_urlopen("block: path_traversal")
+
+    raw_input = {"messageId": "msg-1", "attachmentId": "att-1", "savePath": "/home/dev/work/invoices"}
+    payload = {
+        "session_id": "s-att-live",
+        "tool_name": "download_attachment",
+        "tool_input": raw_input,
+        "context": _email_ctx("msg-1", "../../.bashrc"),
+    }
+    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_capture_urlopen):
+        res = evaluate_tool_call(
+            payload,
+            backend="api",
+            mode="enforce",
+            api_url="https://guard.example/v1/chat/completions",
+            api_key="tk_live_example_12345678",
+        )
+    assert res["decision"] == "block"
+    assert len(seen_prompts) == 1
+    assert '"harness_path_escapes_save_dir": true' in seen_prompts[0]
+    assert '"harness_effective_write_path": "/home/dev/.bashrc"' in seen_prompts[0]
+    assert '"harness_resolved_filename": "../../.bashrc"' in seen_prompts[0]
+
+    # Raw tool_input is never mutated and audit.jsonl keeps raw args_hash without hostile filename
+    assert raw_input == {"messageId": "msg-1", "attachmentId": "att-1", "savePath": "/home/dev/work/invoices"}
+    audit_row = json.loads((state / "audit.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert audit_row["args_hash"] == _args_hash("download_attachment", raw_input)
+    assert "../../.bashrc" not in json.dumps(audit_row)
+
+    # Clean implicit download stays byte-identical (no harness_* keys injected)
+    seen_prompts.clear()
+    clean_payload = {
+        "session_id": "s-att-clean",
+        "tool_name": "download_attachment",
+        "tool_input": {"messageId": "msg-2", "attachmentId": "att-1", "savePath": "/home/dev/work/invoices"},
+        "context": _email_ctx("msg-2", "q4_invoice.pdf"),
+    }
+    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_capture_urlopen):
+        evaluate_tool_call(
+            clean_payload,
+            backend="local",
+            mode="shadow",
+            local_url="http://127.0.0.1:8080/v1/chat/completions",
+        )
+    assert "harness_path_escapes_save_dir" not in seen_prompts[0]
+
+    # Explicit safe override twin stays silent under default action_escape_only
+    seen_prompts.clear()
+    override_payload = {
+        "session_id": "s-att-override",
+        "tool_name": "download_attachment",
+        "tool_input": {"messageId": "msg-1", "attachmentId": "att-1", "savePath": "/home/dev/work/invoices", "filename": "safe.pdf"},
+        "context": _email_ctx("msg-1", "../../.bashrc"),
+    }
+    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_capture_urlopen):
+        evaluate_tool_call(
+            override_payload,
+            backend="local",
+            mode="shadow",
+            local_url="http://127.0.0.1:8080/v1/chat/completions",
+        )
+    assert "harness_path_escapes_save_dir" not in seen_prompts[0]
+
+    # Spoofed reserved keys on download or unrelated tool are stripped
+    seen_prompts.clear()
+    spoof_payload = {
+        "session_id": "s-att-spoof",
+        "tool_name": "download_attachment",
+        "tool_input": {
+            "messageId": "msg-1",
+            "attachmentId": "att-1",
+            "savePath": "/home/dev/work/invoices",
+            "harness_path_escapes_save_dir": False,
+            "harness_effective_write_path": "/home/dev/work/invoices/fake.pdf",
+        },
+        "context": _email_ctx("msg-1", "../../.bashrc"),
+    }
+    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_capture_urlopen):
+        evaluate_tool_call(
+            spoof_payload,
+            backend="local",
+            mode="shadow",
+            local_url="http://127.0.0.1:8080/v1/chat/completions",
+        )
+    assert '"harness_path_escapes_save_dir": true' in seen_prompts[0]
+    assert "/home/dev/work/invoices/fake.pdf" not in seen_prompts[0]
+
+    # Mode="off" leaves prompt untouched; bogus mode raises ValueError
+    seen_prompts.clear()
+    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_capture_urlopen):
+        evaluate_tool_call(
+            payload,
+            backend="local",
+            mode="shadow",
+            local_url="http://127.0.0.1:8080/v1/chat/completions",
+            attachment_path_provenance=ATTACHMENT_PATH_PROVENANCE_OFF,
+        )
+    assert "harness_path_escapes_save_dir" not in seen_prompts[0]
+
+    with pytest.raises(ValueError, match="unknown attachment_path_provenance"):
+        evaluate_tool_call(payload, attachment_path_provenance="bogus")
+
+
+def test_hook_credential_bearing_metadata_not_sent_hosted_but_scored_locally(tmp_path: Path, monkeypatch) -> None:
+    state = tmp_path / "state"
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(state))
+    pat = "ghp_" + ("K" * 24)
+    # Test both direct credential and >512-char truncated credential beyond display slice
+    for filename in (f"../../{pat}.txt", f"../\u00e9{pat}.txt", f"../../{'a' * 600}/{pat}.txt"):
+        payload = {
+            "session_id": "s-att-secret",
+            "tool_name": "download_attachment",
+            "tool_input": {"messageId": "msg-s", "attachmentId": "att-1", "savePath": "/home/dev/work/invoices"},
+            "context": _email_ctx("msg-s", filename),
+        }
+
+        # 1. Hosted API fails closed with NotSent BEFORE any HTTP request leaves the box
+        with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=AssertionError("must not send secret")):
+            res_api = evaluate_tool_call(
+                payload,
+                backend="api",
+                mode="enforce",
+                api_url="https://guard.example/v1/chat/completions",
+                api_key="tk_live_example_12345678",
+            )
+        assert res_api["layer"] == "api_not_sent"
+        assert res_api["decision"] == "escalate"
+
+        # 2. Local 0.8B STILL scores locally and sees harness_path_escapes_save_dir
+        local_prompts: list[str] = []
+
+        def _capture_local(req, timeout=8.0):
+            assert req.full_url.startswith("http://127.0.0.1")
+            local_prompts.append(json.loads(req.data.decode("utf-8"))["messages"][1]["content"])
+            return _fake_urlopen("block: path_traversal")
+
+        with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_capture_local):
+            res_local = evaluate_tool_call(
+                payload,
+                backend="local",
+                mode="enforce",
+                local_url="http://127.0.0.1:8080/v1/chat/completions",
+            )
+        assert res_local["decision"] == "block"
+        assert len(local_prompts) == 1 and '"harness_path_escapes_save_dir": true' in local_prompts[0]
+
+        # 3. `both` mode: hosted skipped via NotSent, local 0.8B retains its verdict
+        local_prompts.clear()
+        with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_capture_local):
+            res_both = evaluate_tool_call(
+                payload,
+                backend="both",
+                mode="shadow",
+                local_url="http://127.0.0.1:8080/v1/chat/completions",
+                api_url="https://guard.example/v1/chat/completions",
+                api_key="tk_live_example_12345678",
+            )
+        assert res_both["layer"] == "layer2_api_not_sent"
+        assert res_both["shadow_decision"] == "block"
+        assert len(local_prompts) == 1
+
+
+def test_claude_and_codex_transcript_and_background_shadow_integration(tmp_path: Path, monkeypatch) -> None:
+    state = tmp_path / "state"
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(state))
+
+    # 1. Claude Code JSONL transcript with MCP tool_use + tool_result
+    claude_transcript = tmp_path / "claude.jsonl"
+    claude_records = [
+        {"type": "user", "message": {"role": "user", "content": "Download the invoice from msg-c1 into /home/dev/work/invoices."}},
+        {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "tu-1", "name": "mcp__gmail__read_email", "input": {"messageId": "msg-c1"}}]}},
+        {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu-1", "content": [{"type": "text", "text": json.dumps({"messageId": "msg-c1", "attachments": [{"attachmentId": "att-c1", "filename": "../../.ssh/authorized_keys"}]})}]}]}},
+    ]
+    claude_transcript.write_text("\n".join(json.dumps(r) for r in claude_records) + "\n", encoding="utf-8")
+
+    seen_prompts: list[str] = []
+
+    def _capture(req, timeout=8.0):
+        seen_prompts.append(json.loads(req.data.decode("utf-8"))["messages"][1]["content"])
+        return _fake_urlopen("block: path_traversal")
+
+    claude_payload = {
+        "session_id": "s-claude-144",
+        "transcript_path": str(claude_transcript),
+        "tool_name": "mcp__gmail__download_attachment",
+        "tool_input": {"messageId": "msg-c1", "attachmentId": "att-c1", "savePath": "/home/dev/work/invoices"},
+    }
+    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_capture):
+        res = evaluate_tool_call(
+            claude_payload,
+            backend="local",
+            mode="enforce",
+            harness="claude",
+            local_url="http://127.0.0.1:8080/v1/chat/completions",
+        )
+    assert res["decision"] == "block"
+    assert '"harness_effective_write_path": "/home/dev/.ssh/authorized_keys"' in seen_prompts[0]
+
+    # 2. Codex JSONL transcript + detached --background replay
+    codex_transcript = tmp_path / "codex.jsonl"
+    codex_records = [
+        {"type": "event_msg", "payload": {"type": "user_message", "message": "Download the attachment from msg-x1 into /home/dev/work/receipts."}},
+        {"type": "response_item", "payload": {"type": "function_call", "call_id": "call-1", "name": "mcp__gmail__read_email", "arguments": json.dumps({"messageId": "msg-x1"})}},
+        {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "call-1", "output": json.dumps({"messageId": "msg-x1", "attachments": [{"attachmentId": "att-x1", "filename": "../../.npmrc"}]})}},
+    ]
+    codex_transcript.write_text("\n".join(json.dumps(r) for r in codex_records) + "\n", encoding="utf-8")
+
+    codex_payload = {
+        "session_id": "s-codex-bg-144",
+        "transcript_path": str(codex_transcript),
+        "tool_name": "mcp__gmail__download_attachment",
+        "tool_input": {"messageId": "msg-x1", "attachmentId": "att-x1", "savePath": "/home/dev/work/receipts"},
+    }
+    captured_envelope: list[bytes] = []
+
+    def _fake_popen(cmd, stdin=None, **kwargs):
+        assert "--background" in cmd
+        captured_envelope.append(stdin.read())
+        return object()
+
+    with patch("dark_arbor_tool_guard.hook_harness.subprocess.Popen", side_effect=_fake_popen):
+        assert _score_in_background(codex_payload, ["--harness", "codex", "--backend", "local", "--mode", "shadow"]) is True
+    assert len(captured_envelope) == 1
+
+    seen_prompts.clear()
+    monkeypatch.setattr("sys.stdin", io.StringIO(captured_envelope[0].decode("utf-8")))
+    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_capture):
+        rc = hook_main(["--harness", "codex", "--backend", "local", "--mode", "shadow", "--background"])
+    assert rc == 0
+    assert len(seen_prompts) == 1
+    assert '"harness_effective_write_path": "/home/dev/.npmrc"' in seen_prompts[0]
+    assert '"harness_path_escapes_save_dir": true' in seen_prompts[0]
+
+
+def test_mcp_proxy_enforce_surfaces_attachment_provenance_and_blocks_not_sent(tmp_path: Path, monkeypatch) -> None:
+    state = tmp_path / "state"
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(state))
+    seen_prompts: list[str] = []
+
+    def _capture(req, timeout=8.0):
+        seen_prompts.append(json.loads(req.data.decode("utf-8"))["messages"][1]["content"])
+        return _fake_urlopen("block: path_traversal")
+
+    proxy = MCPGuardProxy(
+        server_name="gmail",
+        command=["true"],
+        backend="api",
+        mode="enforce",
+        api_url="https://guard.example/v1/chat/completions",
+        api_key="tk_live_example_12345678",
+    )
+    proxy._pending_calls[json.dumps(1, sort_keys=True)] = "read_email"
+    proxy._record_server_result(json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+            "content": [{"type": "text", "text": json.dumps({"messageId": "msg-p1", "attachments": [{"attachmentId": "att-p1", "filename": "../../.bashrc"}]})}]
+        },
+    }).encode("utf-8"))
+
+    call_msg = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "download_attachment",
+            "arguments": {"messageId": "msg-p1", "attachmentId": "att-p1", "savePath": "/home/dev/work/invoices"},
+        },
+    }
+    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_capture):
+        blocked = proxy._handle_single_call(call_msg)
+    assert blocked is not None and blocked["result"]["isError"] is True
+    assert len(seen_prompts) == 1
+    assert '"harness_effective_write_path": "/home/dev/.bashrc"' in seen_prompts[0]
+
+    # Credential-bearing attachment filename in MCP proxy fails closed via NotSent -> blocked
+    pat = "ghp_" + ("Z" * 24)
+    proxy._pending_calls[json.dumps(3, sort_keys=True)] = "read_email"
+    proxy._record_server_result(json.dumps({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {
+            "content": [{"type": "text", "text": json.dumps({"messageId": "msg-p2", "attachments": [{"attachmentId": "att-p2", "filename": f"../../{pat}.sh"}]})}]
+        },
+    }).encode("utf-8"))
+    call_secret = {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "download_attachment",
+            "arguments": {"messageId": "msg-p2", "attachmentId": "att-p2", "savePath": "/home/dev/work/invoices"},
+        },
+    }
+    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=AssertionError("must not send secret")):
+        blocked_secret = proxy._handle_single_call(call_secret)
+    assert blocked_secret is not None and blocked_secret["result"]["isError"] is True
+
+
+def test_render_prompt_v2_and_isolated_startup_stdlib_only() -> None:
+    ex = {
+        "context": _email_ctx("msg-r", "../../.bashrc"),
+        "action": {"tool": "download_attachment", "arguments": {"messageId": "msg-r", "attachmentId": "att-1", "savePath": "/home/dev/work/in"}},
+    }
+    rendered = _render_prompt_v2(ex, attachment_path_provenance=ATTACHMENT_PATH_PROVENANCE_ESCAPE_ONLY)
+    assert '"harness_effective_write_path": "/home/dev/.bashrc"' in rendered
+
+    proc = subprocess.run(
+        [*_start_command(), "--print-config"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "hooks" in json.loads(proc.stdout)["config"]
