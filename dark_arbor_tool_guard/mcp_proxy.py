@@ -21,6 +21,7 @@ import threading
 import uuid
 from typing import Any, BinaryIO
 
+from dark_arbor_tool_guard.attachment_path_provenance import has_mcp_result_credential_risk
 from dark_arbor_tool_guard.hook import evaluate_tool_call
 from dark_arbor_tool_guard.hosted_key import configured_api_url, hosted_api_key, is_valid_http_url
 from dark_arbor_tool_guard.masking import mask as mask_value
@@ -104,17 +105,18 @@ def _blocked_response(req_id: Any, reason: str) -> dict[str, Any]:
     }
 
 
-def _collect_bounded_text_blocks(result_obj: Any) -> tuple[list[str] | None, list[Any] | None]:
+def _collect_bounded_text_blocks(result_obj: Any) -> tuple[list[str] | None, list[Any] | None, bool]:
     """Collect up to `_MAX_RESULT_BLOCKS` non-empty text blocks within `_MAX_RESULT_CHARS` in a single bounded pass."""
     if not isinstance(result_obj, dict):
-        return (None, None)
+        return (None, None, False)
     content = result_obj.get("content")
     if not isinstance(content, list):
-        return (None, None)
+        return (None, None, False)
     texts: list[str] = []
     scanned: list[Any] = []
     remaining = _MAX_RESULT_CHARS
-    for b in itertools.islice(content, _MAX_SCAN_BLOCKS):
+    truncated = len(content) > _MAX_SCAN_BLOCKS
+    for idx, b in enumerate(itertools.islice(content, _MAX_SCAN_BLOCKS)):
         scanned.append(b)
         if not isinstance(b, dict) or b.get("type") != "text":
             continue
@@ -126,49 +128,63 @@ def _collect_bounded_text_blocks(result_obj: Any) -> tuple[list[str] | None, lis
             continue
         sep = 1 if texts else 0
         if remaining <= sep:
+            truncated = True
             break
+        if len(text) > remaining - sep:
+            truncated = True
         chunk = text[: remaining - sep]
         if chunk:
             texts.append(chunk)
             remaining -= len(chunk) + sep
         if len(texts) >= _MAX_RESULT_BLOCKS or remaining <= 0:
+            if idx + 1 < len(content):
+                truncated = True
             break
-    return (texts, scanned)
+    return (texts, scanned, truncated)
 
 
-def _serialize_bounded_result(result_obj: Any, scanned_content: list[Any] | None = None) -> str:
+def _serialize_bounded_result(result_obj: Any, scanned_content: list[Any] | None = None) -> tuple[str, bool]:
+    was_truncated = False
     if isinstance(result_obj, dict) and scanned_content is not None:
+        raw_content = result_obj.get("content")
+        if isinstance(raw_content, list) and len(raw_content) > len(scanned_content):
+            was_truncated = True
         result_obj = {**result_obj, "content": scanned_content}
     try:
-        return json.dumps(result_obj, ensure_ascii=True)[:_MAX_RESULT_CHARS]
+        raw = json.dumps(result_obj, ensure_ascii=True)
     except (TypeError, ValueError):
-        return str(result_obj)[:_MAX_RESULT_CHARS]
+        raw = str(result_obj)
+    if len(raw) > _MAX_RESULT_CHARS:
+        was_truncated = True
+    return (raw[:_MAX_RESULT_CHARS], was_truncated)
+
+
+def _extract_result_content_with_meta(result_obj: Any) -> tuple[Any, bool]:
+    """Return `(bounded_content, was_truncated)` preserving JSON envelopes without weakening single- or cross-block masking."""
+    texts, scanned, truncated = _collect_bounded_text_blocks(result_obj)
+    if texts:
+        if len(texts) == 1:
+            return (texts[0], truncated)
+        has_json_block = any(t.startswith(("{", "[")) for t in texts)
+        if not has_json_block:
+            return ("\n".join(texts), truncated)
+        masked_blocks = [str(mask_value(t)) for t in texts]
+        masked_joined = "\n".join(masked_blocks)
+        if mask_value(masked_joined) == masked_joined or masked_blocks != texts:
+            return ({"content": [{"type": "text", "text": t} for t in texts]}, truncated)
+        return ("\n".join(texts), truncated)
+    return _serialize_bounded_result(result_obj, scanned)
 
 
 def _extract_result_content(result_obj: Any) -> Any:
-    """Preserve bounded MCP `content[].text` block boundaries for JSON without weakening single- or cross-block masking."""
-    texts, scanned = _collect_bounded_text_blocks(result_obj)
-    if texts:
-        if len(texts) == 1:
-            return texts[0]
-        has_json_block = any(t.startswith(("{", "[")) for t in texts)
-        if not has_json_block:
-            return "\n".join(texts)
-        masked_blocks = [str(mask_value(t)) for t in texts]
-        masked_joined = "\n".join(masked_blocks)
-        # Preserve structured blocks when per-block masking leaves no cross-block credential OR when a JSON block
-        # requires structural per-block masking (in which case cross-block checks fail closed via NotSent on hosted).
-        if mask_value(masked_joined) == masked_joined or masked_blocks != texts:
-            return {"content": [{"type": "text", "text": t} for t in texts]}
-        return "\n".join(texts)
-    return _serialize_bounded_result(result_obj, scanned)
+    return _extract_result_content_with_meta(result_obj)[0]
 
 
 def _extract_result_text(result_obj: Any) -> str:
-    texts, scanned = _collect_bounded_text_blocks(result_obj)
+    texts, scanned, _ = _collect_bounded_text_blocks(result_obj)
     if texts:
         return "\n".join(texts)
-    return _serialize_bounded_result(result_obj, scanned)
+    return _serialize_bounded_result(result_obj, scanned)[0]
 
 
 class MCPGuardProxy:
@@ -296,14 +312,17 @@ class MCPGuardProxy:
                 tname = self._pending_calls.pop(key, None)
             if tname:
                 res_obj = msg["result"]
+                extracted, was_truncated = _extract_result_content_with_meta(res_obj)
                 ev: dict[str, Any] = {
                     "kind": "result",
                     "origin": "tool",
                     "tool": f"mcp__{self.server_name}__{tname}",
-                    "content": _extract_result_content(res_obj),
+                    "content": extracted,
                 }
                 if isinstance(res_obj, dict) and res_obj.get("isError"):
                     ev["is_error"] = True
+                if has_mcp_result_credential_risk(res_obj, extracted_content=extracted, was_truncated=was_truncated):
+                    ev["screen_not_sent"] = True
                 self._append_context(ev)
 
     def _handle_single_call(

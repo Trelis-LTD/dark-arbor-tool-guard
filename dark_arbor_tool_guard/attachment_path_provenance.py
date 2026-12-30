@@ -55,6 +55,7 @@ from dark_arbor_tool_guard.attachment_path_metadata import (
     _is_attachment_download_tool_name,
     _is_attachment_screening_action,
     _is_eligible_metadata_tool,
+    _is_untrusted_result_record,
     _normalize_tool_basename,
     _resolve_raw_and_display,
     _sanitize_for_display,
@@ -269,18 +270,51 @@ def _neutralize_literal_dollars(text: str) -> str:
     return out.replace("$", "x")
 
 
+def _residual_variants(val: str) -> list[str]:
+    variants: list[str] = []
+    ascii_spaced = _NON_PRINTABLE_ASCII_RE.sub(" ", val)
+    if ascii_spaced != val:
+        variants.append(ascii_spaced)
+    for hex_re in _HEX_ESCAPE_RES:
+        hex_spaced = hex_re.sub(" ", val)
+        if hex_spaced != val and hex_spaced not in variants:
+            variants.append(hex_spaced)
+    for cand in [val, *variants]:
+        if "$" in cand:
+            norm = _neutralize_literal_dollars(cand)
+            if norm != cand and norm not in variants:
+                variants.append(norm)
+    return variants
+
+
+def _check_residual_secret_text(masked_val: Any) -> None:
+    from dark_arbor_tool_guard.masking import NotSent, mask
+
+    if not isinstance(masked_val, str) or not masked_val:
+        return
+    for cand in _residual_variants(masked_val):
+        if mask(cand) != cand:
+            raise NotSent("attachment metadata may contain a literal credential")
+
+
 def _screen_context_cross_block_credentials(context: list[dict[str, Any]], *, check_residual: Any) -> None:
-    """Screen structured multi-block context items (lists, envelopes, nested/serialized JSON) for cross-block credentials."""
+    """Screen nested/serialized structured context items for cross-block credentials independently of tool/action type."""
     from dark_arbor_tool_guard.masking import NotSent, mask
 
     parse_budget = [_MAX_JSON_PARSES, _MAX_TOTAL_JSON_CHARS]
+    nodes_left = _MAX_SCREEN_CONTEXT_NODES
     chars_left = _MAX_SCREEN_CONTEXT_CHARS
     for item in context[-_MAX_CONTEXT_ITEMS_SCANNED:]:
         if not isinstance(item, dict):
             continue
+        if item.get("screen_not_sent"):
+            raise NotSent("context item contained an unredacted cross-block or residual credential")
         work: list[tuple[Any, int]] = [(item.get("content"), 0)]
         while work:
+            if nodes_left <= 0:
+                raise NotSent("context structure exceeded credential-screening budget")
             obj, depth = work.pop()
+            nodes_left -= 1
             if isinstance(obj, str):
                 stripped = obj.strip()
                 if not stripped or not stripped.startswith(("{", "[")):
@@ -289,27 +323,33 @@ def _screen_context_cross_block_credentials(context: list[dict[str, Any]], *, ch
                     raise NotSent("serialized structured context exceeded credential-screening budget")
                 parsed = _try_parse_json_structured(stripped, parse_budget=parse_budget)
                 if parsed is not None:
-                    if depth >= _MAX_ENVELOPE_DEPTH + 1:
+                    if depth >= _MAX_ENVELOPE_DEPTH + 2:
                         raise NotSent("nested structured context exceeded credential-screening depth")
                     work.append((parsed, depth + 1))
             elif isinstance(obj, dict):
-                if isinstance(obj.get("content"), list):
-                    work.append((obj["content"], depth))
+                if len(obj) > nodes_left:
+                    raise NotSent("context structure exceeded credential-screening budget")
+                for v in obj.values():
+                    if isinstance(v, (dict, list, str)):
+                        work.append((v, depth))
             elif isinstance(obj, list):
-                if len(obj) > _MAX_CONTAINER_ITEMS_PER_NODE and any(
-                    isinstance(b, str) or (isinstance(b, dict) and b.get("type") in ("text", "input_text"))
-                    for b in obj[:8]
-                ):
-                    raise NotSent("context text-block list exceeded credential-screening budget")
+                if len(obj) > nodes_left:
+                    raise NotSent("context structure exceeded credential-screening budget")
                 blk_texts: list[str] = []
-                for b in obj[:_MAX_CONTAINER_ITEMS_PER_NODE]:
-                    if isinstance(b, dict) and b.get("type") in ("text", "input_text") and isinstance(b.get("text"), str) and b["text"].strip():
-                        blk_texts.append(b["text"])
+                for b in obj:
+                    if isinstance(b, dict):
+                        if b.get("type") in ("text", "input_text") and isinstance(b.get("text"), str) and b["text"].strip():
+                            blk_texts.append(b["text"])
+                            if b["text"].strip().startswith(("{", "[")):
+                                work.append((b["text"], depth))
+                        else:
+                            work.append((b, depth))
+                    elif isinstance(b, list):
+                        work.append((b, depth))
                     elif isinstance(b, str) and b.strip():
                         blk_texts.append(b)
-                for t in blk_texts:
-                    if t.strip().startswith(("{", "[")):
-                        work.append((t, depth))
+                        if b.strip().startswith(("{", "[")):
+                            work.append((b, depth))
                 if len(blk_texts) > 1:
                     joined = "\n".join(blk_texts)
                     if len(joined) > chars_left:
@@ -320,6 +360,28 @@ def _screen_context_cross_block_credentials(context: list[dict[str, Any]], *, ch
                     if mask(joined_masked) != joined_masked:
                         raise NotSent("context text blocks may contain a cross-block credential")
                     check_residual(joined_masked)
+
+
+def has_mcp_result_credential_risk(
+    result_obj: Any,
+    *,
+    extracted_content: Any,
+    was_truncated: bool = False,
+) -> bool:
+    """Return True if an MCP server result holds cross-block or literal-dollar credentials before/after flattening."""
+    from dark_arbor_tool_guard.masking import NotSent, mask
+
+    try:
+        if isinstance(extracted_content, str) and extracted_content:
+            _check_residual_secret_text(mask(extracted_content))
+        if was_truncated or not isinstance(extracted_content, str):
+            _screen_context_cross_block_credentials(
+                [{"kind": "result", "content": result_obj}],
+                check_residual=_check_residual_secret_text,
+            )
+    except NotSent:
+        return True
+    return False
 
 
 def _screen_context_results_for_residual_secrets(
@@ -343,7 +405,7 @@ def _screen_context_results_for_residual_secrets(
     nodes_left = _MAX_SCREEN_CONTEXT_NODES
     chars_left = _MAX_SCREEN_CONTEXT_CHARS
     for item in result_items:
-        flagged = bool(item.get("ambiguous_tool") or item.get("invalid_call_id") or item.get("is_error"))
+        flagged = _is_untrusted_result_record(item)
         if not flagged and not _is_eligible_metadata_tool(item.get("tool"), action_tool):
             continue
         stack: list[Any] = [item.get("content")]
@@ -380,37 +442,12 @@ def assert_attachment_provenance_safe_for_hosted(
     """Raise `NotSent` if any raw OR rendered attachment-path field or context metadata contains a literal credential."""
     from dark_arbor_tool_guard.masking import NotSent, mask, mask_example
 
-    def _residual_variants(val: str) -> list[str]:
-        variants: list[str] = []
-        ascii_spaced = _NON_PRINTABLE_ASCII_RE.sub(" ", val)
-        if ascii_spaced != val:
-            variants.append(ascii_spaced)
-        for hex_re in _HEX_ESCAPE_RES:
-            hex_spaced = hex_re.sub(" ", val)
-            if hex_spaced != val and hex_spaced not in variants:
-                variants.append(hex_spaced)
-        for cand in [val, *variants]:
-            if "$" in cand:
-                norm = _neutralize_literal_dollars(cand)
-                if norm != cand and norm not in variants:
-                    variants.append(norm)
-        return variants
-
     def _check_text(val: Any) -> None:
         if not isinstance(val, str) or not val:
             return
         if mask(val) != val:
             raise NotSent("attachment provenance field may contain a literal credential")
-        for cand in _residual_variants(val):
-            if mask(cand) != cand:
-                raise NotSent("attachment provenance field may contain a literal credential")
-
-    def _check_residual(masked_val: Any) -> None:
-        if not isinstance(masked_val, str) or not masked_val:
-            return
-        for cand in _residual_variants(masked_val):
-            if mask(cand) != cand:
-                raise NotSent("attachment metadata may contain a literal credential")
+        _check_residual_secret_text(val)
 
     root_reserved = isinstance(action, dict) and any(k in action for k in RESERVED_ATTACHMENT_PROVENANCE_KEYS)
     args = action.get("arguments") if isinstance(action, dict) else None
@@ -430,7 +467,7 @@ def assert_attachment_provenance_safe_for_hosted(
 
     # Screen cross-block credentials in structured context items independently of tool/action type (B2).
     if isinstance(context, list):
-        _screen_context_cross_block_credentials(context, check_residual=_check_residual)
+        _screen_context_cross_block_credentials(context, check_residual=_check_residual_secret_text)
 
     # Screen all raw download-action filename/savePath aliases and walk eligible/flagged context results
     # directly after `mask()` so extraction limits, ID conflicts, numeric IDs, and truncated JSON never leak.
@@ -445,7 +482,7 @@ def assert_attachment_provenance_safe_for_hosted(
             _screen_context_results_for_residual_secrets(
                 context,
                 action_tool=str(clean_action.get("tool") or "").strip() or None,
-                check_residual=_check_residual,
+                check_residual=_check_residual_secret_text,
             )
 
     if not has_reserved:

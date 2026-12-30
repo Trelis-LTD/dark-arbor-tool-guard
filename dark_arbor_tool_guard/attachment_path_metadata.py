@@ -302,6 +302,11 @@ def _try_parse_json_structured(
     return parsed if isinstance(parsed, (dict, list)) else None
 
 
+def _is_untrusted_result_record(obj: dict[str, Any]) -> bool:
+    """True when any provenance/error flag disqualifies a record from attribution."""
+    return bool(obj.get("ambiguous_tool") or obj.get("invalid_call_id") or obj.get("is_error") or obj.get("isError"))
+
+
 def _extract_attachment_records_from_obj(
     root: Any,
     *,
@@ -346,7 +351,7 @@ def _extract_attachment_records_from_obj(
                 if state == "mcp_content_list":
                     local_left -= 1
                     node_budget[0] -= 1
-                    if isinstance(elem, dict) and env_depth < _MAX_ENVELOPE_DEPTH and elem.get("type") == "text" and isinstance(elem.get("text"), str):
+                    if isinstance(elem, dict) and not _is_untrusted_result_record(elem) and env_depth < _MAX_ENVELOPE_DEPTH and elem.get("type") == "text" and isinstance(elem.get("text"), str):
                         inner = _try_parse_json_structured(elem["text"], parse_budget=p_budget)
                         if inner is not None:
                             next_entries.append((inner, cur_msg_id, "root", env_depth + 1))
@@ -366,7 +371,10 @@ def _extract_attachment_records_from_obj(
 
         if not isinstance(node, dict):
             continue
-        if node.get("isError") or node.get("is_error"):
+        if _is_untrusted_result_record(node):
+            continue
+        mime_body = node.get("body") if state == "mime_part" and isinstance(node.get("body"), dict) else None
+        if mime_body is not None and _is_untrusted_result_record(mime_body):
             continue
 
         has_explicit_msg_id = any(k in node and node[k] is not None for k in _MESSAGE_ID_KEYS)
@@ -381,8 +389,9 @@ def _extract_attachment_records_from_obj(
         )
         next_msg_id = cur_msg_id
         msg_conflict = False
+        msg_id_sources = (node, mime_body) if mime_body is not None else (node,)
         explicit_msg_id, explicit_msg_bad = _extract_metadata_id(
-            (node,), _MESSAGE_ID_KEYS, generic_id_sources=(node,) if is_msg_dict else ()
+            msg_id_sources, _MESSAGE_ID_KEYS, generic_id_sources=(node,) if is_msg_dict else ()
         )
         if explicit_msg_bad:
             msg_conflict = True
@@ -395,7 +404,7 @@ def _extract_attachment_records_from_obj(
             continue
 
         if state in ("root", "msg", "att_item", "mime_part"):
-            id_sources = (node, node["body"]) if state == "mime_part" and isinstance(node.get("body"), dict) else (node,)
+            id_sources = (node, mime_body) if mime_body is not None else (node,)
             att_id, att_id_bad = _extract_metadata_id(
                 id_sources, _ATTACHMENT_ID_KEYS, generic_id_sources=id_sources if is_att_dict else ()
             )
@@ -448,7 +457,7 @@ def _collect_applicable_metadata_filenames(
     for item in result_items:
         if total_budget[0] <= 0:
             break
-        if item.get("ambiguous_tool") or item.get("invalid_call_id") or item.get("is_error") or item.get("isError"):
+        if _is_untrusted_result_record(item):
             continue
         if not _is_eligible_metadata_tool(item.get("tool"), action_tool):
             continue

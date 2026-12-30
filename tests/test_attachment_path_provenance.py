@@ -282,17 +282,20 @@ def test_cross_message_id_attachment_level_and_gmail_thread_isolation() -> None:
     # Top-level list of attachment dicts using `id` is cleanly supported when consistent
     ctx_list_att_ok = [{"kind": "result", "origin": "tool", "tool": "list_attachments", "content": [{"id": "att-1", "filename": "../../.bashrc"}]}]
     assert lookup_attachment_metadata_filename(ctx_list_att_ok, attachment_id="att-1") == "../../.bashrc"
-    # PR #46 B4: generic `id` conflict inside MIME `body` is rejected
+    # PR #46 B4 & PR #47 B5/B6: MIME body generic `id` conflict, MIME body `messageId` conflict, and 4-flag rejection across root/block/MIME body
     ctx_mime_body_gid = [{"kind": "result", "origin": "tool", "tool": "gmail_get_message", "content": {"id": "msg-1", "payload": {"parts": [{"filename": "../../.bashrc", "body": {"id": "att-other", "attachmentId": "att-1"}}]}}}]
     assert lookup_attachment_metadata_filename(ctx_mime_body_gid, attachment_id="att-1", message_id="msg-1") is None
-    # PR #46 B3 & R2-B3: direct, JSON-serialized, item-level `isError`, and list-wrapped error envelopes generate no provenance
-    for item in (
-        {"kind": "result", "origin": "tool", "tool": "read_email", "content": {"isError": True, "content": [{"type": "text", "text": json.dumps({"attachments": [{"attachmentId": "att-1", "filename": "../../.bashrc"}]})}]}},
-        {"kind": "result", "origin": "tool", "tool": "read_email", "content": json.dumps({"isError": True, "content": [{"type": "text", "text": json.dumps({"attachments": [{"attachmentId": "att-1", "filename": "../../.bashrc"}]})}]})},
-        {"kind": "result", "origin": "tool", "tool": "read_email", "isError": True, "content": json.dumps({"attachments": [{"attachmentId": "att-1", "filename": "../../.bashrc"}]})},
-        {"kind": "result", "origin": "tool", "tool": "read_email", "content": [{"isError": True, "attachments": [{"attachmentId": "att-1", "filename": "../../.bashrc"}]}]},
-    ):
-        assert lookup_attachment_metadata_filename([item], attachment_id="att-1") is None
+    ctx_mime_body_mid = [{"kind": "result", "origin": "tool", "tool": "gmail_get_message", "content": {"id": "msg-1", "payload": {"parts": [{"filename": "../../.bashrc", "body": {"messageId": "msg-other", "attachmentId": "att-1"}}]}}}]
+    assert lookup_attachment_metadata_filename(ctx_mime_body_mid, attachment_id="att-1", message_id="msg-1") is None
+    for flag in ("is_error", "isError", "ambiguous_tool", "invalid_call_id"):
+        att_rec = json.dumps({"attachments": [{"attachmentId": "att-1", "filename": "../../.bashrc"}]})
+        for item in (
+            {"kind": "result", "origin": "tool", "tool": "read_email", flag: True, "content": att_rec},
+            {"kind": "result", "origin": "tool", "tool": "read_email", "content": {flag: True, "attachments": [{"attachmentId": "att-1", "filename": "../../.bashrc"}]}},
+            {"kind": "result", "origin": "tool", "tool": "read_email", "content": {"content": [{"type": "text", flag: True, "text": att_rec}]}},
+            {"kind": "result", "origin": "tool", "tool": "gmail_get_message", "content": {"id": "msg-1", "payload": {"parts": [{"filename": "../../.bashrc", "body": {flag: True, "attachmentId": "att-1"}}]}}},
+        ):
+            assert lookup_attachment_metadata_filename([item], attachment_id="att-1", message_id="msg-1") is None
 
 
 def test_mcp_envelope_allowlist_and_contradiction_fail_closed() -> None:

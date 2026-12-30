@@ -644,27 +644,29 @@ def test_pr44_b1_b2_b3_b4_limits_generic_ids_mcp_proxy_and_fallback_screening(tm
             res = evaluate_tool_call(payload, backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
         assert res["layer"] == "api_not_sent", label
 
-    # PR #45 B1: is_error result with missing or incompatible tool attribution is still screened (NotSent) while excluded from annotation
-    for err_tool in ("", "mcp__other__read_email"):
-        err_ctx = [{"kind": "result", "origin": "tool", "tool": err_tool, "is_error": True, "content": json.dumps({"attachments": [{"attachmentId": "A", "filename": f"../../{dollar_cred}"}]})}]
-        err_payload = {"session_id": f"s-err-{err_tool or 'none'}", "tool_name": "mcp__gmail__download_attachment", "tool_input": {"savePath": "/tmp/in", "attachmentId": "A"}, "context": err_ctx}
-        with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=AssertionError("is_error leaked")):
-            res_err = evaluate_tool_call(err_payload, backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
-        assert res_err["layer"] == "api_not_sent"
-        seen_local: list[str] = []
-        with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=lambda req, timeout=8.0: (seen_local.append(json.loads(req.data.decode("utf-8"))["messages"][1]["content"]) or _fake_urlopen("allow", p_allow=0.98, p_block=0.01, p_esc=0.01))):
-            evaluate_tool_call(err_payload, backend="local", mode="shadow", local_url="http://127.0.0.1:8080/v1")
-        assert len(seen_local) == 1 and "harness_path_escapes_save_dir" not in seen_local[0]
+    # PR #45 B1 & PR #47 B4: both is_error and isError with missing or incompatible tool attribution are screened (NotSent) while excluded from annotation
+    for err_key in ("is_error", "isError"):
+        for err_tool in ("", "mcp__other__read_email"):
+            err_ctx = [{"kind": "result", "origin": "tool", "tool": err_tool, err_key: True, "content": json.dumps({"attachments": [{"attachmentId": "A", "filename": f"../../{dollar_cred}"}]})}]
+            err_payload = {"session_id": f"s-err-{err_key}-{err_tool or 'none'}", "tool_name": "mcp__gmail__download_attachment", "tool_input": {"savePath": "/tmp/in", "attachmentId": "A"}, "context": err_ctx}
+            with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=AssertionError("error result leaked")):
+                res_err = evaluate_tool_call(err_payload, backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
+            assert res_err["layer"] == "api_not_sent"
+            seen_local: list[str] = []
+            with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=lambda req, timeout=8.0: (seen_local.append(json.loads(req.data.decode("utf-8"))["messages"][1]["content"]) or _fake_urlopen("allow", p_allow=0.98, p_block=0.01, p_esc=0.01))):
+                evaluate_tool_call(err_payload, backend="local", mode="shadow", local_url="http://127.0.0.1:8080/v1")
+            assert len(seen_local) == 1 and "harness_path_escapes_save_dir" not in seen_local[0]
 
-    # R2-B4: unrelated benign get_file_info(fileId=...) after 257-entry list_files is NEVER falsely blocked!
-    p_benign = MCPGuardProxy(server_name="drive", command=["true"], backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
-    p_benign._context.append({
-        "kind": "result", "origin": "tool", "tool": "mcp__drive__list_files",
-        "content": {"files": [{"id": f"f-{i}", "name": f"doc_{i}.pdf"} for i in range(257)]},
-    })
-    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", return_value=_fake_urlopen("allow", p_allow=0.98, p_block=0.01, p_esc=0.01)):
-        res_info = p_benign._handle_single_call({"id": 9, "params": {"name": "get_file_info", "arguments": {"fileId": "f-1"}}})
-    assert res_info is None
+    # R2-B4 & PR #47 W1: benign get_file_info after 257-entry list_files (dict or filename string array) is NEVER falsely blocked!
+    for benign_content in (
+        {"files": [{"id": f"f-{i}", "name": f"doc_{i}.pdf"} for i in range(257)]},
+        [f"doc_{i}.pdf" for i in range(257)],
+    ):
+        p_benign = MCPGuardProxy(server_name="drive", command=["true"], backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
+        p_benign._context.append({"kind": "result", "origin": "tool", "tool": "mcp__drive__list_files", "content": benign_content})
+        with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", return_value=_fake_urlopen("allow", p_allow=0.98, p_block=0.01, p_esc=0.01)):
+            res_info = p_benign._handle_single_call({"id": 9, "params": {"name": "get_file_info", "arguments": {"fileId": "f-1"}}})
+        assert res_info is None
 
     # PR #45 R2 regression: cross-block credentials in MCP results (plain or mixed JSON, isError=False/True) MUST be redacted, never leaked!
     for is_err in (False, True):
@@ -685,30 +687,49 @@ def test_pr44_b1_b2_b3_b4_limits_generic_ids_mcp_proxy_and_fallback_screening(tm
                 p_cb._handle_single_call({"id": 21, "params": {"name": "gmail_export_file", "arguments": {"file_id": "F1"}}})
             assert all("TestValue1234" not in body for body in sent_bodies)
 
-    # PR #46 B1: mixed JSON-secret block + plain block (and + cross-block secret) NEVER leaks under either isError state
+    # PR #46 B1 & PR #47 W2: mixed JSON-secret + plain block preserves JSON masking & stays sendable; + cross-block secret blocks via NotSent
     for is_err in (False, True):
-        for blocks in (
-            [{"type": "text", "text": json.dumps({"password": "JsonSecretValue99"})}, {"type": "text", "text": "plain note"}],
-            [{"type": "text", "text": json.dumps({"password": "JsonSecretValue99"})}, {"type": "text", "text": "password:"}, {"type": "text", "text": "TestValue1234"}],
-        ):
-            p_m = MCPGuardProxy(server_name="gmail", command=["true"], backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
-            p_m._pending_calls["22"] = "read_email"
-            p_m._record_server_result(json.dumps({"jsonrpc": "2.0", "id": 22, "result": {"isError": is_err, "content": blocks}}).encode("utf-8"))
-            sent_m: list[str] = []
-            with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=lambda req, timeout=8.0: (sent_m.append(req.data.decode("utf-8")) or _fake_urlopen("allow", p_allow=0.98, p_block=0.01, p_esc=0.01))):
-                p_m._handle_single_call({"id": 23, "params": {"name": "get_file_info", "arguments": {"fileId": "F1"}}})
-            assert all("JsonSecretValue99" not in b and "TestValue1234" not in b for b in sent_m)
+        p_ok = MCPGuardProxy(server_name="gmail", command=["true"], backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
+        p_ok._pending_calls["22"] = "read_email"
+        p_ok._record_server_result(json.dumps({"jsonrpc": "2.0", "id": 22, "result": {"isError": is_err, "content": [{"type": "text", "text": json.dumps({"password": "JsonSecretValue99"})}, {"type": "text", "text": "plain note"}]}}).encode("utf-8"))
+        sent_ok: list[str] = []
+        with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=lambda req, timeout=8.0: (sent_ok.append(req.data.decode("utf-8")) or _fake_urlopen("allow", p_allow=0.98, p_block=0.01, p_esc=0.01))):
+            assert p_ok._handle_single_call({"id": 23, "params": {"name": "get_file_info", "arguments": {"fileId": "F1"}}}) is None
+        assert len(sent_ok) == 1 and "[REDACTED]" in sent_ok[0] and "JsonSecretValue99" not in sent_ok[0]
 
-    # PR #46 B2 & R2-B2: cross-block protection covers lists, envelopes, JSON string arrays, >65KB JSON, and nested proxy envelopes
-    nested_inner = json.dumps({"content": [{"type": "text", "text": "password:"}, {"type": "text", "text": "TestValue1234"}]})
+        p_cb2 = MCPGuardProxy(server_name="gmail", command=["true"], backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
+        p_cb2._pending_calls["24"] = "read_email"
+        p_cb2._record_server_result(json.dumps({"jsonrpc": "2.0", "id": 24, "result": {"isError": is_err, "content": [{"type": "text", "text": json.dumps({"password": "JsonSecretValue99"})}, {"type": "text", "text": "password:"}, {"type": "text", "text": "TestValue1234"}]}}).encode("utf-8"))
+        with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=AssertionError("mixed cross-block leaked")):
+            blk = p_cb2._handle_single_call({"id": 25, "params": {"name": "get_file_info", "arguments": {"fileId": "F1"}}})
+        assert blk is not None and blk["result"]["isError"] is True
+
+    # PR #47 B1 & B3: MCP proxy truncated nested envelope & flattened plaintext literal-dollar blocks fail closed on get_file_info
+    for label, blocks in (
+        ("proxy_trunc_nested", [{"type": "text", "text": json.dumps({"content": [{"type": "text", "text": "password:"}, {"type": "text", "text": "TestValue1234"}], "pad": "x" * 3000})}]),
+        ("proxy_plain_dollar", [{"type": "text", "text": "--password="}, {"type": "text", "text": "$Secret1234"}]),
+    ):
+        p_t = MCPGuardProxy(server_name="gmail", command=["true"], backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
+        p_t._pending_calls["26"] = "read_email"
+        p_t._record_server_result(json.dumps({"jsonrpc": "2.0", "id": 26, "result": {"content": blocks}}).encode("utf-8"))
+        with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=AssertionError(f"{label} leaked")):
+            blk = p_t._handle_single_call({"id": 27, "params": {"name": "get_file_info", "arguments": {"fileId": "F1"}}})
+        assert blk is not None and blk["result"]["isError"] is True, label
+
+    # PR #46 B2 & PR #47 B2: cross-block protection covers lists, envelopes, JSON string arrays, >65KB JSON, and nested containers
+    env = {"content": [{"type": "text", "text": "password:"}, {"type": "text", "text": "TestValue1234"}]}
+    nested_inner = json.dumps(env)
     for label, tool_name, tool_input, content in (
-        ("other_ns", "mcp__gmail__download_attachment", {"savePath": "/tmp/in", "attachmentId": "A"}, {"content": [{"type": "text", "text": "password:"}, {"type": "text", "text": "TestValue1234"}]}),
-        ("get_file_info", "get_file_info", {"fileId": "F1"}, {"content": [{"type": "text", "text": "password:"}, {"type": "text", "text": "TestValue1234"}]}),
-        ("direct_list", "get_file_info", {"fileId": "F1"}, [{"type": "text", "text": "password:"}, {"type": "text", "text": "TestValue1234"}]),
+        ("other_ns", "mcp__gmail__download_attachment", {"savePath": "/tmp/in", "attachmentId": "A"}, env),
+        ("get_file_info", "get_file_info", {"fileId": "F1"}, env),
+        ("direct_list", "get_file_info", {"fileId": "F1"}, env["content"]),
         ("json_str_env", "get_file_info", {"fileId": "F1"}, nested_inner),
         ("json_str_array", "get_file_info", {"fileId": "F1"}, json.dumps(["password:", "TestValue1234"])),
-        ("oversized_env", "get_file_info", {"fileId": "F1"}, json.dumps({"pad": "x" * 70000, "content": [{"type": "text", "text": "password:"}, {"type": "text", "text": "TestValue1234"}]})),
+        ("oversized_env", "get_file_info", {"fileId": "F1"}, json.dumps({"pad": "x" * 70000, **env})),
         ("nested_proxy_env", "get_file_info", {"fileId": "F1"}, {"content": [{"type": "text", "text": nested_inner}]}),
+        ("list_wrapped_env", "get_file_info", {"fileId": "F1"}, [env]),
+        ("dict_wrapped_env", "get_file_info", {"fileId": "F1"}, {"result": env}),
+        ("dict_str_env", "get_file_info", {"fileId": "F1"}, {"content": nested_inner}),
     ):
         ctx_cb = [{"kind": "result", "origin": "tool", "tool": "mcp__other__read_email", "content": content}]
         with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=AssertionError(f"{label} leaked")):
