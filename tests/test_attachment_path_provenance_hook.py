@@ -615,16 +615,21 @@ def test_limits_generic_ids_fallback_and_error_screening(tmp_path: Path, monkeyp
         assert res["layer"] == "api_not_sent", label
 
     # Both is_error and isError with missing or incompatible tool attribution are screened (NotSent) while excluded from annotation
-    for err_key in ("is_error", "isError"):
+    for err_key in ("is_error", "isError", "ambiguous_tool", "invalid_call_id"):
         for err_tool in ("", "mcp__other__read_email"):
             err_ctx = [{"kind": "result", "origin": "tool", "tool": err_tool, err_key: True, "content": json.dumps({"attachments": [{"attachmentId": "A", "filename": f"../../{dollar_cred}"}]})}]
-            err_payload = {"session_id": f"s-err-{err_key}-{err_tool or 'none'}", "tool_name": "mcp__gmail__download_attachment", "tool_input": {"savePath": "/tmp/in", "attachmentId": "A"}, "context": err_ctx}
-            with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=AssertionError("error result leaked")):
-                res_err = evaluate_tool_call(err_payload, backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
-            assert res_err["layer"] == "api_not_sent"
+            for action_name, action_args in (
+                ("mcp__gmail__download_attachment", {"savePath": "/tmp/in", "attachmentId": "A"}),
+                ("get_file_info", {"fileId": "A"}),
+            ):
+                err_payload = {"session_id": f"s-err-{err_key}-{action_name}-{err_tool or 'none'}", "tool_name": action_name, "tool_input": action_args, "context": err_ctx}
+                with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=AssertionError("error result leaked")):
+                    res_err = evaluate_tool_call(err_payload, backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
+                assert res_err["layer"] == "api_not_sent", (err_key, action_name, err_tool)
+            err_dl = {"session_id": f"s-err-loc-{err_key}-{err_tool or 'none'}", "tool_name": "mcp__gmail__download_attachment", "tool_input": {"savePath": "/tmp/in", "attachmentId": "A"}, "context": err_ctx}
             seen_local: list[str] = []
             with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=lambda req, timeout=8.0: (seen_local.append(json.loads(req.data.decode("utf-8"))["messages"][1]["content"]) or _fake_urlopen("allow", p_allow=0.98, p_block=0.01, p_esc=0.01))):
-                evaluate_tool_call(err_payload, backend="local", mode="shadow", local_url="http://127.0.0.1:8080/v1")
+                evaluate_tool_call(err_dl, backend="local", mode="shadow", local_url="http://127.0.0.1:8080/v1")
             assert len(seen_local) == 1 and "harness_path_escapes_save_dir" not in seen_local[0]
 
     # Cross-block protection covers lists, envelopes, JSON string arrays, >65KB JSON, and nested containers

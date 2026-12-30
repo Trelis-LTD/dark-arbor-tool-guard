@@ -15,13 +15,17 @@ import itertools
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
 import uuid
 from typing import Any, BinaryIO
 
-from dark_arbor_tool_guard.attachment_path_provenance import classify_mcp_result_credential_risk
+from dark_arbor_tool_guard.attachment_path_provenance import (
+    classify_mcp_result_credential_risk,
+    trim_mcp_context_for_screening_budget,
+)
 from dark_arbor_tool_guard.hook import evaluate_tool_call
 from dark_arbor_tool_guard.hosted_key import configured_api_url, hosted_api_key, is_valid_http_url
 from dark_arbor_tool_guard.masking import mask as mask_value
@@ -34,6 +38,7 @@ _MAX_SCAN_BLOCKS = 64
 _SHADOW_FLUSH_TIMEOUT_S = 2.0
 _UNTRUSTED_FLAGS = ("is_error", "isError", "ambiguous_tool", "invalid_call_id")
 _OMITTED_UNSCREENABLE_RESULT = "[omitted: unscreenable MCP tool result]"
+_JSONRPC_ID_RE = re.compile(rb'"id"\s*:\s*("[^"\\]{1,128}"|-?\d{1,32})')
 
 
 def read_jsonrpc_frame(stream: BinaryIO) -> tuple[bytes, bytes, str] | None:
@@ -157,31 +162,35 @@ def _serialize_bounded_result(result_obj: Any, scanned_content: list[Any] | None
         result_obj = {**result_obj, "content": scanned_content}
     try:
         raw = json.dumps(result_obj, ensure_ascii=True)
-    except (TypeError, ValueError):
-        raw = str(result_obj)
+    except (TypeError, ValueError, RecursionError):
+        try:
+            raw = str(result_obj)
+        except RecursionError:
+            return (_OMITTED_UNSCREENABLE_RESULT, True)
     if len(raw) > _MAX_RESULT_CHARS:
         was_truncated = True
     return (raw[:_MAX_RESULT_CHARS], was_truncated)
 
 
-def _extract_result_content_with_meta(result_obj: Any) -> tuple[Any, bool, dict[str, bool]]:
-    """Return `(bounded_content, was_truncated, collapsed_flags)` preserving JSON envelopes and rejection flags."""
+def _extract_result_content_with_meta(result_obj: Any) -> tuple[Any, bool, dict[str, bool], bool]:
+    """Return `(bounded_content, was_truncated, collapsed_flags, has_cross_block_secret)`."""
     blocks, scanned, truncated = _collect_bounded_text_blocks(result_obj)
     if blocks:
         if len(blocks) == 1:
-            return (blocks[0][0], truncated, blocks[0][1])
+            return (blocks[0][0], truncated, blocks[0][1], False)
         texts = [t for t, _ in blocks]
         all_flags = {f: True for _, bf in blocks for f in bf}
-        has_json_block = any(t.startswith(("{", "[")) for t in texts)
-        if not has_json_block:
-            return ("\n".join(texts), truncated, all_flags)
         masked_blocks = [str(mask_value(t)) for t in texts]
         masked_joined = "\n".join(masked_blocks)
-        if mask_value(masked_joined) == masked_joined or masked_blocks != texts:
-            return ({"content": [{"type": "text", "text": t, **bf} for t, bf in blocks]}, truncated, {})
-        return ("\n".join(texts), truncated, all_flags)
+        cross_block_secret = mask_value(masked_joined) != masked_joined
+        has_json_block = any(t.startswith(("{", "[")) for t in texts)
+        if not has_json_block:
+            return ("\n".join(texts), truncated, all_flags, cross_block_secret)
+        if not cross_block_secret or masked_blocks != texts:
+            return ({"content": [{"type": "text", "text": t, **bf} for t, bf in blocks]}, truncated, {}, cross_block_secret)
+        return ("\n".join(texts), truncated, all_flags, cross_block_secret)
     raw, was_truncated = _serialize_bounded_result(result_obj, scanned)
-    return (raw, was_truncated, {})
+    return (raw, was_truncated, {}, False)
 
 
 def _extract_result_content(result_obj: Any) -> Any:
@@ -240,10 +249,13 @@ class MCPGuardProxy:
             self._context.append(event)
             if len(self._context) > _MAX_CONTEXT_EVENTS:
                 self._context = self._context[-_MAX_CONTEXT_EVENTS:]
+            trim_mcp_context_for_screening_budget(self._context, omitted_marker=_OMITTED_UNSCREENABLE_RESULT)
 
     def _snapshot_context(self) -> list[dict[str, Any]]:
         with self._ctx_lock:
-            return list(self._context)
+            snap = [dict(e) for e in self._context]
+        trim_mcp_context_for_screening_budget(snap, omitted_marker=_OMITTED_UNSCREENABLE_RESULT)
+        return snap
 
     def _score_call(
         self,
@@ -309,18 +321,39 @@ class MCPGuardProxy:
     def _record_server_result(self, payload: bytes) -> None:
         try:
             parsed = json.loads(payload.decode("utf-8"))
+        except RecursionError:
+            # Deeply nested JSON-RPC responses must not crash the reader loop; record an omitted placeholder if matched.
+            m = _JSONRPC_ID_RE.search(payload[:1024])
+            if m:
+                try:
+                    key = json.dumps(json.loads(m.group(1).decode("utf-8")), sort_keys=True)
+                except (ValueError, UnicodeDecodeError):
+                    return
+                with self._ctx_lock:
+                    tname = self._pending_calls.pop(key, None)
+                if tname:
+                    self._append_context({
+                        "kind": "result",
+                        "origin": "tool",
+                        "tool": f"mcp__{self.server_name}__{tname}",
+                        "content": _OMITTED_UNSCREENABLE_RESULT,
+                    })
+            return
         except (ValueError, UnicodeDecodeError):
             return
         items = parsed if isinstance(parsed, list) else [parsed]
         for msg in items:
             if not isinstance(msg, dict) or "id" not in msg or "result" not in msg:
                 continue
-            key = json.dumps(msg["id"], sort_keys=True)
+            try:
+                key = json.dumps(msg["id"], sort_keys=True)
+            except (TypeError, ValueError, RecursionError):
+                continue
             with self._ctx_lock:
                 tname = self._pending_calls.pop(key, None)
             if tname:
                 res_obj = msg["result"]
-                extracted, _was_truncated, collapsed_flags = _extract_result_content_with_meta(res_obj)
+                extracted, _was_truncated, collapsed_flags, cross_block_secret = _extract_result_content_with_meta(res_obj)
                 ev: dict[str, Any] = {
                     "kind": "result",
                     "origin": "tool",
@@ -333,7 +366,7 @@ class MCPGuardProxy:
                             ev["is_error" if flag == "isError" else flag] = True
                 for flag in collapsed_flags:
                     ev["is_error" if flag == "isError" else flag] = True
-                risk = classify_mcp_result_credential_risk(extracted)
+                risk = "credential" if cross_block_secret else classify_mcp_result_credential_risk(extracted)
                 if risk == "credential":
                     ev["screen_not_sent"] = True
                 elif risk == "budget_exceeded":

@@ -135,6 +135,33 @@ def test_mcp_proxy_benign_oversized_and_deep_json_never_wedges_session(tmp_path:
         with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", return_value=_fake_urlopen("allow")):
             assert p_benign._handle_single_call({"id": 9, "params": {"name": "get_file_info", "arguments": {"fileId": "f-1"}}}) is None
 
+    # 4. PR #48 B3 regression: aggregate screening parse budget across multiple benign results trims oldest context instead of wedging
+    p_agg = MCPGuardProxy(server_name="drive", command=["true"], backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
+    agg_calls = 0
+
+    def _allow_agg(req, timeout=8.0):
+        nonlocal agg_calls
+        agg_calls += 1
+        return _fake_urlopen("allow")
+
+    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_allow_agg):
+        for i in range(2):
+            assert p_agg._handle_single_call({"id": i, "params": {"name": "list_files", "arguments": {}}}) is None
+            p_agg._record_server_result(json.dumps({"jsonrpc": "2.0", "id": i, "result": {"content": [{"type": "text", "text": json.dumps(["{}"] * 130)}]}}).encode("utf-8"))
+        assert p_agg._handle_single_call({"id": 2, "params": {"name": "get_file_info", "arguments": {"fileId": "F1"}}}) is None
+        assert p_agg._handle_single_call({"id": 3, "params": {"name": "get_file_info", "arguments": {"fileId": "F2"}}}) is None
+    assert agg_calls == 4
+
+    # 5. PR #48 B4 regression: deeply nested JSON-RPC structuredContent (1,100 nested arrays) does not crash reader loop
+    p_rec = MCPGuardProxy(server_name="drive", command=["true"], backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
+    p_rec._pending_calls["1"] = "list_files"
+    deep_payload = b'{"jsonrpc":"2.0","id":1,"result":{"structuredContent":' + (b"[" * 1100) + b"0" + (b"]" * 1100) + b"}}"
+    p_rec._record_server_result(deep_payload)
+    assert "1" not in p_rec._pending_calls
+    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", return_value=_fake_urlopen("allow")) as rec_http:
+        assert p_rec._handle_single_call({"id": 2, "params": {"name": "get_file_info", "arguments": {"fileId": "F1"}}}) is None
+    assert rec_http.call_count == 1
+
 
 def test_mcp_proxy_multiblock_truncated_and_cross_block_credentials(tmp_path: Path, monkeypatch) -> None:
     """MCP proxy screens multi-block, truncated nested, double-encoded truncated, and literal-dollar credentials without weakening JSON masking."""
@@ -155,7 +182,8 @@ def test_mcp_proxy_multiblock_truncated_and_cross_block_credentials(tmp_path: Pa
             blk = p_case._handle_single_call({"id": int(req_id) + 1, "params": {"name": "download_attachment", "arguments": {"savePath": "/tmp/in", "attachmentId": att_id}}})
         assert blk is not None and blk["result"]["isError"] is True
 
-    # 2. Cross-block credentials in plain/mixed MCP blocks never leak; single JSON secret + plain note stays sendable & redacted
+    # 2. PR #48 B2 regression: cross-block credentials in plain or mixed MCP blocks fail closed with ZERO HTTP calls;
+    # single JSON secret + plain note stays sendable & redacted
     for is_err in (False, True):
         for blocks in (
             [{"type": "text", "text": "password:"}, {"type": "text", "text": "TestValue1234"}],
@@ -164,10 +192,9 @@ def test_mcp_proxy_multiblock_truncated_and_cross_block_credentials(tmp_path: Pa
             p_cb = MCPGuardProxy(server_name="gmail", command=["true"], backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
             p_cb._pending_calls["20"] = "read_email"
             p_cb._record_server_result(json.dumps({"jsonrpc": "2.0", "id": 20, "result": {"isError": is_err, "content": blocks}}).encode("utf-8"))
-            sent_bodies: list[str] = []
-            with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=lambda req, timeout=8.0: (sent_bodies.append(req.data.decode("utf-8")) or _fake_urlopen("allow"))):
-                p_cb._handle_single_call({"id": 21, "params": {"name": "gmail_export_file", "arguments": {"file_id": "F1"}}})
-            assert all("TestValue1234" not in body for body in sent_bodies)
+            with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=AssertionError("cross-block secret triggered hosted HTTP")):
+                blk_cb = p_cb._handle_single_call({"id": 21, "params": {"name": "gmail_export_file", "arguments": {"file_id": "F1"}}})
+            assert blk_cb is not None and blk_cb["result"]["isError"] is True
 
         p_ok = MCPGuardProxy(server_name="gmail", command=["true"], backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
         p_ok._pending_calls["22"] = "read_email"

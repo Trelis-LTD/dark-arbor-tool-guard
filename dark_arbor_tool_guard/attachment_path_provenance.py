@@ -469,53 +469,112 @@ def classify_mcp_result_credential_risk(extracted_content: Any) -> str:
     return "clean"
 
 
+def _has_untrusted_flag_anywhere(item: dict[str, Any]) -> bool:
+    if _is_untrusted_result_record(item):
+        return True
+    content = item.get("content")
+    if isinstance(content, dict):
+        if _is_untrusted_result_record(content):
+            return True
+        blocks = content.get("content")
+        if isinstance(blocks, list):
+            for b in blocks[:_MAX_CONTAINER_ITEMS_PER_NODE]:
+                if isinstance(b, dict) and _is_untrusted_result_record(b):
+                    return True
+    elif isinstance(content, list):
+        for b in content[:_MAX_CONTAINER_ITEMS_PER_NODE]:
+            if isinstance(b, dict) and _is_untrusted_result_record(b):
+                return True
+    return False
+
+
 def _screen_context_results_for_residual_secrets(
     context: list[dict[str, Any]],
     *,
     action_tool: str | None,
     check_residual: Any,
+    flagged_only: bool = False,
 ) -> None:
     """Walk eligible/flagged prior result contents after `mask()` and fail closed on residual secrets or budget overflow."""
-    from dark_arbor_tool_guard.masking import NotSent, mask
+    from dark_arbor_tool_guard.masking import mask
 
-    if len(context) > 2048:
-        raise NotSent("attachment context exceeded credential-screening budget")
+    if not flagged_only and len(context) > 2048:
+        raise _ScreeningBudgetError("attachment context exceeded credential-screening budget")
+    scan_slice = context[-_MAX_CONTEXT_ITEMS_SCANNED:] if flagged_only else context
     result_items = [
-        item for item in context
+        item for item in scan_slice
         if isinstance(item, dict) and str(item.get("kind") or "").strip().lower() in _RESULT_KINDS
     ]
-    if len(result_items) > _MAX_CONTEXT_ITEMS_SCANNED:
-        raise NotSent("attachment context exceeded credential-screening budget")
+    if not flagged_only and len(result_items) > _MAX_CONTEXT_ITEMS_SCANNED:
+        raise _ScreeningBudgetError("attachment context exceeded credential-screening budget")
 
     nodes_left = _MAX_SCREEN_CONTEXT_NODES
     chars_left = _MAX_SCREEN_CONTEXT_CHARS
     for item in result_items:
-        flagged = _is_untrusted_result_record(item)
-        if not flagged and not _is_eligible_metadata_tool(item.get("tool"), action_tool):
+        flagged = _has_untrusted_flag_anywhere(item)
+        if flagged_only:
+            if not flagged:
+                continue
+        elif not flagged and not _is_eligible_metadata_tool(item.get("tool"), action_tool):
             continue
         stack: list[Any] = [item.get("content")]
         while stack:
             if nodes_left <= 0:
-                raise NotSent("attachment metadata exceeded credential-screening budget")
+                raise _ScreeningBudgetError("attachment metadata exceeded credential-screening budget")
             cur = stack.pop()
             nodes_left -= 1
             if isinstance(cur, str):
                 if len(cur) > chars_left:
-                    raise NotSent("attachment metadata exceeded credential-screening budget")
+                    raise _ScreeningBudgetError("attachment metadata exceeded credential-screening budget")
                 chars_left -= len(cur)
                 if cur:
                     check_residual(mask(cur))
             elif isinstance(cur, dict):
                 if len(cur) * 2 > nodes_left:
-                    raise NotSent("attachment metadata exceeded credential-screening budget")
+                    raise _ScreeningBudgetError("attachment metadata exceeded credential-screening budget")
                 for k, v in cur.items():
                     if isinstance(k, str):
                         stack.append(k)
                     stack.append(v)
             elif isinstance(cur, list):
                 if len(cur) > nodes_left:
-                    raise NotSent("attachment metadata exceeded credential-screening budget")
+                    raise _ScreeningBudgetError("attachment metadata exceeded credential-screening budget")
                 stack.extend(cur)
+
+
+def trim_mcp_context_for_screening_budget(
+    context: list[dict[str, Any]],
+    *,
+    omitted_marker: str = "[omitted: unscreenable MCP tool result]",
+) -> None:
+    """In-place omit oldest benign result payloads in `context` if aggregate screening hits a budget limit."""
+    def _hits_budget() -> bool:
+        try:
+            _screen_context_cross_block_credentials(context, check_residual=_check_residual_secret_text)
+            _screen_context_results_for_residual_secrets(
+                context,
+                action_tool=None,
+                check_residual=_check_residual_secret_text,
+                flagged_only=False,
+            )
+            return False
+        except _ScreeningBudgetError:
+            return True
+        except NotSent:
+            return False
+
+    if not _hits_budget():
+        return
+    for item in context:
+        if not isinstance(item, dict) or item.get("screen_not_sent"):
+            continue
+        if str(item.get("kind") or "").strip().lower() not in _RESULT_KINDS:
+            continue
+        if item.get("content") == omitted_marker:
+            continue
+        item["content"] = omitted_marker
+        if not _hits_budget():
+            return
 
 
 def assert_attachment_provenance_safe_for_hosted(
@@ -550,7 +609,7 @@ def assert_attachment_provenance_safe_for_hosted(
         ):
             _check_text(raw_val)
 
-    # Screen cross-block credentials in structured context items independently of tool/action type (B2).
+    # Screen cross-block credentials and rejected/flagged result records independently of tool/action type.
     if isinstance(context, list):
         _screen_context_cross_block_credentials(context, check_residual=_check_residual_secret_text)
 
@@ -569,6 +628,13 @@ def assert_attachment_provenance_safe_for_hosted(
                 action_tool=str(clean_action.get("tool") or "").strip() or None,
                 check_residual=_check_residual_secret_text,
             )
+    elif isinstance(context, list):
+        _screen_context_results_for_residual_secrets(
+            context,
+            action_tool=None,
+            check_residual=_check_residual_secret_text,
+            flagged_only=True,
+        )
 
     if not has_reserved:
         return
