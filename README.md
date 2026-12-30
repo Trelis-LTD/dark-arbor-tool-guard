@@ -27,6 +27,8 @@ mkdir -p ~/.config/dark-arbor && (umask 077; printf '%s\n' "$TRELIS_API_KEY" > ~
 ```
 The file must be readable only by you. `dark-arbor-tool-guard status` shows why recent checks failed under `recent_errors`.
 
+The hosted model sleeps after about a minute without requests, and the next check takes 1 to 4 minutes to wake it. Each hosted check stops waiting after 8 seconds, so checks fail until the model is awake. If you need every check answered, use the local model below.
+
 ### Option B: local model (`0.8B Q4_K_M`)
 1. Install `llama.cpp` (`brew install llama.cpp` on macOS; on Linux put a [release build](https://github.com/ggml-org/llama.cpp/releases) of `llama-server` on your `PATH`).
 2. Run the installer. It downloads the 510 MiB GGUF from Hugging Face into `~/.cache/dark-arbor/models/`, starts `llama-server` (`-c 8192`) under `launchd` on macOS or a memory-capped `systemd` user service on Linux, and installs hooks for Claude Code and Codex in logging-only mode:
