@@ -26,6 +26,7 @@ from dark_arbor_tool_guard.server import local_url as server_local_url
 
 _MAX_CONTEXT_EVENTS = 16
 _MAX_RESULT_CHARS = 1600
+_MAX_RESULT_BLOCKS = 16
 _SHADOW_FLUSH_TIMEOUT_S = 2.0
 
 
@@ -98,6 +99,32 @@ def _blocked_response(req_id: Any, reason: str) -> dict[str, Any]:
             "isError": True,
         },
     }
+
+
+def _extract_result_content(result_obj: Any) -> Any:
+    """Preserve bounded MCP `content[].text` block boundaries so multi-block JSON stays structured."""
+    if isinstance(result_obj, dict):
+        content = result_obj.get("content")
+        if isinstance(content, list):
+            parts = [
+                str(b.get("text") or "").strip()
+                for b in content
+                if isinstance(b, dict) and b.get("type") == "text"
+            ]
+            non_empty = [p for p in parts if p]
+            if len(non_empty) == 1:
+                return non_empty[0][:_MAX_RESULT_CHARS]
+            if len(non_empty) > 1:
+                blocks: list[dict[str, str]] = []
+                remaining = _MAX_RESULT_CHARS
+                for p in non_empty[:_MAX_RESULT_BLOCKS]:
+                    if remaining <= 0:
+                        break
+                    chunk = p[:remaining]
+                    blocks.append({"type": "text", "text": chunk})
+                    remaining -= len(chunk)
+                return {"content": blocks}
+    return _extract_result_text(result_obj)
 
 
 def _extract_result_text(result_obj: Any) -> str:
@@ -242,12 +269,16 @@ class MCPGuardProxy:
             with self._ctx_lock:
                 tname = self._pending_calls.pop(key, None)
             if tname:
-                self._append_context({
+                res_obj = msg["result"]
+                ev: dict[str, Any] = {
                     "kind": "result",
                     "origin": "tool",
                     "tool": f"mcp__{self.server_name}__{tname}",
-                    "content": _extract_result_text(msg["result"]),
-                })
+                    "content": _extract_result_content(res_obj),
+                }
+                if isinstance(res_obj, dict) and res_obj.get("isError"):
+                    ev["is_error"] = True
+                self._append_context(ev)
 
     def _handle_single_call(
         self,
