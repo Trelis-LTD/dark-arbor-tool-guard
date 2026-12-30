@@ -157,9 +157,7 @@ def _is_attachment_screening_action(action: Any) -> bool:
         return True
     if _is_eligible_metadata_tool(action.get("tool")):
         return False
-    if any(k in args for k in ("attachmentId", "attachment_id", "mediaId", "media_id", "artifactId", "artifact_id")):
-        return True
-    return any(k in args for k in ("fileId", "file_id")) and any(k in args for k in _FILENAME_KEYS)
+    return any(k in args for k in _ATTACHMENT_ID_KEYS)
 
 
 def _is_eligible_metadata_tool(result_tool: Any, action_tool: Any = None) -> bool:

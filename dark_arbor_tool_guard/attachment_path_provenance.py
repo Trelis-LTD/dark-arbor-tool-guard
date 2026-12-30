@@ -289,8 +289,8 @@ def _screen_context_results_for_residual_secrets(
     nodes_left = _MAX_SCREEN_CONTEXT_NODES
     chars_left = _MAX_SCREEN_CONTEXT_CHARS
     for item in result_items:
-        ambiguous = bool(item.get("ambiguous_tool") or item.get("invalid_call_id"))
-        if not ambiguous and not _is_eligible_metadata_tool(item.get("tool"), action_tool):
+        flagged = bool(item.get("ambiguous_tool") or item.get("invalid_call_id") or item.get("is_error"))
+        if not flagged and not _is_eligible_metadata_tool(item.get("tool"), action_tool):
             continue
         stack: list[Any] = [item.get("content")]
         while stack:

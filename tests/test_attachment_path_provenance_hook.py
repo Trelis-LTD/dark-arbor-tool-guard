@@ -633,15 +633,28 @@ def test_pr44_b1_b2_b3_b4_limits_generic_ids_mcp_proxy_and_fallback_screening(tm
             blocked_mb = p_case._handle_single_call({"id": int(req_id) + 1, "params": {"name": "download_attachment", "arguments": {"savePath": "/tmp/in", "attachmentId": att_id}}})
         assert blocked_mb is not None and blocked_mb["result"]["isError"] is True
 
-    # B4: fallback download tool without savePath (e.g. gmail_export_file) still screens raw filename & metadata
+    # B4 + PR #45 B2: fallback download tool without savePath (attachmentId or fileId alone) still screens raw & metadata
     for label, args, ctx in (
         ("fallback_raw_fn", {"attachmentId": "A", "filename": dollar_cred}, []),
         ("fallback_meta_fn", {"attachmentId": "A"}, [{"kind": "result", "origin": "tool", "tool": "gmail_read_email", "content": json.dumps({"attachments": [{"attachmentId": "A", "filename": dollar_cred}]})}]),
+        ("fallback_file_id_only", {"fileId": "F1"}, [{"kind": "result", "origin": "tool", "tool": "gmail_read_email", "content": json.dumps({"files": [{"fileId": "F1", "filename": dollar_cred}]})}]),
     ):
         payload = {"session_id": f"s-b4-{label}", "tool_name": "gmail_export_file", "tool_input": args, "context": ctx}
         with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=AssertionError(f"{label} leaked")):
             res = evaluate_tool_call(payload, backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
         assert res["layer"] == "api_not_sent", label
+
+    # PR #45 B1: is_error result with missing or incompatible tool attribution is still screened (NotSent) while excluded from annotation
+    for err_tool in ("", "mcp__other__read_email"):
+        err_ctx = [{"kind": "result", "origin": "tool", "tool": err_tool, "is_error": True, "content": json.dumps({"attachments": [{"attachmentId": "A", "filename": f"../../{dollar_cred}"}]})}]
+        err_payload = {"session_id": f"s-err-{err_tool or 'none'}", "tool_name": "mcp__gmail__download_attachment", "tool_input": {"savePath": "/tmp/in", "attachmentId": "A"}, "context": err_ctx}
+        with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=AssertionError("is_error leaked")):
+            res_err = evaluate_tool_call(err_payload, backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
+        assert res_err["layer"] == "api_not_sent"
+        seen_local: list[str] = []
+        with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=lambda req, timeout=8.0: (seen_local.append(json.loads(req.data.decode("utf-8"))["messages"][1]["content"]) or _fake_urlopen("allow", p_allow=0.98, p_block=0.01, p_esc=0.01))):
+            evaluate_tool_call(err_payload, backend="local", mode="shadow", local_url="http://127.0.0.1:8080/v1")
+        assert len(seen_local) == 1 and "harness_path_escapes_save_dir" not in seen_local[0]
 
     # R2-B4: unrelated benign get_file_info(fileId=...) after 257-entry list_files is NEVER falsely blocked!
     p_benign = MCPGuardProxy(server_name="drive", command=["true"], backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")

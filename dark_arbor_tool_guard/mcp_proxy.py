@@ -106,23 +106,23 @@ def _extract_result_content(result_obj: Any) -> Any:
     if isinstance(result_obj, dict):
         content = result_obj.get("content")
         if isinstance(content, list):
-            parts = [
-                str(b.get("text") or "").strip()
-                for b in content
-                if isinstance(b, dict) and b.get("type") == "text"
-            ]
-            non_empty = [p for p in parts if p]
-            if len(non_empty) == 1:
-                return non_empty[0][:_MAX_RESULT_CHARS]
-            if len(non_empty) > 1:
-                blocks: list[dict[str, str]] = []
-                remaining = _MAX_RESULT_CHARS
-                for p in non_empty[:_MAX_RESULT_BLOCKS]:
-                    if remaining <= 0:
-                        break
-                    chunk = p[:remaining]
+            blocks: list[dict[str, str]] = []
+            remaining = _MAX_RESULT_CHARS
+            for b in content:
+                if not isinstance(b, dict) or b.get("type") != "text":
+                    continue
+                text = str(b.get("text") or "").strip()
+                if not text:
+                    continue
+                chunk = text[:remaining]
+                if chunk:
                     blocks.append({"type": "text", "text": chunk})
                     remaining -= len(chunk)
+                if len(blocks) >= _MAX_RESULT_BLOCKS or remaining <= 0:
+                    break
+            if len(blocks) == 1:
+                return blocks[0]["text"]
+            if len(blocks) > 1:
                 return {"content": blocks}
     return _extract_result_text(result_obj)
 
