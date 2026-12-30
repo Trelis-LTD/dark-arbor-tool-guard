@@ -272,6 +272,16 @@ def test_cross_message_id_attachment_level_and_gmail_thread_isolation() -> None:
         "content": {"messageId": "msg-1", "attachments": [{"id": "att-other", "attachmentId": "att-1", "filename": "../../.bashrc"}]},
     }]
     assert lookup_attachment_metadata_filename(ctx_att_generic_conflict, attachment_id="att-1", message_id="msg-1") is None
+    # B2: generic `id` conflicts across root attachment, top-level list, and message-with-`files`
+    ctx_root_att_conflict = [{"kind": "result", "origin": "tool", "tool": "list_attachments", "content": {"id": "att-other", "attachmentId": "att-1", "filename": "../../.bashrc"}}]
+    assert lookup_attachment_metadata_filename(ctx_root_att_conflict, attachment_id="att-1") is None
+    ctx_list_att_conflict = [{"kind": "result", "origin": "tool", "tool": "list_attachments", "content": [{"id": "att-other", "attachmentId": "att-1", "filename": "../../.bashrc"}]}]
+    assert lookup_attachment_metadata_filename(ctx_list_att_conflict, attachment_id="att-1") is None
+    ctx_files_msg_conflict = [{"kind": "result", "origin": "tool", "tool": "read_email", "content": {"id": "msg-other", "messageId": "msg-1", "files": [{"attachmentId": "att-1", "filename": "../../.bashrc"}]}}]
+    assert lookup_attachment_metadata_filename(ctx_files_msg_conflict, attachment_id="att-1", message_id="msg-1") is None
+    # Top-level list of attachment dicts using `id` is cleanly supported when consistent
+    ctx_list_att_ok = [{"kind": "result", "origin": "tool", "tool": "list_attachments", "content": [{"id": "att-1", "filename": "../../.bashrc"}]}]
+    assert lookup_attachment_metadata_filename(ctx_list_att_ok, attachment_id="att-1") == "../../.bashrc"
 
 
 def test_mcp_envelope_allowlist_and_contradiction_fail_closed() -> None:

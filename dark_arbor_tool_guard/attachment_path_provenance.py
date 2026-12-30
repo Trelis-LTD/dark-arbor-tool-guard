@@ -52,6 +52,7 @@ from dark_arbor_tool_guard.attachment_path_metadata import (
     _extract_mcp_namespace,
     _is_attachment_download_action,
     _is_attachment_download_tool_name,
+    _is_attachment_screening_action,
     _is_eligible_metadata_tool,
     _normalize_tool_basename,
     _resolve_raw_and_display,
@@ -304,11 +305,7 @@ def assert_attachment_provenance_safe_for_hosted(
 
     # Screen all raw download-action filename/savePath aliases and ALL applicable metadata candidates
     # independently of annotation eligibility, display budgets, transcript flags, or ID conflicts.
-    is_dl_tool = isinstance(action, dict) and isinstance(action.get("arguments"), dict) and (
-        _is_attachment_download_action(action)
-        or _is_attachment_download_tool_name(action.get("tool"))
-    )
-    if is_dl_tool:
+    if _is_attachment_screening_action(action):
         clean_action = _sanitize_reserved_args(action)
         clean_args = clean_action["arguments"]
         for key in (*_SAVE_DIR_KEYS, *_FILENAME_KEYS):
@@ -339,14 +336,26 @@ def assert_attachment_provenance_safe_for_hosted(
                     msg_ids_list.append(s)
             eff_msg_ids = None if (msg_id_invalid or not msg_ids_list) else set(msg_ids_list)
             if eff_att_ids is None or eff_att_ids:
+                scan_incomplete = [False]
+                unparsed_texts: list[str] = []
                 for cand in _collect_applicable_metadata_filenames(
                     context,
                     attachment_ids=eff_att_ids,
                     message_ids=eff_msg_ids,
                     action_tool=str(clean_action.get("tool") or "").strip() or None,
                     strict_eligibility=False,
+                    scan_incomplete=scan_incomplete,
+                    unparsed_texts=unparsed_texts,
                 ):
                     _check_text(cand)
+                for raw_txt in unparsed_texts:
+                    # Only fail closed on unparsed context text when obfuscated/literal-$ secrets evade standard mask().
+                    if "$" in raw_txt:
+                        norm = _neutralize_literal_dollars(raw_txt)
+                        if norm != raw_txt and mask(norm) != norm and mask(raw_txt) == raw_txt:
+                            raise NotSent("attachment metadata text may contain a literal credential")
+                if scan_incomplete[0]:
+                    raise NotSent("attachment metadata exceeded credential-screening budget")
 
     if not has_reserved:
         return

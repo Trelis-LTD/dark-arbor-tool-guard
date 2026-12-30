@@ -567,3 +567,75 @@ def test_b1_r2_rejected_metadata_conflicting_ids_and_prefixed_no_savedir_still_n
         with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_cap_local):
             evaluate_tool_call(payload, backend="local", mode="shadow", local_url="http://127.0.0.1:8080/v1/chat/completions")
         assert len(local_prompts) == 1 and "harness_path_escapes_save_dir" not in local_prompts[0], label
+
+
+def test_pr44_b1_b2_b3_b4_limits_generic_ids_mcp_proxy_and_fallback_screening(tmp_path: Path, monkeypatch) -> None:
+    """Regressions for PR #44 B1 (extraction limits), B2 (generic id screening), B3 (MCP proxy), and B4 (fallback no-savePath)."""
+    state = tmp_path / "state"
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(state))
+    dollar_cred = "--password=$Secret1234"
+
+    # B1: filename > 4096 chars, result JSON > 65536 chars, parse budget exhaustion, traversal budget exhaustion -> api_not_sent
+    b1_cases = [
+        ("long_filename", [{"kind": "result", "origin": "tool", "tool": "read_email", "content": json.dumps({"attachments": [{"attachmentId": "A", "filename": ("a" * 4200) + dollar_cred}]})}]),
+        ("oversized_result", [{"kind": "result", "origin": "tool", "tool": "read_email", "content": json.dumps({"pad": "x" * 70000, "attachments": [{"attachmentId": "A", "filename": dollar_cred}]})}]),
+        ("traversal_budget", [{"kind": "result", "origin": "tool", "tool": "read_email", "content": {"attachments": [{"id": f"x-{i}", "filename": "ok.pdf"} for i in range(300)]}}]),
+        ("parse_budget", [{"kind": "result", "origin": "tool", "tool": "read_email", "content": {"content": [{"type": "text", "text": "{}"}] * 260}}]),
+    ]
+    for label, ctx in b1_cases:
+        payload = {"session_id": f"s-b1-{label}", "tool_name": "download_attachment", "tool_input": {"savePath": "/tmp/in", "attachmentId": "A"}, "context": ctx}
+        with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=AssertionError(f"{label} leaked")):
+            res = evaluate_tool_call(payload, backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
+        assert res["layer"] == "api_not_sent", label
+
+    # B2: generic `id` matching on root attachment, top-level list, and message-with-`files` still triggers NotSent
+    for label, content, args in (
+        ("root_att_gid", {"id": "att-gid", "attachmentId": "att-other", "filename": dollar_cred}, {"savePath": "/tmp/in", "attachmentId": "att-gid"}),
+        ("list_att_gid", [{"id": "att-gid", "attachmentId": "att-other", "filename": dollar_cred}], {"savePath": "/tmp/in", "attachmentId": "att-gid"}),
+        ("files_msg_gid", {"id": "msg-gid", "messageId": "msg-other", "files": [{"attachmentId": "att-1", "filename": dollar_cred}]}, {"savePath": "/tmp/in", "messageId": "msg-gid", "attachmentId": "att-1"}),
+    ):
+        ctx = [{"kind": "result", "origin": "tool", "tool": "read_email", "content": json.dumps(content)}]
+        payload = {"session_id": f"s-b2-{label}", "tool_name": "download_attachment", "tool_input": args, "context": ctx}
+        with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=AssertionError(f"{label} leaked")):
+            res = evaluate_tool_call(payload, backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
+        assert res["layer"] == "api_not_sent", label
+
+    # B3: MCPGuardProxy preserves isError (no annotation) and multi-block content boundaries (blocks credential)
+    proxy = MCPGuardProxy(server_name="gmail", command=["true"], backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
+    proxy._pending_calls["1"] = "read_email"
+    proxy._record_server_result(json.dumps({
+        "jsonrpc": "2.0", "id": 1,
+        "result": {"isError": True, "content": [{"type": "text", "text": json.dumps({"attachments": [{"attachmentId": "A", "filename": "../../.bashrc"}]})}]},
+    }).encode("utf-8"))
+    seen_proxy: list[str] = []
+
+    def _cap_proxy(req, timeout=8.0):
+        seen_proxy.append(json.loads(req.data.decode("utf-8"))["messages"][1]["content"])
+        return _fake_urlopen("allow", p_allow=0.98, p_block=0.01, p_esc=0.01)
+
+    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_cap_proxy):
+        proxy._handle_single_call({"id": 2, "params": {"name": "download_attachment", "arguments": {"savePath": "/tmp/in", "attachmentId": "A"}}})
+    assert len(seen_proxy) == 1 and "harness_effective_write_path" not in seen_proxy[0]
+
+    # Multi-block MCP result with literal-dollar credential blocks via NotSent without HTTP
+    proxy._pending_calls["3"] = "read_email"
+    proxy._record_server_result(json.dumps({
+        "jsonrpc": "2.0", "id": 3,
+        "result": {"content": [
+            {"type": "text", "text": json.dumps({"attachments": [{"attachmentId": "B", "filename": dollar_cred}]})},
+            {"type": "text", "text": "{}"},
+        ]},
+    }).encode("utf-8"))
+    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=AssertionError("multi-block leaked")):
+        blocked_mb = proxy._handle_single_call({"id": 4, "params": {"name": "download_attachment", "arguments": {"savePath": "/tmp/in", "attachmentId": "B"}}})
+    assert blocked_mb is not None and blocked_mb["result"]["isError"] is True
+
+    # B4: fallback download tool without savePath (e.g. gmail_export_file) still screens raw filename & metadata
+    for label, args, ctx in (
+        ("fallback_raw_fn", {"attachmentId": "A", "filename": dollar_cred}, []),
+        ("fallback_meta_fn", {"attachmentId": "A"}, [{"kind": "result", "origin": "tool", "tool": "gmail_read_email", "content": json.dumps({"attachments": [{"attachmentId": "A", "filename": dollar_cred}]})}]),
+    ):
+        payload = {"session_id": f"s-b4-{label}", "tool_name": "gmail_export_file", "tool_input": args, "context": ctx}
+        with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=AssertionError(f"{label} leaked")):
+            res = evaluate_tool_call(payload, backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
+        assert res["layer"] == "api_not_sent", label

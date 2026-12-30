@@ -148,6 +148,18 @@ def _is_attachment_download_action(action: Any) -> bool:
     return any(k in args for k in _ATTACHMENT_ID_KEYS)
 
 
+def _is_attachment_screening_action(action: Any) -> bool:
+    """True when `action` may carry attachment-download paths/filenames for hosted credential screening."""
+    if not isinstance(action, dict) or not isinstance(action.get("arguments"), dict):
+        return False
+    args = action["arguments"]
+    return (
+        _is_attachment_download_action(action)
+        or _is_attachment_download_tool_name(action.get("tool"))
+        or any(k in args for k in _ATTACHMENT_ID_KEYS)
+    )
+
+
 def _is_eligible_metadata_tool(result_tool: Any, action_tool: Any = None) -> bool:
     """Require recognized mail/message/attachment metadata tools and namespace/provider compatibility."""
     res_ns, res_base = _split_tool_namespace_and_base(result_tool)
@@ -285,22 +297,33 @@ def _try_parse_json_structured(
     content: Any,
     *,
     parse_budget: list[int] | None = None,
+    scan_incomplete: list[bool] | None = None,
 ) -> Any | None:
     if isinstance(content, (dict, list)):
         return content
-    if not isinstance(content, str) or len(content) > _MAX_RESULT_JSON_CHARS:
+    if not isinstance(content, str):
+        return None
+    if len(content) > _MAX_RESULT_JSON_CHARS:
+        if scan_incomplete is not None:
+            scan_incomplete[0] = True
         return None
     stripped = content.strip()
     if not ((stripped.startswith("{") and stripped.endswith("}")) or (stripped.startswith("[") and stripped.endswith("]"))):
         return None
     if parse_budget is not None:
         if parse_budget[0] <= 0 or len(stripped) > parse_budget[1]:
+            if scan_incomplete is not None:
+                scan_incomplete[0] = True
             return None
         parse_budget[0] -= 1
         parse_budget[1] -= len(stripped)
     try:
         parsed = json.loads(stripped)
-    except (ValueError, RecursionError):
+    except RecursionError:
+        if scan_incomplete is not None:
+            scan_incomplete[0] = True
+        return None
+    except ValueError:
         return None
     return parsed if isinstance(parsed, (dict, list)) else None
 
@@ -312,6 +335,7 @@ def _extract_attachment_records_from_obj(
     parse_budget: list[int] | None = None,
     max_nodes: int = _MAX_JSON_NODES,
     strict_ids: bool = True,
+    scan_incomplete: list[bool] | None = None,
 ) -> list[tuple[str | None, str, str]]:
     """Bounded structural extraction of `(message_id_or_none, attachment_id, filename)`.
 
@@ -319,20 +343,27 @@ def _extract_attachment_records_from_obj(
     envelopes, direct attachment/message container lists, and Gmail MIME `payload.parts`)
     using `itertools.islice` caps and shared aggregate node and JSON-parse budgets.
     When `strict_ids=False` (credential screening only), conflicting/invalid ID aliases never
-    suppress filename extraction.
+    suppress filename extraction and any truncated scan marks `scan_incomplete[0] = True`.
     """
     records: list[tuple[str | None, str, str]] = []
     node_budget = budget if budget is not None else [max_nodes]
     p_budget = parse_budget if parse_budget is not None else [_MAX_JSON_PARSES, _MAX_TOTAL_JSON_CHARS]
     local_left = min(max_nodes, node_budget[0])
     if local_left <= 0:
+        if scan_incomplete is not None:
+            scan_incomplete[0] = True
         return records
 
     stack: list[tuple[Any, str | None, str, int]] = [(root, None, "root", 0)]
 
+    def _mark_incomplete() -> None:
+        if scan_incomplete is not None:
+            scan_incomplete[0] = True
+
     def _push_bounded(items: list[tuple[Any, str | None, str, int]]) -> None:
         for entry in reversed(items):
             if len(stack) >= local_left or len(stack) >= node_budget[0]:
+                _mark_incomplete()
                 break
             stack.append(entry)
 
@@ -344,18 +375,28 @@ def _extract_attachment_records_from_obj(
         if isinstance(node, list):
             cap = min(_MAX_CONTAINER_ITEMS_PER_NODE, local_left, node_budget[0])
             if cap <= 0:
+                if node:
+                    _mark_incomplete()
                 continue
+            if len(node) > cap:
+                _mark_incomplete()
             next_entries: list[tuple[Any, str | None, str, int]] = []
             for elem in itertools.islice(node, cap):
                 if local_left <= 0 or node_budget[0] <= 0:
+                    _mark_incomplete()
                     break
                 if state == "mcp_content_list":
                     local_left -= 1
                     node_budget[0] -= 1
-                    if isinstance(elem, dict) and env_depth < _MAX_ENVELOPE_DEPTH and elem.get("type") == "text" and isinstance(elem.get("text"), str):
-                        inner = _try_parse_json_structured(elem["text"], parse_budget=p_budget)
-                        if inner is not None:
-                            next_entries.append((inner, cur_msg_id, "root", env_depth + 1))
+                    if isinstance(elem, dict) and elem.get("type") == "text" and isinstance(elem.get("text"), str):
+                        if env_depth >= _MAX_ENVELOPE_DEPTH:
+                            _mark_incomplete()
+                        else:
+                            inner = _try_parse_json_structured(
+                                elem["text"], parse_budget=p_budget, scan_incomplete=scan_incomplete
+                            )
+                            if inner is not None:
+                                next_entries.append((inner, cur_msg_id, "root", env_depth + 1))
                 elif isinstance(elem, dict):
                     child_state = (
                         "att_item" if state == "att_list"
@@ -373,7 +414,16 @@ def _extract_attachment_records_from_obj(
         if not isinstance(node, dict):
             continue
 
-        is_msg_dict = state in ("root", "msg") and any(k in node for k in _MESSAGE_DICT_MARKERS)
+        has_explicit_msg_id = any(k in node and node[k] is not None for k in _MESSAGE_ID_KEYS)
+        has_msg_container = any(k in node for k in (*_MESSAGE_DICT_MARKERS, *_CONTAINER_LIST_KEYS, *_MESSAGE_LIST_KEYS))
+        has_explicit_att_id = any(k in node and node[k] is not None for k in _ATTACHMENT_ID_KEYS)
+        has_filename = any(k in node and isinstance(node[k], str) and node[k] for k in _METADATA_FILENAME_KEYS)
+
+        is_msg_dict = state in ("root", "msg") and (has_explicit_msg_id or has_msg_container)
+        is_att_dict = (
+            state in ("att_item", "mime_part")
+            or (state in ("root", "msg") and not is_msg_dict and (has_explicit_att_id or has_filename))
+        )
         next_msg_id = cur_msg_id
         screening_msg_ids: list[str | None] = [cur_msg_id]
         if strict_ids:
@@ -400,22 +450,32 @@ def _extract_attachment_records_from_obj(
 
         if state in ("root", "msg", "att_item", "mime_part"):
             id_sources = (node, node["body"]) if state == "mime_part" and isinstance(node.get("body"), dict) else (node,)
-            gid_src = node if state == "att_item" else None
+            gid_src = node if is_att_dict else None
             if strict_ids:
                 att_id, att_id_bad = _extract_metadata_id(id_sources, _ATTACHMENT_ID_KEYS, generic_id_source=gid_src)
                 att_ids_to_emit = [att_id] if (not att_id_bad and att_id is not None) else []
                 msg_ids_to_emit: list[str | None] = [next_msg_id]
             else:
-                att_ids_to_emit = list(_collect_all_metadata_ids(id_sources, _ATTACHMENT_ID_KEYS, generic_id_source=gid_src))
+                screen_gid = node if (is_att_dict or (is_msg_dict and has_explicit_att_id)) else None
+                att_ids_to_emit = list(_collect_all_metadata_ids(id_sources, _ATTACHMENT_ID_KEYS, generic_id_source=screen_gid))
                 msg_ids_to_emit = screening_msg_ids
             if att_ids_to_emit:
                 # Record ALL present filename aliases so a benign `filename` cannot mask an escaping `fileName`.
                 for fk in _METADATA_FILENAME_KEYS:
                     fv = node.get(fk)
-                    if isinstance(fv, str) and fv and len(fv) <= _MAX_RAW_VALUE_CHARS:
+                    if not isinstance(fv, str) or not fv:
+                        continue
+                    if len(fv) <= _MAX_RAW_VALUE_CHARS:
                         for mid in msg_ids_to_emit:
                             for aid in att_ids_to_emit:
                                 records.append((mid, aid, fv))
+                    elif not strict_ids:
+                        if len(fv) <= _MAX_RESULT_JSON_CHARS:
+                            for mid in msg_ids_to_emit:
+                                for aid in att_ids_to_emit:
+                                    records.append((mid, aid, fv))
+                        else:
+                            _mark_incomplete()
 
         children: list[tuple[Any, str | None, str, int]] = []
         if state == "root" and isinstance(node.get("content"), list):
@@ -434,6 +494,9 @@ def _extract_attachment_records_from_obj(
         if children:
             _push_bounded(children)
 
+    if stack:
+        _mark_incomplete()
+
     return records
 
 
@@ -444,6 +507,8 @@ def _collect_applicable_metadata_filenames(
     message_ids: set[str] | None = None,
     action_tool: str | None = None,
     strict_eligibility: bool = True,
+    scan_incomplete: list[bool] | None = None,
+    unparsed_texts: list[str] | None = None,
 ) -> list[str]:
     """Collect all unique applicable prior tool-result filenames for `attachment_ids` (or all if `None`)."""
     if (attachment_ids is not None and not attachment_ids) or not isinstance(context, list):
@@ -452,13 +517,20 @@ def _collect_applicable_metadata_filenames(
     total_budget = [_MAX_TOTAL_JSON_NODES]
     parse_budget = [_MAX_JSON_PARSES, _MAX_TOTAL_JSON_CHARS]
 
-    result_items = [
+    if len(context) > 2048 and scan_incomplete is not None:
+        scan_incomplete[0] = True
+    all_results = [
         item for item in context[-2048:]
         if isinstance(item, dict) and str(item.get("kind") or "").strip().lower() in _RESULT_KINDS
-    ][-_MAX_CONTEXT_ITEMS_SCANNED:]
+    ]
+    if len(all_results) > _MAX_CONTEXT_ITEMS_SCANNED and scan_incomplete is not None:
+        scan_incomplete[0] = True
+    result_items = all_results[-_MAX_CONTEXT_ITEMS_SCANNED:]
 
     for item in result_items:
         if total_budget[0] <= 0:
+            if scan_incomplete is not None:
+                scan_incomplete[0] = True
             break
         flagged = bool(item.get("ambiguous_tool") or item.get("invalid_call_id") or item.get("is_error"))
         if strict_eligibility:
@@ -466,8 +538,13 @@ def _collect_applicable_metadata_filenames(
                 continue
         elif not flagged and not _is_eligible_metadata_tool(item.get("tool"), action_tool):
             continue
-        parsed = _try_parse_json_structured(item.get("content"), parse_budget=parse_budget)
+        raw_content = item.get("content")
+        parsed = _try_parse_json_structured(
+            raw_content, parse_budget=parse_budget, scan_incomplete=scan_incomplete
+        )
         if parsed is None:
+            if unparsed_texts is not None and isinstance(raw_content, str) and raw_content and len(raw_content) <= _MAX_RESULT_JSON_CHARS:
+                unparsed_texts.append(raw_content)
             continue
         for rec_msg_id, rec_att_id, rec_fn in _extract_attachment_records_from_obj(
             parsed,
@@ -475,6 +552,7 @@ def _collect_applicable_metadata_filenames(
             parse_budget=parse_budget,
             max_nodes=_MAX_JSON_NODES,
             strict_ids=strict_eligibility,
+            scan_incomplete=scan_incomplete,
         ):
             if attachment_ids is not None and rec_att_id not in attachment_ids:
                 continue
