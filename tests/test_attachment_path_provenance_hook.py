@@ -708,3 +708,27 @@ def test_codex_hosted_hook_benign_oversized_and_257_entry_transcript_calls_allow
                 assert format_harness_response("codex", res).get("hookSpecificOutput", {}).get("permissionDecision") is None, (label, i)
         assert len(sent) == 2 and all(marker not in body for body in sent), label
         assert ctx[0]["content"] == orig_content, label
+
+    # PR #50 B4 regression: Claude native dict tool_use arguments with >65KB string are omitted identically to Codex
+    claude_ctx = [{"kind": "call", "origin": "agent", "tool": "write_file", "content": {"path": "report.txt", "content": "CLAUDE_MARKER_" + ("x" * 70_000)}}]
+    sent_cl: list[str] = []
+    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=lambda req, timeout=8.0: (sent_cl.append(req.data.decode("utf-8")) or _fake_urlopen("allow", p_allow=0.98, p_block=0.01, p_esc=0.01))):
+        res_cl = evaluate_tool_call(
+            {"session_id": "s-claude-70kb", "tool_name": "mcp__drive__get_file_info", "tool_input": {"fileId": "1"}, "context": claude_ctx},
+            backend="api", mode="enforce", harness="claude", api_url="https://guard.example/v1", api_key="tk_live_12345678",
+        )
+    assert res_cl["layer"] == "api" and len(sent_cl) == 1 and "CLAUDE_MARKER_" not in sent_cl[0] and "[omitted: unscreenable context]" in sent_cl[0]
+
+    # PR #50 B2 regression: credentials older than 256 trailing assistant events are STILL screened (api_not_sent, 0 HTTP)
+    trailing = [{"kind": "assistant", "origin": "agent", "content": "ok"}] * 256
+    for label, first_ev in (
+        ("flagged_256", {"kind": "result", "origin": "tool", "tool": "read_email", "content": {"isError": True, "filename": "--password=$Secret1234"}}),
+        ("crossblock_256", {"kind": "result", "origin": "tool", "tool": "read_email", "content": {"content": [{"type": "text", "text": "password:"}, {"type": "text", "text": "TestValue1234"}]}}),
+    ):
+        with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen") as http_256:
+            res_256 = evaluate_tool_call(
+                {"session_id": f"s-{label}", "tool_name": "get_file_info", "tool_input": {"fileId": "A"}, "context": [first_ev, *trailing]},
+                backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678",
+            )
+        assert res_256["layer"] == "api_not_sent", label
+        http_256.assert_not_called()

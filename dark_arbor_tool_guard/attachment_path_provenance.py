@@ -50,8 +50,10 @@ from dark_arbor_tool_guard.attachment_path_metadata import (
     _SAVE_DIR_KEYS,
     _bounded_str,
     _collect_applicable_metadata_filenames,
+    _decode_truncated_json_tail,
     _extract_attachment_records_from_obj,
     _extract_mcp_namespace,
+    _has_untrusted_flag_anywhere,
     _is_attachment_download_action,
     _is_attachment_download_tool_name,
     _is_attachment_screening_action,
@@ -62,6 +64,7 @@ from dark_arbor_tool_guard.attachment_path_metadata import (
     _sanitize_for_display,
     _split_tool_namespace_and_base,
     _try_parse_json_structured,
+    _unwrap_quoted_json_str,
     lookup_attachment_metadata_filename,
     resolve_effective_write_path,
 )
@@ -302,22 +305,6 @@ class _ScreeningBudgetError(NotSent):
     """Internal subclass of `NotSent` raised when credential screening hits size/node/depth budgets."""
 
 
-def _decode_truncated_json_tail(raw: str, start: int) -> str:
-    """Best-effort decode of an unterminated JSON string slice at a truncation boundary."""
-    tail = raw[start:]
-    # Drop a dangling incomplete escape (`\` or `\u...`) at the truncation cut before closing `"`.
-    for trim in range(min(6, len(tail) + 1)):
-        cand = tail[: len(tail) - trim] if trim else tail
-        if cand.endswith("\\"):
-            continue
-        try:
-            decoded, _ = json.decoder.scanstring(cand + '"', 0)
-            return decoded
-        except ValueError:
-            continue
-    return tail
-
-
 def _screen_truncated_json_str(
     raw: str,
     *,
@@ -352,7 +339,7 @@ def _screen_truncated_json_str(
                 if prev_key is not None:
                     by_key.setdefault(prev_key, []).append(val)
                     prev_key = None
-                if val.strip().startswith(("{", "[")):
+                if val.strip().startswith(("{", "[", '"')):
                     if depth >= _MAX_ENVELOPE_DEPTH + 2:
                         raise _ScreeningBudgetError("nested truncated JSON exceeded credential-screening depth")
                     work.append((val, depth + 1))
@@ -362,8 +349,7 @@ def _screen_truncated_json_str(
                 prev_key = None
             i += 1
 
-    groups = [non_key_vals, *by_key.values()]
-    for group in groups:
+    for group in (non_key_vals, *by_key.values()):
         non_empty = [t for t in group if t.strip()]
         if len(non_empty) <= 1:
             continue
@@ -371,8 +357,7 @@ def _screen_truncated_json_str(
         if len(joined) > chars_left[0]:
             raise _ScreeningBudgetError("truncated structured context exceeded credential-screening budget")
         chars_left[0] -= len(joined)
-        masked_blocks = [str(mask(t)) for t in non_empty]
-        joined_masked = "\n".join(masked_blocks)
+        joined_masked = "\n".join(str(mask(t)) for t in non_empty)
         if mask(joined_masked) != joined_masked:
             raise NotSent("truncated structured context may contain a cross-block credential")
         check_residual(joined_masked)
@@ -385,11 +370,13 @@ def _screen_context_cross_block_credentials(context: list[dict[str, Any]], *, ch
     parse_budget = [_MAX_JSON_PARSES, _MAX_TOTAL_JSON_CHARS]
     nodes_left = _MAX_SCREEN_CONTEXT_NODES
     chars_left = [_MAX_SCREEN_CONTEXT_CHARS]
-    for item in context[-_MAX_CONTEXT_ITEMS_SCANNED:]:
+    for item in context:
         if not isinstance(item, dict):
             continue
         if item.get("screen_not_sent"):
             raise NotSent("context item contained an unredacted cross-block or residual credential")
+        if item.get("oversized_unscreened"):
+            raise _ScreeningBudgetError("context item exceeded raw credential-screening size budget")
         work: list[tuple[Any, int]] = [(item.get("content"), 0)]
         while work:
             if nodes_left <= 0:
@@ -397,10 +384,21 @@ def _screen_context_cross_block_credentials(context: list[dict[str, Any]], *, ch
             obj, depth = work.pop()
             nodes_left -= 1
             if isinstance(obj, str):
+                if len(obj) > _MAX_RESULT_JSON_CHARS:
+                    raise _ScreeningBudgetError("context string exceeded credential-screening budget")
                 stripped = obj.strip()
-                if not stripped or not stripped.startswith(("{", "[")):
+                if not stripped:
                     continue
-                if len(stripped) > _MAX_RESULT_JSON_CHARS or parse_budget[0] <= 0 or len(stripped) > parse_budget[1]:
+                if stripped.startswith('"'):
+                    inner = _unwrap_quoted_json_str(stripped, parse_budget, _ScreeningBudgetError)
+                    if inner is not None:
+                        if depth >= _MAX_ENVELOPE_DEPTH + 2:
+                            raise _ScreeningBudgetError("nested structured context exceeded credential-screening depth")
+                        work.append((inner, depth + 1))
+                    continue
+                if not stripped.startswith(("{", "[")):
+                    continue
+                if parse_budget[0] <= 0 or len(stripped) > parse_budget[1]:
                     raise _ScreeningBudgetError("serialized structured context exceeded credential-screening budget")
                 parsed = _try_parse_json_structured(stripped, parse_budget=parse_budget)
                 if parsed is not None:
@@ -408,13 +406,7 @@ def _screen_context_cross_block_credentials(context: list[dict[str, Any]], *, ch
                         raise _ScreeningBudgetError("nested structured context exceeded credential-screening depth")
                     work.append((parsed, depth + 1))
                 else:
-                    _screen_truncated_json_str(
-                        stripped,
-                        check_residual=check_residual,
-                        depth=depth,
-                        chars_left=chars_left,
-                        work=work,
-                    )
+                    _screen_truncated_json_str(stripped, check_residual=check_residual, depth=depth, chars_left=chars_left, work=work)
             elif isinstance(obj, dict):
                 if len(obj) > nodes_left:
                     raise _ScreeningBudgetError("context structure exceeded credential-screening budget")
@@ -429,7 +421,7 @@ def _screen_context_cross_block_credentials(context: list[dict[str, Any]], *, ch
                     if isinstance(b, dict):
                         if b.get("type") in ("text", "input_text") and isinstance(b.get("text"), str) and b["text"].strip():
                             blk_texts.append(b["text"])
-                            if b["text"].strip().startswith(("{", "[")):
+                            if len(b["text"]) > _MAX_RESULT_JSON_CHARS or b["text"].strip().startswith(("{", "[", '"')):
                                 work.append((b["text"], depth))
                         else:
                             work.append((b, depth))
@@ -437,15 +429,14 @@ def _screen_context_cross_block_credentials(context: list[dict[str, Any]], *, ch
                         work.append((b, depth))
                     elif isinstance(b, str) and b.strip():
                         blk_texts.append(b)
-                        if b.strip().startswith(("{", "[")):
+                        if len(b) > _MAX_RESULT_JSON_CHARS or b.strip().startswith(("{", "[", '"')):
                             work.append((b, depth))
                 if len(blk_texts) > 1:
                     joined = "\n".join(blk_texts)
                     if len(joined) > chars_left[0]:
                         raise _ScreeningBudgetError("context text blocks exceeded credential-screening budget")
                     chars_left[0] -= len(joined)
-                    masked_blocks = [str(mask(t)) for t in blk_texts]
-                    joined_masked = "\n".join(masked_blocks)
+                    joined_masked = "\n".join(str(mask(t)) for t in blk_texts)
                     if mask(joined_masked) != joined_masked:
                         raise NotSent("context text blocks may contain a cross-block credential")
                     check_residual(joined_masked)
@@ -469,54 +460,6 @@ def classify_mcp_result_credential_risk(extracted_content: Any) -> str:
     return "clean"
 
 
-_TRUNCATED_FLAG_RE = re.compile(
-    r'"(?:isError|is_error|ambiguous_tool|invalid_call_id)"\s*:\s*(?:true|[1-9]\d*|"[^"]+")'
-)
-
-
-def _has_untrusted_flag_anywhere(
-    item: dict[str, Any],
-    *,
-    parse_budget: list[int],
-    nodes_left: list[int],
-) -> bool:
-    """Bounded recursive detector for the 4 rejection flags across dicts, lists, and serialized JSON strings."""
-    work: list[tuple[Any, int]] = [(item, 0)]
-    while work:
-        if nodes_left[0] <= 0:
-            raise _ScreeningBudgetError("attachment metadata exceeded credential-screening budget")
-        node, depth = work.pop()
-        nodes_left[0] -= 1
-        if isinstance(node, dict):
-            if _is_untrusted_result_record(node):
-                return True
-            if len(node) > nodes_left[0]:
-                raise _ScreeningBudgetError("attachment metadata exceeded credential-screening budget")
-            for v in node.values():
-                if isinstance(v, (dict, list, str)):
-                    work.append((v, depth))
-        elif isinstance(node, list):
-            if len(node) > nodes_left[0]:
-                raise _ScreeningBudgetError("attachment metadata exceeded credential-screening budget")
-            for el in node:
-                if isinstance(el, (dict, list, str)):
-                    work.append((el, depth))
-        elif isinstance(node, str):
-            stripped = node.strip()
-            if not stripped or not stripped.startswith(("{", "[")):
-                continue
-            if len(stripped) > _MAX_RESULT_JSON_CHARS or parse_budget[0] <= 0 or len(stripped) > parse_budget[1]:
-                raise _ScreeningBudgetError("attachment metadata exceeded credential-screening budget")
-            parsed = _try_parse_json_structured(stripped, parse_budget=parse_budget)
-            if parsed is not None:
-                if depth >= _MAX_ENVELOPE_DEPTH + 2:
-                    raise _ScreeningBudgetError("attachment metadata exceeded credential-screening budget")
-                work.append((parsed, depth + 1))
-            elif _TRUNCATED_FLAG_RE.search(stripped):
-                return True
-    return False
-
-
 def _screen_context_results_for_residual_secrets(
     context: list[dict[str, Any]],
     *,
@@ -529,9 +472,8 @@ def _screen_context_results_for_residual_secrets(
 
     if not flagged_only and len(context) > 2048:
         raise _ScreeningBudgetError("attachment context exceeded credential-screening budget")
-    scan_slice = context[-_MAX_CONTEXT_ITEMS_SCANNED:] if flagged_only else context
     result_items = [
-        item for item in scan_slice
+        item for item in context
         if isinstance(item, dict) and str(item.get("kind") or "").strip().lower() in _RESULT_KINDS
     ]
     if not flagged_only and len(result_items) > _MAX_CONTEXT_ITEMS_SCANNED:
@@ -542,7 +484,12 @@ def _screen_context_results_for_residual_secrets(
     nodes_left = _MAX_SCREEN_CONTEXT_NODES
     chars_left = _MAX_SCREEN_CONTEXT_CHARS
     for item in result_items:
-        flagged = _has_untrusted_flag_anywhere(item, parse_budget=parse_budget, nodes_left=flag_nodes_left)
+        flagged = _has_untrusted_flag_anywhere(
+            item,
+            parse_budget=parse_budget,
+            nodes_left=flag_nodes_left,
+            budget_exc=_ScreeningBudgetError,
+        )
         if flagged_only:
             if not flagged:
                 continue
@@ -611,23 +558,24 @@ def trim_mcp_context_for_screening_budget(
         except NotSent:
             return False
 
+    def _omit(item: dict[str, Any]) -> None:
+        item["content"] = omitted_marker
+        item.pop("oversized_unscreened", None)
+
     if not _hits_budget(context):
         return
     # Pass 1: omit any single benign history item that exceeds the screening budget on its own.
     for item in context:
-        if not _can_omit(item):
-            continue
-        if _hits_budget([item]):
-            item["content"] = omitted_marker
+        if _can_omit(item) and _hits_budget([item]):
+            _omit(item)
             if not _hits_budget(context):
                 return
     # Pass 2: omit oldest remaining eligible benign history items until aggregate budget is satisfied.
     for item in context:
-        if not _can_omit(item):
-            continue
-        item["content"] = omitted_marker
-        if not _hits_budget(context):
-            return
+        if _can_omit(item):
+            _omit(item)
+            if not _hits_budget(context):
+                return
 
 
 def assert_attachment_provenance_safe_for_hosted(

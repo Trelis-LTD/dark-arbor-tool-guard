@@ -93,25 +93,25 @@ def test_mcp_proxy_benign_oversized_and_deep_json_never_wedges_session(tmp_path:
     """R2-B2 regression: benign >65KB list_files, 257-entry lists, and pathological nested JSON do not wedge subsequent MCP calls."""
     monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path / "state"))
 
-    # 1. Benign >65KB list_files (1,800 ordinary file records) does not wedge subsequent MCP calls
-    big_list = json.dumps({"files": [{"id": f"f{i}", "name": f"file_{i}.txt"} for i in range(1800)]})
+    # 1. Benign >65KB list_files (1,800 ordinary file records) & >65KB marker result do not wedge or transmit omitted marker
+    big_list = json.dumps({"files": [{"id": f"f{i}", "name": f"BIG_MARKER_{i}.txt"} for i in range(1800)]})
     assert len(big_list) > 65_536
     p_big = MCPGuardProxy(server_name="drive", command=["true"], backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
     p_big._pending_calls["1"] = "list_files"
     p_big._record_server_result(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": big_list}]}}).encode("utf-8"))
     assert not p_big._snapshot_context()[0].get("screen_not_sent")
 
-    calls_seen = 0
+    big_bodies: list[str] = []
 
     def _allow_http(req, timeout=8.0):
-        nonlocal calls_seen
-        calls_seen += 1
+        big_bodies.append(req.data.decode("utf-8"))
         return _fake_urlopen("allow")
 
     with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_allow_http):
         assert p_big._handle_single_call({"id": 2, "params": {"name": "get_file_info", "arguments": {"fileId": "f0"}}}) is None
         assert p_big._handle_single_call({"id": 3, "params": {"name": "get_file_info", "arguments": {"fileId": "f1"}}}) is None
-    assert calls_seen == 2 and len(p_big._snapshot_context()) == 3
+    assert len(big_bodies) == 2 and len(p_big._snapshot_context()) == 3
+    assert all("BIG_MARKER_" not in b and "[omitted: unscreenable context]" in b for b in big_bodies)
 
     # 2. Pathological 6-level nested JSON-in-JSON exceeding screening depth is safely omitted (0 leaked bytes, no wedging)
     nested = '{"secret_hint": "nested_leaf"}'
@@ -152,11 +152,12 @@ def test_mcp_proxy_benign_oversized_and_deep_json_never_wedges_session(tmp_path:
         assert p_agg._handle_single_call({"id": 3, "params": {"name": "get_file_info", "arguments": {"fileId": "F2"}}}) is None
     assert agg_calls == 4
 
-    # 4b. PR #49 B1 regression: benign over-budget prior CALL arguments (257-parse JSON, 70KB JSON, and aggregate 130+130 calls)
+    # 4b. Benign over-budget prior CALL arguments (257-parse JSON, 70KB JSON, native 70KB dict, and aggregate 130+130 calls)
     # do not wedge subsequent MCP calls, never mutate raw args, and never transmit omitted history content
     for label, call_args, marker_token in (
         ("call_257_parses", {"filter": json.dumps(["{}"] * 257), "tag": "OMIT_MARKER_257"}, "OMIT_MARKER_257"),
         ("call_70kb_json", {"filter": json.dumps({"marker": "OMIT_MARKER_70K", "pad": "x" * 70_000})}, "OMIT_MARKER_70K"),
+        ("call_native_70kb", {"path": "report.txt", "content": "OMIT_NATIVE_70K_" + ("x" * 70_000)}, "OMIT_NATIVE_70K_"),
     ):
         raw_snapshot = dict(call_args)
         p_call = MCPGuardProxy(server_name="drive", command=["true"], backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
@@ -184,12 +185,26 @@ def test_mcp_proxy_benign_oversized_and_deep_json_never_wedges_session(tmp_path:
         assert p_agg_call._handle_single_call({"id": 3, "params": {"name": "get_file_info", "arguments": {"fileId": "F2"}}}) is None
     assert len(agg_call_bodies) == 4 and "SEQ_0" not in agg_call_bodies[2] and "SEQ_0" not in agg_call_bodies[3]
 
-    # 5. Deeply nested JSON-RPC structuredContent (1,100 nested arrays): leading id, trailing id, and nested data id before top-level id
+    # 4c. PR #50 B3 regression: proxy retains attachment metadata in stored context across aggregate-budget history
+    p_meta = MCPGuardProxy(server_name="gmail", command=["true"], backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
+    p_meta._pending_calls["1"] = "read_email"
+    p_meta._record_server_result(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": json.dumps({"attachmentId": "A", "filename": "../x"})}]}}).encode("utf-8"))
+    for i in (2, 3):
+        p_meta._pending_calls[str(i)] = "list_files"
+        p_meta._record_server_result(json.dumps({"jsonrpc": "2.0", "id": i, "result": {"content": [{"type": "text", "text": json.dumps(["{}"] * 130)}]}}).encode("utf-8"))
+    assert lookup_attachment_metadata_filename(p_meta._snapshot_context(), attachment_id="A") == "../x"
+    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", return_value=_fake_urlopen("allow")) as meta_http:
+        assert p_meta._handle_single_call({"id": 4, "params": {"name": "get_file_info", "arguments": {"fileId": "F1"}}}) is None
+    assert meta_http.call_count == 1
+    assert lookup_attachment_metadata_filename(p_meta._snapshot_context(), attachment_id="A") == "../x"
+
+    # 5. Deeply nested JSON-RPC structuredContent (1,100 nested arrays): leading, trailing, nested data id, and escaped \u0069d key
     deep_arr = (b"[" * 1100) + b"0" + (b"]" * 1100)
     for label, deep_payload in (
         ("id_before", b'{"jsonrpc":"2.0","id":1,"result":{"structuredContent":' + deep_arr + b"}}"),
         ("id_after", b'{"jsonrpc":"2.0","result":{"structuredContent":' + deep_arr + b'},"id":1}'),
         ("nested_id_first", b'{"jsonrpc":"2.0","result":{"data":{"id":2},"structuredContent":' + deep_arr + b'},"id":1}'),
+        ("escaped_id_key", b'{"jsonrpc":"2.0","result":{"data":{"id":2},"structuredContent":' + deep_arr + b'},"\\u0069d":1}'),
     ):
         p_rec = MCPGuardProxy(server_name="drive", command=["true"], backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
         p_rec._pending_calls["1"] = "list_files"
@@ -251,17 +266,19 @@ def test_mcp_proxy_multiblock_truncated_and_cross_block_credentials(tmp_path: Pa
             blk = p_cb2._handle_single_call({"id": 25, "params": {"name": "get_file_info", "arguments": {"fileId": "F1"}}})
         assert blk is not None and blk["result"]["isError"] is True
 
-    # 3. Truncated nested envelope (3KB, 70KB, and double-encoded) & flattened plaintext literal-dollar fail closed on get_file_info
+    # 3. Truncated nested envelope (3KB, 70KB, object-wrapped, top-level double-encoded) & plaintext literal-dollar fail closed (0 HTTP)
     env = {"content": [{"type": "text", "text": "password:"}, {"type": "text", "text": "TestValue1234"}]}
     for label, blocks in (
         ("trunc_3kb", [{"type": "text", "text": json.dumps({**env, "pad": "x" * 3000})}]),
         ("trunc_70kb", [{"type": "text", "text": json.dumps({**env, "pad": "x" * 70000})}]),
-        ("trunc_double_encoded", [{"type": "text", "text": json.dumps({"outer": json.dumps({**env, "pad": "x" * 3000})})}]),
+        ("trunc_double_encoded_obj", [{"type": "text", "text": json.dumps({"outer": json.dumps({**env, "pad": "x" * 3000})})}]),
+        ("trunc_double_encoded_str", [{"type": "text", "text": json.dumps(json.dumps({**env, "pad": "x" * 3000}))}]),
         ("plain_dollar", [{"type": "text", "text": "--password="}, {"type": "text", "text": "$Secret1234"}]),
     ):
         p_t = MCPGuardProxy(server_name="gmail", command=["true"], backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
         p_t._pending_calls["26"] = "read_email"
         p_t._record_server_result(json.dumps({"jsonrpc": "2.0", "id": 26, "result": {"content": blocks}}).encode("utf-8"))
-        with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=AssertionError(f"{label} leaked")):
+        with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen") as t_http:
             blk = p_t._handle_single_call({"id": 27, "params": {"name": "get_file_info", "arguments": {"fileId": "F1"}}})
+        t_http.assert_not_called()
         assert blk is not None and blk["result"]["isError"] is True, label

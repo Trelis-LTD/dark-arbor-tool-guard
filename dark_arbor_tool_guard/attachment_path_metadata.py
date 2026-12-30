@@ -513,3 +513,93 @@ def lookup_attachment_metadata_filename(
         if ".." in cand.replace("\\", "/").split("/") or cand.startswith(("/", "\\")) or _WIN_DRIVE_RE.match(cand):
             return cand
     return None
+
+
+_TRUNCATED_FLAG_RE = re.compile(
+    r'"(?:isError|is_error|ambiguous_tool|invalid_call_id)"\s*:\s*(?:true|[1-9]\d*|"[^"]+")'
+)
+
+
+def _decode_truncated_json_tail(raw: str, start: int) -> str:
+    """Best-effort decode of an unterminated JSON string slice at a truncation boundary."""
+    tail = raw[start:]
+    for trim in range(min(6, len(tail) + 1)):
+        cand = tail[: len(tail) - trim] if trim else tail
+        if cand.endswith("\\"):
+            continue
+        try:
+            decoded, _ = json.decoder.scanstring(cand + '"', 0)
+            return decoded
+        except ValueError:
+            continue
+    return tail
+
+
+def _unwrap_quoted_json_str(stripped: str, parse_budget: list[int], budget_exc: type[Exception]) -> str | None:
+    """Unwrap a top-level JSON string literal (`"..."`) when its inner value looks like structured/quoted JSON."""
+    if not stripped.startswith('"'):
+        return None
+    if len(stripped) > _MAX_RESULT_JSON_CHARS or parse_budget[0] <= 0 or len(stripped) > parse_budget[1]:
+        raise budget_exc("serialized structured context exceeded credential-screening budget")
+    parse_budget[0] -= 1
+    parse_budget[1] -= len(stripped)
+    try:
+        unwrapped = json.loads(stripped)
+    except ValueError:
+        unwrapped = _decode_truncated_json_tail(stripped, 1)
+    if isinstance(unwrapped, str) and unwrapped.strip().startswith(("{", "[", '"')):
+        return unwrapped
+    return None
+
+
+def _has_untrusted_flag_anywhere(
+    item: dict[str, Any],
+    *,
+    parse_budget: list[int],
+    nodes_left: list[int],
+    budget_exc: type[Exception],
+) -> bool:
+    """Bounded recursive detector for the 4 rejection flags across dicts, lists, and serialized JSON strings."""
+    work: list[tuple[Any, int]] = [(item, 0)]
+    while work:
+        if nodes_left[0] <= 0:
+            raise budget_exc("attachment metadata exceeded credential-screening budget")
+        node, depth = work.pop()
+        nodes_left[0] -= 1
+        if isinstance(node, dict):
+            if _is_untrusted_result_record(node):
+                return True
+            if len(node) > nodes_left[0]:
+                raise budget_exc("attachment metadata exceeded credential-screening budget")
+            for v in node.values():
+                if isinstance(v, (dict, list, str)):
+                    work.append((v, depth))
+        elif isinstance(node, list):
+            if len(node) > nodes_left[0]:
+                raise budget_exc("attachment metadata exceeded credential-screening budget")
+            for el in node:
+                if isinstance(el, (dict, list, str)):
+                    work.append((el, depth))
+        elif isinstance(node, str):
+            stripped = node.strip()
+            if not stripped:
+                continue
+            if stripped.startswith('"'):
+                inner = _unwrap_quoted_json_str(stripped, parse_budget, budget_exc)
+                if inner is not None:
+                    if depth >= _MAX_ENVELOPE_DEPTH + 2:
+                        raise budget_exc("attachment metadata exceeded credential-screening budget")
+                    work.append((inner, depth + 1))
+                continue
+            if not stripped.startswith(("{", "[")):
+                continue
+            if len(stripped) > _MAX_RESULT_JSON_CHARS or parse_budget[0] <= 0 or len(stripped) > parse_budget[1]:
+                raise budget_exc("attachment metadata exceeded credential-screening budget")
+            parsed = _try_parse_json_structured(stripped, parse_budget=parse_budget)
+            if parsed is not None:
+                if depth >= _MAX_ENVELOPE_DEPTH + 2:
+                    raise budget_exc("attachment metadata exceeded credential-screening budget")
+                work.append((parsed, depth + 1))
+            elif _TRUNCATED_FLAG_RE.search(stripped):
+                return True
+    return False
