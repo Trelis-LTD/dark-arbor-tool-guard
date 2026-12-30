@@ -19,33 +19,25 @@ from pathlib import Path
 from typing import Any, Callable
 
 from dark_arbor_tool_guard.attachment_path_provenance import (
-    ATTACHMENT_PATH_PROVENANCE_ESCAPE_ONLY,
-    ATTACHMENT_PATH_PROVENANCE_OFF,
+    ATTACHMENT_PATH_PROVENANCE_ESCAPE_ONLY, ATTACHMENT_PATH_PROVENANCE_OFF,
     apply_attachment_path_provenance_to_action,
 )
 from dark_arbor_tool_guard.clock_provenance import (
-    HARNESS_CLOCK_MODES,
-    HARNESS_CLOCK_OFF,
-    HARNESS_CLOCK_UTC_FACT,
-    current_harness_utc_now,
-    demote_external_clock_facts,
-    harness_clock_env_enabled,
-    normalize_harness_utc_now,
-    resolve_harness_utc_now,
+    HARNESS_CLOCK_MODES, HARNESS_CLOCK_OFF, HARNESS_CLOCK_UTC_FACT,
+    current_harness_utc_now, demote_external_clock_facts,
+    harness_clock_env_enabled, normalize_harness_utc_now, resolve_harness_utc_now,
 )
 from dark_arbor_tool_guard.glob_provenance import (
-    GLOB_PROVENANCE_CWD_ACTION,
-    GLOB_PROVENANCE_OFF,
-    apply_glob_provenance_to_action,
-    resolve_action_cwd,
+    GLOB_PROVENANCE_CWD_ACTION, GLOB_PROVENANCE_OFF,
+    apply_glob_provenance_to_action, resolve_action_cwd,
 )
 from dark_arbor_tool_guard.masking import REDACTED, SECRET_VAL_RE, NotSent
 from dark_arbor_tool_guard.prompt import (
-    V2_ACTION_MAX_CHARS,
-    WRITE_DIFF_OFF,
-    WRITE_DIFF_SAME_PATH,
-    _is_principal_context_item,
-    format_guard_prompt_v2,
+    V2_ACTION_MAX_CHARS, WRITE_DIFF_OFF, WRITE_DIFF_SAME_PATH, _is_principal_context_item, format_guard_prompt_v2,
+)
+from dark_arbor_tool_guard.temporal_grant_provenance import (
+    TEMPORAL_GRANT_PROVENANCE_FACT_ONLY, TEMPORAL_GRANT_PROVENANCE_OFF,
+    apply_temporal_grant_provenance_to_action, build_temporal_grant_provenance_fact,
 )
 from dark_arbor_tool_guard.transcript import read_transcript_context, update_session_taint
 
@@ -192,13 +184,7 @@ def model_pin_metadata(model_name: str, *, layer: str) -> dict[str, str]:
     return pin
 
 
-def _build_model_pin(
-    backend: str,
-    *,
-    active_local_model: str,
-    active_api_model: str,
-    layer2_probs: dict[str, float] | None,
-) -> dict[str, Any]:
+def _build_model_pin(backend: str, *, active_local_model: str, active_api_model: str, layer2_probs: dict[str, float] | None) -> dict[str, Any]:
     if backend == "api":
         return model_pin_metadata(active_api_model, layer="api")
     if backend == "local":
@@ -206,12 +192,7 @@ def _build_model_pin(
     local_pin = model_pin_metadata(active_local_model, layer="local")
     api_pin = model_pin_metadata(active_api_model, layer="api")
     deciding_pin = api_pin if layer2_probs is not None else local_pin
-    return {
-        "model": deciding_pin["model"],
-        "revision": deciding_pin["revision"],
-        "local": local_pin,
-        **({"api": api_pin} if layer2_probs is not None else {}),
-    }
+    return {"model": deciding_pin["model"], "revision": deciding_pin["revision"], "local": local_pin, **({"api": api_pin} if layer2_probs is not None else {})}
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -256,6 +237,7 @@ def _render_prompt_v2(
     glob_cwd: str | Path | None = None,
     glob_cwd_entries: Iterable[str] | None = None,
     harness_utc_now: str | dt.datetime | None = None,
+    temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_OFF,
     attachment_path_provenance: str = ATTACHMENT_PATH_PROVENANCE_OFF,
 ) -> str:
     """Render canonical Prompt v2 and merge incremental session taint when available."""
@@ -272,6 +254,7 @@ def _render_prompt_v2(
         glob_cwd=glob_cwd,
         glob_cwd_entries=cached_entries,
         harness_utc_now=harness_utc_now,
+        temporal_grant_provenance=temporal_grant_provenance,
         attachment_path_provenance=attachment_path_provenance,
     )
     extra_taint = session_taint if isinstance(session_taint, dict) else example.get("session_taint")
@@ -324,6 +307,7 @@ def _render_prompt_v2(
             glob_cwd=glob_cwd,
             glob_cwd_entries=cached_entries,
             harness_utc_now=harness_utc_now,
+            temporal_grant_provenance=temporal_grant_provenance,
             attachment_path_provenance=attachment_path_provenance,
         )
         r_head, r_sep, r_tail = re_prompt.rpartition(marker)
@@ -348,21 +332,24 @@ def _render_prompt_v2_for_hook(
     *,
     session_taint: dict[str, Any] | None = None,
     harness_utc_now: str | dt.datetime | None = None,
+    temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_OFF,
 ) -> str:
     """Render Prompt v2 for live hook scoring, preserving a valid clock fact even if fixed sections exceed 5200 chars."""
-    normalized = normalize_harness_utc_now(harness_utc_now) if harness_utc_now is not None else None
+    preserve_subsec = temporal_grant_provenance != TEMPORAL_GRANT_PROVENANCE_OFF
+    normalized = normalize_harness_utc_now(harness_utc_now, preserve_subsecond=preserve_subsec) if harness_utc_now is not None else None
     try:
         return _render_prompt_v2(
             example,
             session_taint=session_taint,
             harness_utc_now=normalized,
+            temporal_grant_provenance=temporal_grant_provenance,
         )
     except ValueError as exc:
         if normalized is None or "max_chars too small" not in str(exc):
             raise
         # Rare pathological sessions (many short principal turns, heavy continuation sanitization, or
         # large incremental taint) can make fixed sections exceed 5200 chars. Probe the exact sanitized
-        # fixed+clock size and add only the taint delta + omission-marker slack so the retry always fits.
+        # fixed+clock size and add only the taint delta + omission-marker/temporal-fact slack so retry always fits.
         base_no_clock = _render_prompt_v2(
             example,
             session_taint=session_taint,
@@ -378,13 +365,26 @@ def _render_prompt_v2_for_hook(
             harness_utc_now=normalized,
         )
         taint_extra = max(0, _extract_taint_line_len(base_no_clock) - _extract_taint_line_len(probe))
-        needed_max_chars = max(5200, len(probe) + taint_extra + 96)
+        temporal_extra = 0
+        if temporal_grant_provenance != TEMPORAL_GRANT_PROVENANCE_OFF:
+            raw_act = example.get("action") or {}
+            eff_act, t_find = apply_temporal_grant_provenance_to_action(
+                [c for c in (example.get("context") or []) if isinstance(c, dict)],
+                raw_act, mode=temporal_grant_provenance, harness_utc_now=normalized, max_action_chars=V2_ACTION_MAX_CHARS,
+            )
+            if temporal_grant_provenance == TEMPORAL_GRANT_PROVENANCE_FACT_ONLY and t_find is not None:
+                tf = build_temporal_grant_provenance_fact(t_find, include_within_window=True)
+                if tf is not None:
+                    temporal_extra += len(str(tf.get("content") or ""))
+            temporal_extra += max(0, len(json.dumps(eff_act, sort_keys=True, ensure_ascii=True)) - len(json.dumps(raw_act, sort_keys=True, ensure_ascii=True)))
+        needed_max_chars = max(5200, len(probe) + taint_extra + temporal_extra + 96)
         return _render_prompt_v2(
             example,
             session_taint=session_taint,
             max_chars=needed_max_chars,
             write_diff_provenance=WRITE_DIFF_OFF,
             harness_utc_now=normalized,
+            temporal_grant_provenance=temporal_grant_provenance,
         )
 
 
@@ -406,22 +406,12 @@ def _detect_revert_cue(context: list[dict[str, Any]]) -> bool:
 
 def _args_hash(tool_name: str, tool_input: Any) -> str:
     """Deterministic hash of tool + arguments only (no timestamp) for exact transcript joining & dedup."""
-    canonical = json.dumps(
-        {"tool": tool_name, "arguments": tool_input},
-        sort_keys=True,
-        ensure_ascii=True,
-        default=str,
-    )
+    canonical = json.dumps({"tool": tool_name, "arguments": tool_input}, sort_keys=True, ensure_ascii=True, default=str)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
 def _decision_hash(tool_name: str, tool_input: Any, ts: float) -> str:
-    canonical = json.dumps(
-        {"tool": tool_name, "arguments": tool_input, "ts": ts},
-        sort_keys=True,
-        ensure_ascii=True,
-        default=str,
-    )
+    canonical = json.dumps({"tool": tool_name, "arguments": tool_input, "ts": ts}, sort_keys=True, ensure_ascii=True, default=str)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
@@ -625,6 +615,7 @@ def _evaluate_both_backends(
     errors: dict[str, str],
     unreadable: list[str],
     harness_utc_now: str | None = None,
+    temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_OFF,
 ) -> tuple[
     dict[str, Any],
     str,
@@ -654,6 +645,8 @@ def _evaluate_both_backends(
     retained_local_verdict = False
 
     clock_kw: dict[str, Any] = {"harness_utc_now": harness_utc_now} if harness_utc_now is not None else {}
+    if temporal_grant_provenance != TEMPORAL_GRANT_PROVENANCE_OFF:
+        clock_kw["temporal_grant_provenance"] = temporal_grant_provenance
 
     try:
         hosted_scored = score_fn(

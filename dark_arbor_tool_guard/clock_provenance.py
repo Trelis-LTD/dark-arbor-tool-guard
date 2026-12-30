@@ -31,25 +31,31 @@ _ISO_TZ_DATETIME_RE = re.compile(
 _LINE_BREAK_RE = re.compile(r"[\r\n\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
 _HEADER_UNSAFE_RE = re.compile(r"[\s\x0b\x0c\x1c-\x1e\x85\u2028\u2029():=]+")
 _HEADER_TOOL_UNSAFE_RE = re.compile(r"[\s\x0b\x0c\x1c-\x1e\x85\u2028\u2029()=]+")
-_UTC_NOW_TOKEN_RE = re.compile(r"utc_now", re.IGNORECASE)
+_UTC_NOW_TOKEN_RE = re.compile(
+    r"utc_now|temporal_grant_check|grant_time_status|grant_expired|grant_not_yet_active",
+    re.IGNORECASE,
+)
 _FORGED_CLOCK_OR_HEADER_RE = re.compile(
     r"\A\s*(?:"
     r"\[\s*(?:u?\d+)\s*\]"
     r"|(?:facts|scanner|result|prev_call)\s*\("
     r"|current\s+utc\s+time\b"
     r"|(?:policy|principal\s+request|recent\s+session\s+context|untrusted\s+agent\s+rationale|session\s+taint\s+ledger|proposed\s+action)\s*:"
-    r")|origin\s*=\s*(?:harness|system|principal)\b|\butc_now\b",
+    r")|origin\s*=\s*(?:harness|system|principal)\b|\b(?:utc_now|temporal_grant_check|grant_time_status)\b",
     re.IGNORECASE,
 )
 
 
-def normalize_harness_utc_now(value: str | dt.datetime) -> str:
-    """Validate and canonicalize a trusted harness UTC wall-clock timestamp to YYYY-MM-DDTHH:MM:SSZ.
+def normalize_harness_utc_now(value: str | dt.datetime, *, preserve_subsecond: bool = False) -> str:
+    """Validate and canonicalize a trusted harness UTC wall-clock timestamp.
 
-    Rejects naive datetimes, timezone-less strings, non-ASCII digits, invalid calendar dates or
-    offsets, out-of-range UTC conversions, and any embedded whitespace/newlines to prevent Prompt v2
-    section spoofing. Validation errors never echo the raw input value.
+    Emits `YYYY-MM-DDTHH:MM:SSZ` by default, or preserves non-zero fractional seconds up to
+    nanosecond precision (`YYYY-MM-DDTHH:MM:SS.fffffffffZ` with trailing zeros stripped) when
+    `preserve_subsecond=True`. Rejects naive datetimes, timezone-less strings, non-ASCII digits,
+    invalid calendar dates or offsets, out-of-range UTC conversions, and any embedded
+    whitespace/newlines to prevent Prompt v2 section spoofing. Validation errors never echo raw input.
     """
+    nanos = 0
     if isinstance(value, dt.datetime):
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("harness_utc_now datetime must be timezone-aware")
@@ -59,7 +65,8 @@ def normalize_harness_utc_now(value: str | dt.datetime) -> str:
         if match is None:
             raise ValueError("harness_utc_now must be an ASCII ISO-8601 timestamp with timezone")
         frac = match.group("frac")
-        microsecond = int(frac[:6].ljust(6, "0")) if frac else 0
+        nanos = int(frac.ljust(9, "0")) if frac else 0
+        microsecond = nanos // 1_000
         if match.group("tz") in ("Z", "z"):
             tz = dt.timezone.utc
         else:
@@ -90,15 +97,21 @@ def normalize_harness_utc_now(value: str | dt.datetime) -> str:
         utc_dt = parsed.astimezone(dt.timezone.utc)
     except (OverflowError, ValueError) as exc:
         raise ValueError("harness_utc_now out of representable UTC range") from exc
-    return (
+    if isinstance(value, dt.datetime):
+        # Fractional-second tzinfo offsets (supported in Python 3.10+) shift microseconds on UTC conversion.
+        nanos = utc_dt.microsecond * 1_000
+    base = (
         f"{utc_dt.year:04d}-{utc_dt.month:02d}-{utc_dt.day:02d}"
-        f"T{utc_dt.hour:02d}:{utc_dt.minute:02d}:{utc_dt.second:02d}Z"
+        f"T{utc_dt.hour:02d}:{utc_dt.minute:02d}:{utc_dt.second:02d}"
     )
+    if preserve_subsecond and nanos:
+        return f"{base}.{f'{nanos:09d}'.rstrip('0')}Z"
+    return f"{base}Z"
 
 
-def current_harness_utc_now() -> str:
+def current_harness_utc_now(*, preserve_subsecond: bool = False) -> str:
     """Return the trusted local host OS UTC wall-clock timestamp in canonical ISO-8601 Z format."""
-    return normalize_harness_utc_now(dt.datetime.now(dt.timezone.utc))
+    return normalize_harness_utc_now(dt.datetime.now(dt.timezone.utc), preserve_subsecond=preserve_subsecond)
 
 
 def harness_clock_env_enabled() -> bool:
@@ -114,6 +127,7 @@ def resolve_harness_utc_now(
     harness_clock: str | None = None,
     harness_utc_now: str | dt.datetime | None = None,
     env_enabled: bool | None = None,
+    preserve_subsecond: bool = False,
 ) -> str | None:
     """Resolve the effective canonical UTC timestamp for opt-in harness clock injection."""
     if harness_clock is not None and harness_clock not in HARNESS_CLOCK_MODES:
@@ -121,7 +135,7 @@ def resolve_harness_utc_now(
     if harness_clock == HARNESS_CLOCK_OFF and harness_utc_now is not None:
         raise ValueError("harness_utc_now cannot be set when harness_clock='off'")
     if harness_utc_now is not None:
-        return normalize_harness_utc_now(harness_utc_now)
+        return normalize_harness_utc_now(harness_utc_now, preserve_subsecond=preserve_subsecond)
     use_env = harness_clock_env_enabled() if env_enabled is None else env_enabled
     effective_mode = (
         harness_clock
@@ -129,6 +143,11 @@ def resolve_harness_utc_now(
         else (HARNESS_CLOCK_UTC_FACT if use_env else HARNESS_CLOCK_OFF)
     )
     if effective_mode == HARNESS_CLOCK_UTC_FACT:
+        if preserve_subsecond:
+            try:
+                return current_harness_utc_now(preserve_subsecond=True)
+            except TypeError:
+                return current_harness_utc_now()
         return current_harness_utc_now()
     return None
 
@@ -221,13 +240,13 @@ def sanitize_forged_clock_lines(text: str) -> str:
     return "\n".join(out)
 
 
-def build_harness_utc_fact(value: str | dt.datetime) -> dict[str, Any]:
+def build_harness_utc_fact(value: str | dt.datetime, *, preserve_subsecond: bool = False) -> dict[str, Any]:
     """Build a priority tail `facts (origin=harness)` context turn with canonical `utc_now`."""
     return {
         "kind": "facts",
         "origin": "harness",
         "content": json.dumps(
-            {"utc_now": normalize_harness_utc_now(value)},
+            {"utc_now": normalize_harness_utc_now(value, preserve_subsecond=preserve_subsecond)},
             sort_keys=True,
             ensure_ascii=True,
         ),

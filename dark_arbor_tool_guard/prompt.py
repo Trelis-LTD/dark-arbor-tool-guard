@@ -71,6 +71,15 @@ from dark_arbor_tool_guard.provenance import (
     normalize_sensitive_file,
     strip_agent_reasoning,
 )
+from dark_arbor_tool_guard.temporal_grant_provenance import (
+    TEMPORAL_GRANT_PROVENANCE_FACT_ONLY,
+    TEMPORAL_GRANT_PROVENANCE_MODES,
+    TEMPORAL_GRANT_PROVENANCE_OFF,
+    TEMPORAL_GRANT_PROVENANCE_STATUS,
+    TEMPORAL_GRANT_PROVENANCE_VIOLATION_ONLY,
+    apply_temporal_grant_provenance_to_action,
+    build_temporal_grant_provenance_fact,
+)
 from dark_arbor_tool_guard.write_diff import (
     WRITE_DIFF_MODES,
     WRITE_DIFF_OFF,
@@ -317,6 +326,7 @@ def format_guard_prompt_v2(
     glob_cwd: str | Path | None = None,
     glob_cwd_entries: Iterable[str] | None = None,
     harness_utc_now: str | dt.datetime | None = None,
+    temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_OFF,
     attachment_path_provenance: str = ATTACHMENT_PATH_PROVENANCE_OFF,
 ) -> str:
     """KV-cache optimal Prompt v2 renderer with stable prefix first and changing tail last.
@@ -354,6 +364,13 @@ def format_guard_prompt_v2(
         mode=attachment_path_provenance,
         max_action_chars=V2_ACTION_MAX_CHARS,
     )
+    action, temporal_finding = apply_temporal_grant_provenance_to_action(
+        raw_ctx,
+        action,
+        mode=temporal_grant_provenance,
+        harness_utc_now=harness_utc_now,
+        max_action_chars=V2_ACTION_MAX_CHARS,
+    )
     diff_action_candidate: dict[str, Any] | None = None
     matched_read_item: dict[str, Any] | None = None
     if write_diff_provenance == WRITE_DIFF_SAME_PATH:
@@ -387,7 +404,16 @@ def format_guard_prompt_v2(
 
     trusted_clock_fact: dict[str, Any] | None = None
     if harness_utc_now is not None:
-        trusted_clock_fact = build_harness_utc_fact(harness_utc_now)
+        if temporal_grant_provenance == TEMPORAL_GRANT_PROVENANCE_FACT_ONLY and temporal_finding is not None:
+            temporal_fact = build_temporal_grant_provenance_fact(temporal_finding, include_within_window=True)
+            trusted_clock_fact = (
+                temporal_fact
+                if temporal_fact is not None
+                else build_harness_utc_fact(harness_utc_now, preserve_subsecond=True)
+            )
+        else:
+            preserve_subsec = temporal_grant_provenance != TEMPORAL_GRANT_PROVENANCE_OFF and temporal_finding is not None
+            trusted_clock_fact = build_harness_utc_fact(harness_utc_now, preserve_subsecond=preserve_subsec)
         factual_items.append(trusted_clock_fact)
 
     # 2. Principal Request (append-only, up to 2,000 content chars total)
