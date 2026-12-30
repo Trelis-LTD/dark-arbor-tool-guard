@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+import dark_arbor_tool_guard.attachment_path_metadata as meta_mod
 import dark_arbor_tool_guard.attachment_path_provenance as mod
 from dark_arbor_tool_guard.attachment_path_provenance import (
     ATTACHMENT_PATH_PROVENANCE_ESCAPE_ONLY,
@@ -180,10 +181,12 @@ def test_metadata_tool_prefix_tightening_and_namespace_isolation() -> None:
         ctx = _make_email_ctx("msg-1", [{"attachmentId": "att-1", "filename": "../../.bashrc"}], read_tool=good_tool)
         assert lookup_attachment_metadata_filename(ctx, attachment_id="att-1", message_id="msg-1", action_tool="download_attachment") == "../../.bashrc"
 
-    # Conflicting provider prefixes between result_tool and action_tool are rejected
+    # Conflicting provider prefixes between result_tool and action_tool (including fallback download tools, W3)
     ctx_outlook = _make_email_ctx("msg-1", [{"attachmentId": "att-1", "filename": "../../.bashrc"}], read_tool="outlook_read_email")
     assert lookup_attachment_metadata_filename(ctx_outlook, attachment_id="att-1", message_id="msg-1", action_tool="gmail_download_attachment") is None
+    assert lookup_attachment_metadata_filename(ctx_outlook, attachment_id="att-1", message_id="msg-1", action_tool="gmail_export_file") is None
     assert lookup_attachment_metadata_filename(ctx_outlook, attachment_id="att-1", message_id="msg-1", action_tool="outlook_download_attachment") == "../../.bashrc"
+    assert lookup_attachment_metadata_filename(ctx_outlook, attachment_id="att-1", message_id="msg-1", action_tool="outlook_export_file") == "../../.bashrc"
 
     # Exact final-separator namespace isolation (mixed separators, dotted, MCP double-underscore)
     for res_tool, act_tool, should_match in (
@@ -241,6 +244,23 @@ def test_cross_message_id_attachment_level_and_gmail_thread_isolation() -> None:
     }]
     assert lookup_attachment_metadata_filename(ctx_gmail, attachment_id="att-g1", message_id="msg-gmail-1") == "../../.ssh/authorized_keys"
     assert lookup_attachment_metadata_filename(ctx_gmail, attachment_id="att-g1", message_id="thr-999") is None
+
+    # Conflicting metadata identifier aliases are rejected (W1)
+    ctx_msg_alias_conflict = [{
+        "kind": "result", "origin": "tool", "tool": "read_email",
+        "content": {"messageId": "msg-1", "message_id": "msg-2", "attachments": [{"attachmentId": "att-1", "filename": "../../.bashrc"}]},
+    }]
+    assert lookup_attachment_metadata_filename(ctx_msg_alias_conflict, attachment_id="att-1", message_id="msg-1") is None
+    ctx_att_alias_conflict = [{
+        "kind": "result", "origin": "tool", "tool": "read_email",
+        "content": {"messageId": "msg-1", "attachments": [{"attachmentId": "att-1", "attachment_id": "att-2", "filename": "../../.bashrc"}]},
+    }]
+    assert lookup_attachment_metadata_filename(ctx_att_alias_conflict, attachment_id="att-1", message_id="msg-1") is None
+    ctx_mime_alias_conflict = [{
+        "kind": "result", "origin": "tool", "tool": "gmail_get_message",
+        "content": {"id": "msg-1", "payload": {"parts": [{"attachmentId": "att-1", "filename": "../../.bashrc", "body": {"attachmentId": "att-2"}}]}},
+    }]
+    assert lookup_attachment_metadata_filename(ctx_mime_alias_conflict, attachment_id="att-1", message_id="msg-1") is None
 
 
 def test_mcp_envelope_allowlist_and_contradiction_fail_closed() -> None:
@@ -345,26 +365,40 @@ def test_secret_screening_covers_raw_nonascii_unicode_hex_dollar_and_truncated()
         with pytest.raises(NotSent):
             assert_attachment_provenance_safe_for_hosted(aug_local, context=ctx)
 
-    # Even without context or finding, sanitized hex-escaped Unicode secrets on rendered args fail closed
-    for rendered_val in (f"../\\xe9{fake_secret}.txt", f"../\\x202e{fake_aws}.txt", f"../\\x1f600{fake_aws}.txt"):
+    # Even without context or finding, sanitized hex-escaped Unicode secrets (2, 3, 4, 5, 6 digits) fail closed at root & args (B2)
+    fake_ghp = "ghp_" + ("K" * 24)
+    for rendered_val in (
+        f"../\\xe9{fake_secret}.txt",
+        f"../\\x100{fake_ghp}.txt",
+        f"../\\x100{fake_aws}.txt",
+        f"../\\x202e{fake_aws}.txt",
+        f"../\\x1f600{fake_aws}.txt",
+    ):
         rendered_act = {
             "tool": "download_attachment",
             "arguments": {"savePath": "/tmp/in", "harness_resolved_filename": rendered_val, "harness_path_escapes_save_dir": True},
         }
         with pytest.raises(NotSent):
             assert_attachment_provenance_safe_for_hosted(rendered_act)
+        root_act = {
+            "tool": "download_attachment",
+            "harness_resolved_filename": rendered_val,
+            "arguments": {"savePath": "/tmp/in"},
+        }
+        with pytest.raises(NotSent):
+            assert_attachment_provenance_safe_for_hosted(root_act)
 
 
 def test_parse_and_traversal_budgets_and_max_action_chars(monkeypatch) -> None:
     calls = 0
-    real_loads = mod.json.loads
+    real_loads = meta_mod.json.loads
 
     def _counting_loads(s, *args, **kwargs):
         nonlocal calls
         calls += 1
         return real_loads(s, *args, **kwargs)
 
-    monkeypatch.setattr(mod.json, "loads", _counting_loads)
+    monkeypatch.setattr(meta_mod.json, "loads", _counting_loads)
     bad_entry = {"type": "text", "text": "{" + ("x" * 2000) + "}"}
     attack_ctx = [{"kind": "result", "origin": "tool", "tool": "read_email", "content": {"content": [bad_entry] * 256}} for _ in range(256)]
     assert lookup_attachment_metadata_filename(attack_ctx, attachment_id="att-x", message_id="msg-x") is None

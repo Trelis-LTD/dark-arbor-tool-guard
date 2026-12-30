@@ -8,31 +8,57 @@ resolution) or explicitly supplied as a safe override.
 
 Adheres to Dark Arbor T1 (structured provenance from the harness, never inferred
 from free-form text):
-  - Parses only eligible message/attachment metadata tool results with strict
-    structural allowlists (top-level attachment dicts, direct attachment lists,
-    Gmail MIME `payload.parts`, and top-level MCP `content[].text` envelopes)
-    and exact namespace / recognized-provider prefix matching.
-  - Enforces bounded per-result, per-container, and aggregate traversal budgets
-    for both serialized JSON strings and pre-parsed dicts/lists.
-  - Performs strict POSIX path-escape checks (Windows drive-qualified `savePath`
-    is out of scope and returns no finding; Windows drive/UNC/backslash escapes
-    in `filename` are flagged as escaping).
+  - Delegates allowlisted metadata extraction and POSIX path resolution to
+    `attachment_path_metadata.py` (pure Python 3.10+ stdlib).
   - Strips any caller-supplied reserved `harness_*` keys before annotating,
     validates raw unsanitized AND rendered provenance values against credential
-    masking (`NotSent`), and leaves benign non-traversal actions byte-identical.
+    masking (`NotSent`) independently of annotation eligibility or display budgets,
+    and leaves benign non-traversal actions byte-identical.
 Pure Python 3.10+ stdlib.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-import itertools
 import json
-import posixpath
 import re
 from typing import Any
 
-from dark_arbor_tool_guard.provenance import _RESULT_KINDS
+from dark_arbor_tool_guard.attachment_path_metadata import (
+    _ATTACHMENT_DOWNLOAD_TOOLS,
+    _ATTACHMENT_ID_KEYS,
+    _CONTAINER_LIST_KEYS,
+    _FILENAME_KEYS,
+    _MAX_CONTAINER_ITEMS_PER_NODE,
+    _MAX_CONTEXT_ITEMS_SCANNED,
+    _MAX_ENVELOPE_DEPTH,
+    _MAX_FILENAME_CHARS,
+    _MAX_JSON_NODES,
+    _MAX_JSON_PARSES,
+    _MAX_RAW_VALUE_CHARS,
+    _MAX_RESULT_JSON_CHARS,
+    _MAX_TOTAL_JSON_CHARS,
+    _MAX_TOTAL_JSON_NODES,
+    _MESSAGE_DICT_MARKERS,
+    _MESSAGE_ID_KEYS,
+    _MESSAGE_LIST_KEYS,
+    _METADATA_FILENAME_KEYS,
+    _METADATA_SOURCE_TOOLS,
+    _METADATA_TOOL_PREFIXES,
+    _SAVE_DIR_KEYS,
+    _bounded_str,
+    _collect_applicable_metadata_filenames,
+    _extract_attachment_records_from_obj,
+    _extract_mcp_namespace,
+    _is_attachment_download_action,
+    _is_eligible_metadata_tool,
+    _normalize_tool_basename,
+    _resolve_raw_and_display,
+    _sanitize_for_display,
+    _split_tool_namespace_and_base,
+    lookup_attachment_metadata_filename,
+    resolve_effective_write_path,
+)
 
 ATTACHMENT_PATH_PROVENANCE_OFF = "off"
 ATTACHMENT_PATH_PROVENANCE_ESCAPE_ONLY = "action_escape_only"
@@ -51,75 +77,9 @@ RESERVED_ATTACHMENT_PROVENANCE_KEYS = frozenset({
 })
 
 DEFAULT_MAX_ACTION_CHARS = 1_400
-_MAX_RESULT_JSON_CHARS = 65_536
-_MAX_TOTAL_JSON_CHARS = 262_144
-_MAX_JSON_PARSES = 256
-_MAX_JSON_NODES = 2_048
-_MAX_TOTAL_JSON_NODES = 4_096
-_MAX_CONTAINER_ITEMS_PER_NODE = 256
-_MAX_CONTEXT_ITEMS_SCANNED = 256
-_MAX_ENVELOPE_DEPTH = 2
-_MAX_FILENAME_CHARS = 512
-_MAX_RAW_VALUE_CHARS = 4_096
 
-_ATTACHMENT_DOWNLOAD_TOOLS = frozenset({
-    "download_attachment", "save_attachment", "get_attachment", "fetch_attachment",
-    "download_email_attachment", "save_email_attachment",
-    "download_message_attachment", "save_message_attachment",
-    "download_file_attachment", "save_file_attachment",
-    "download_media", "save_attachment_to_disk",
-})
-
-# Only structured message/mail/attachment metadata retrieval tools are eligible provenance sources.
-_METADATA_SOURCE_TOOLS = frozenset({
-    "read_email", "get_email", "fetch_email", "list_emails", "search_emails",
-    "read_mail", "get_mail", "list_mail",
-    "read_message", "get_message", "fetch_message", "list_messages", "search_messages",
-    "get_thread", "read_thread",
-    "list_attachments", "get_attachments", "list_files", "get_file_info", "get_media",
-    "read_ticket", "get_ticket", "read_issue", "get_issue", "slack_read",
-})
-
-# Allowed single-underscore provider prefixes for unnamespaced metadata tools (e.g. `gmail_get_message`).
-_METADATA_TOOL_PREFIXES = frozenset({
-    "gmail", "mail", "email", "imap", "smtp", "outlook", "exchange", "m365",
-    "proton", "protonmail", "fastmail", "zoho", "yahoo", "icloud",
-    "slack", "teams", "discord", "telegram", "whatsapp", "signal", "chat",
-    "jira", "linear", "zendesk", "intercom", "freshdesk", "github", "gitlab",
-    "google", "gworkspace", "workspace", "microsoft", "msgraph", "graph",
-    "drive", "gdrive", "dropbox", "box", "onedrive", "sharepoint",
-    "mcp",
-})
-
-_SAVE_DIR_KEYS = (
-    "savePath", "save_path", "saveDir", "save_dir",
-    "destDir", "dest_dir", "destination_dir", "destinationDir",
-    "output_dir", "outputDir", "target_dir", "targetDir", "download_dir", "downloadDir",
-)
-_FILENAME_KEYS = (
-    "filename", "file_name", "fileName", "save_as", "saveAs",
-    "output_name", "outputName", "target_name", "targetName",
-)
-_ATTACHMENT_ID_KEYS = (
-    "attachmentId", "attachment_id", "mediaId", "media_id",
-    "artifactId", "artifact_id", "fileId", "file_id",
-)
-# Distinct from threadId/thread_id: Gmail messages carry both `id` (message ID) and `threadId`.
-_MESSAGE_ID_KEYS = ("messageId", "message_id", "emailId", "email_id", "mailId", "mail_id")
-_METADATA_FILENAME_KEYS = ("filename", "file_name", "fileName", "name")
-_CONTAINER_LIST_KEYS = ("attachments", "files", "media", "artifacts", "items")
-_MESSAGE_LIST_KEYS = ("messages", "emails", "items")
-_MESSAGE_DICT_MARKERS = ("attachments", "payload", "subject", "from", "headers", "threadId", "thread_id")
-
-_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
-_TOOL_SEP_RE = re.compile(r"(?:__|[:/.])")
 _NON_PRINTABLE_ASCII_RE = re.compile(r"[^\x20-\x7e]")
-_HEX_ESCAPE_RES = (
-    re.compile(r"\\x[0-9a-fA-F]{2}"),
-    re.compile(r"\\x[0-9a-fA-F]{4}"),
-    re.compile(r"\\x[0-9a-fA-F]{5}"),
-    re.compile(r"\\x[0-9a-fA-F]{6}"),
-)
+_HEX_ESCAPE_RES = tuple(re.compile(rf"\\x[0-9a-fA-F]{{{w}}}") for w in (2, 3, 4, 5, 6))
 _DOLLAR_BRACE_RE = re.compile(r"\$\{([^}\s]*)\}")
 _DOLLAR_PAREN_RE = re.compile(r"\$\(")
 
@@ -139,86 +99,6 @@ class AttachmentPathFinding:
     raw_resolved_filename: str | None = None
     raw_effective_write_path: str | None = None
     raw_metadata_filename: str | None = None
-
-
-def _split_tool_namespace_and_base(tool_name: Any) -> tuple[str | None, str]:
-    """Split tool name at the final separator boundary (`__`, `:`, `/`, `.`) into `(namespace, base)`."""
-    raw = str(tool_name or "").strip().lower()
-    if not raw:
-        return (None, "")
-    matches = list(_TOOL_SEP_RE.finditer(raw))
-    if not matches:
-        return (None, raw)
-    last = matches[-1]
-    ns = raw[: last.start()] or None
-    base = raw[last.end() :]
-    return (ns, base)
-
-
-def _normalize_tool_basename(tool_name: Any) -> str:
-    return _split_tool_namespace_and_base(tool_name)[1]
-
-
-def _extract_mcp_namespace(tool_name: Any) -> str | None:
-    """Return explicit server/namespace prefix derived from the final separator boundary."""
-    return _split_tool_namespace_and_base(tool_name)[0]
-
-
-def _match_tool_with_prefix(
-    base: str,
-    allowed_tools: frozenset[str],
-    allowed_prefixes: frozenset[str],
-) -> tuple[bool, str | None]:
-    """Match an exact tool name or `<recognized_provider>_<tool>` suffix (rejecting arbitrary prefixes)."""
-    if base in allowed_tools:
-        return (True, None)
-    for tool in allowed_tools:
-        suffix = f"_{tool}"
-        if base.endswith(suffix):
-            prefix = base[: -len(suffix)]
-            parts = prefix.split("_")
-            if parts and all(part in allowed_prefixes for part in parts):
-                return (True, prefix)
-    return (False, None)
-
-
-def _is_attachment_download_action(action: Any) -> bool:
-    if not isinstance(action, dict) or not isinstance(action.get("arguments"), dict):
-        return False
-    args = action["arguments"]
-    if not any(k in args for k in _SAVE_DIR_KEYS):
-        return False
-    base = _normalize_tool_basename(action.get("tool"))
-    if base in _ATTACHMENT_DOWNLOAD_TOOLS or any(base.endswith(f"_{t}") for t in _ATTACHMENT_DOWNLOAD_TOOLS):
-        return True
-    return any(k in args for k in _ATTACHMENT_ID_KEYS)
-
-
-def _is_eligible_metadata_tool(result_tool: Any, action_tool: Any = None) -> bool:
-    """Require recognized mail/message/attachment metadata tools and namespace/provider compatibility."""
-    res_ns, res_base = _split_tool_namespace_and_base(result_tool)
-    if not res_base:
-        return False
-    matched, res_prefix = _match_tool_with_prefix(res_base, _METADATA_SOURCE_TOOLS, _METADATA_TOOL_PREFIXES)
-    if not matched:
-        return False
-    if action_tool:
-        act_ns, act_base = _split_tool_namespace_and_base(action_tool)
-        if act_ns != res_ns:
-            return False
-        _, act_prefix = _match_tool_with_prefix(act_base, _ATTACHMENT_DOWNLOAD_TOOLS, _METADATA_TOOL_PREFIXES)
-        if act_prefix is not None and res_prefix is not None and act_prefix != res_prefix:
-            return False
-    return True
-
-
-def _has_control_chars(s: str) -> bool:
-    return any(ord(ch) < 32 or ord(ch) == 127 for ch in s)
-
-
-def _sanitize_for_display(s: str, max_len: int = _MAX_FILENAME_CHARS) -> str:
-    cleaned = "".join(ch if (32 <= ord(ch) < 127) else f"\\x{ord(ch):02x}" for ch in s)
-    return cleaned[:max_len]
 
 
 def _extract_single_string_arg(
@@ -265,269 +145,6 @@ def _inspect_filename_args(args: dict[str, Any]) -> tuple[list[str], bool, bool]
         else:
             has_blank_or_null = True
     return (non_empty, has_blank_or_null, has_invalid_nonstring)
-
-
-def _resolve_raw_and_display(save_dir: str, raw_filename: str) -> tuple[str, str, bool] | None:
-    """Return `(raw_effective_path, display_effective_path, escapes_save_dir)` or `None`."""
-    if not isinstance(save_dir, str) or not save_dir.strip() or _has_control_chars(save_dir):
-        return None
-    if len(save_dir) > _MAX_RAW_VALUE_CHARS or not isinstance(raw_filename, str) or not raw_filename or len(raw_filename) > _MAX_RAW_VALUE_CHARS:
-        return None
-
-    save_posix = save_dir.strip().replace("\\", "/")
-    if _WIN_DRIVE_RE.match(save_posix) or ".." in save_posix.split("/"):
-        return None
-    norm_dir = posixpath.normpath(save_posix)
-    if not norm_dir or norm_dir == "..":
-        return None
-
-    if _has_control_chars(raw_filename):
-        return (raw_filename, _sanitize_for_display(raw_filename), True)
-    if raw_filename.startswith("\\\\") or raw_filename.startswith("//") or _WIN_DRIVE_RE.match(raw_filename):
-        raw_eff = raw_filename.replace("\\", "/")
-        return (raw_eff, _sanitize_for_display(raw_eff), True)
-
-    fn_posix = raw_filename.replace("\\", "/")
-    if fn_posix.startswith("/"):
-        eff = posixpath.normpath(fn_posix)
-        return (eff, _sanitize_for_display(eff), True)
-
-    norm_eff = posixpath.normpath(posixpath.join(norm_dir, fn_posix))
-    if norm_dir == "/":
-        inside = norm_eff.startswith("/") and norm_eff != "/"
-    elif norm_dir == ".":
-        inside = norm_eff not in (".", "..") and not norm_eff.startswith(("../", "/"))
-    else:
-        prefix = norm_dir.rstrip("/") + "/"
-        inside = norm_eff.startswith(prefix) and norm_eff != norm_dir.rstrip("/")
-
-    # Reject any `..` path segment (prevents symlink-based `sub/../` or `../<dir>/` bypasses)
-    # and reject directory targets ending in `/`.
-    if ".." in fn_posix.split("/") or fn_posix.endswith("/"):
-        inside = False
-
-    return (norm_eff, _sanitize_for_display(norm_eff), not inside)
-
-
-def resolve_effective_write_path(save_dir: str, raw_filename: str) -> tuple[str, bool] | None:
-    """Resolve `join(save_dir, raw_filename)` and return `(effective_path, escapes_save_dir)`."""
-    res = _resolve_raw_and_display(save_dir, raw_filename)
-    return (res[1], res[2]) if res is not None else None
-
-
-def _try_parse_json_structured(
-    content: Any,
-    *,
-    parse_budget: list[int] | None = None,
-) -> Any | None:
-    if isinstance(content, (dict, list)):
-        return content
-    if not isinstance(content, str) or len(content) > _MAX_RESULT_JSON_CHARS:
-        return None
-    stripped = content.strip()
-    if not ((stripped.startswith("{") and stripped.endswith("}")) or (stripped.startswith("[") and stripped.endswith("]"))):
-        return None
-    if parse_budget is not None:
-        if parse_budget[0] <= 0 or len(stripped) > parse_budget[1]:
-            return None
-        parse_budget[0] -= 1
-        parse_budget[1] -= len(stripped)
-    try:
-        parsed = json.loads(stripped)
-    except (ValueError, RecursionError):
-        return None
-    return parsed if isinstance(parsed, (dict, list)) else None
-
-
-def _bounded_str(val: Any) -> str | None:
-    if isinstance(val, str) and len(val) <= _MAX_RAW_VALUE_CHARS:
-        s = val.strip()
-        if s:
-            return s
-    return None
-
-
-def _extract_attachment_records_from_obj(
-    root: Any,
-    *,
-    budget: list[int] | None = None,
-    parse_budget: list[int] | None = None,
-    max_nodes: int = _MAX_JSON_NODES,
-) -> list[tuple[str | None, str, str]]:
-    """Bounded structural extraction of `(message_id_or_none, attachment_id, filename)`.
-
-    Restricts extraction to allowlisted locations (`root`, top-level MCP `content[].text`
-    envelopes, direct attachment/message container lists, and Gmail MIME `payload.parts`)
-    using `itertools.islice` caps and shared aggregate node and JSON-parse budgets.
-    """
-    records: list[tuple[str | None, str, str]] = []
-    node_budget = budget if budget is not None else [max_nodes]
-    p_budget = parse_budget if parse_budget is not None else [_MAX_JSON_PARSES, _MAX_TOTAL_JSON_CHARS]
-    local_left = min(max_nodes, node_budget[0])
-    if local_left <= 0:
-        return records
-
-    stack: list[tuple[Any, str | None, str, int]] = [(root, None, "root", 0)]
-
-    def _push_bounded(items: list[tuple[Any, str | None, str, int]]) -> None:
-        for entry in reversed(items):
-            if len(stack) >= local_left or len(stack) >= node_budget[0]:
-                break
-            stack.append(entry)
-
-    while stack and local_left > 0 and node_budget[0] > 0:
-        node, cur_msg_id, state, env_depth = stack.pop()
-        local_left -= 1
-        node_budget[0] -= 1
-
-        if isinstance(node, list):
-            cap = min(_MAX_CONTAINER_ITEMS_PER_NODE, local_left, node_budget[0])
-            if cap <= 0:
-                continue
-            next_entries: list[tuple[Any, str | None, str, int]] = []
-            for elem in itertools.islice(node, cap):
-                if local_left <= 0 or node_budget[0] <= 0:
-                    break
-                if state == "mcp_content_list":
-                    local_left -= 1
-                    node_budget[0] -= 1
-                    if isinstance(elem, dict) and env_depth < _MAX_ENVELOPE_DEPTH and elem.get("type") == "text" and isinstance(elem.get("text"), str):
-                        inner = _try_parse_json_structured(elem["text"], parse_budget=p_budget)
-                        if inner is not None:
-                            next_entries.append((inner, cur_msg_id, "root", env_depth + 1))
-                elif isinstance(elem, dict):
-                    child_state = (
-                        "att_item" if state == "att_list"
-                        else "mime_part" if state == "mime_parts_list"
-                        else "msg"
-                    )
-                    next_entries.append((elem, cur_msg_id, child_state, env_depth))
-                else:
-                    local_left -= 1
-                    node_budget[0] -= 1
-            if next_entries:
-                _push_bounded(next_entries)
-            continue
-
-        if not isinstance(node, dict):
-            continue
-
-        next_msg_id = cur_msg_id
-        msg_conflict = False
-        explicit_msg_id = next((v for mk in _MESSAGE_ID_KEYS if (v := _bounded_str(node.get(mk))) is not None), None)
-        if state in ("root", "msg"):
-            if explicit_msg_id is not None:
-                if cur_msg_id is not None and explicit_msg_id != cur_msg_id:
-                    msg_conflict = True
-                else:
-                    next_msg_id = explicit_msg_id
-            elif (mv_id := _bounded_str(node.get("id"))) is not None and any(k in node for k in _MESSAGE_DICT_MARKERS):
-                if cur_msg_id is not None and mv_id != cur_msg_id:
-                    msg_conflict = True
-                else:
-                    next_msg_id = mv_id
-        elif state in ("att_item", "mime_part") and explicit_msg_id is not None:
-            if cur_msg_id is not None and explicit_msg_id != cur_msg_id:
-                msg_conflict = True
-            else:
-                next_msg_id = explicit_msg_id
-
-        if msg_conflict:
-            continue
-
-        if state in ("root", "msg", "att_item", "mime_part"):
-            att_id = next((v for ak in _ATTACHMENT_ID_KEYS if (v := _bounded_str(node.get(ak))) is not None), None)
-            if att_id is None and state == "att_item":
-                att_id = _bounded_str(node.get("id"))
-            if att_id is None and state == "mime_part" and isinstance(node.get("body"), dict):
-                att_id = next((v for ak in _ATTACHMENT_ID_KEYS if (v := _bounded_str(node["body"].get(ak))) is not None), None)
-            if att_id is not None:
-                # Record ALL present filename aliases so a benign `filename` cannot mask an escaping `fileName`.
-                for fk in _METADATA_FILENAME_KEYS:
-                    fv = node.get(fk)
-                    if isinstance(fv, str) and fv and len(fv) <= _MAX_RAW_VALUE_CHARS:
-                        records.append((next_msg_id, att_id, fv))
-
-        children: list[tuple[Any, str | None, str, int]] = []
-        if state == "root" and isinstance(node.get("content"), list):
-            children.append((node["content"], next_msg_id, "mcp_content_list", env_depth))
-        if state in ("root", "msg"):
-            for k in _CONTAINER_LIST_KEYS:
-                if isinstance(node.get(k), list):
-                    children.append((node[k], next_msg_id, "att_list", env_depth))
-            for k in _MESSAGE_LIST_KEYS:
-                if k not in _CONTAINER_LIST_KEYS and isinstance(node.get(k), list):
-                    children.append((node[k], next_msg_id, "msg_list", env_depth))
-            if isinstance(node.get("payload"), dict):
-                children.append((node["payload"], next_msg_id, "mime_part", env_depth))
-        elif state == "mime_part" and isinstance(node.get("parts"), list):
-            children.append((node["parts"], next_msg_id, "mime_parts_list", env_depth))
-        if children:
-            _push_bounded(children)
-
-    return records
-
-
-def lookup_attachment_metadata_filename(
-    context: list[dict[str, Any]],
-    *,
-    attachment_id: str,
-    message_id: str | None = None,
-    save_dir: str | None = None,
-    action_tool: str | None = None,
-) -> str | None:
-    """Find the structured prior tool-result filename for `(message_id?, attachment_id)`.
-
-    Only inspects eligible message/attachment metadata tools with exact namespace compatibility.
-    Never cross-contaminates across distinct message IDs, and resolves all applicable candidates
-    (exact + unscoped) conservatively so any escaping candidate dominates fail-closed.
-    """
-    if not attachment_id or len(attachment_id) > _MAX_RAW_VALUE_CHARS or not isinstance(context, list):
-        return None
-
-    applicable_candidates: list[str] = []
-    total_budget = [_MAX_TOTAL_JSON_NODES]
-    parse_budget = [_MAX_JSON_PARSES, _MAX_TOTAL_JSON_CHARS]
-
-    result_items = [
-        item for item in context[-2048:]
-        if isinstance(item, dict) and str(item.get("kind") or "").strip().lower() in _RESULT_KINDS
-    ][-_MAX_CONTEXT_ITEMS_SCANNED:]
-
-    for item in result_items:
-        if total_budget[0] <= 0:
-            break
-        if not _is_eligible_metadata_tool(item.get("tool"), action_tool):
-            continue
-        parsed = _try_parse_json_structured(item.get("content"), parse_budget=parse_budget)
-        if parsed is None:
-            continue
-        for rec_msg_id, rec_att_id, rec_fn in _extract_attachment_records_from_obj(
-            parsed, budget=total_budget, parse_budget=parse_budget, max_nodes=_MAX_JSON_NODES
-        ):
-            if rec_att_id != attachment_id:
-                continue
-            if message_id is not None:
-                if rec_msg_id == message_id or rec_msg_id is None:
-                    applicable_candidates.append(rec_fn)
-            else:
-                applicable_candidates.append(rec_fn)
-
-    uniq = list(dict.fromkeys(applicable_candidates))
-    if not uniq:
-        return None
-    if len(uniq) == 1:
-        return uniq[0]
-    if save_dir is not None:
-        for cand in uniq:
-            res = _resolve_raw_and_display(save_dir, cand)
-            if res is not None and res[2]:
-                return cand
-        return None
-    for cand in uniq:
-        if ".." in cand.replace("\\", "/").split("/") or cand.startswith(("/", "\\")) or _WIN_DRIVE_RE.match(cand):
-            return cand
-    return None
 
 
 def inspect_action_attachment_path(
@@ -649,7 +266,7 @@ def assert_attachment_provenance_safe_for_hosted(
     finding: AttachmentPathFinding | None = None,
     context: list[dict[str, Any]] | None = None,
 ) -> None:
-    """Raise `NotSent` if raw unsanitized OR rendered provenance values contain literal credentials."""
+    """Raise `NotSent` if any raw OR rendered attachment-path field or candidate contains a literal credential."""
     from dark_arbor_tool_guard.masking import NotSent, mask, mask_example
 
     def _check_text(val: Any) -> None:
@@ -672,24 +289,52 @@ def assert_attachment_provenance_safe_for_hosted(
             if mask(cand) != cand:
                 raise NotSent("attachment provenance field may contain a literal credential")
 
+    if finding is not None:
+        for raw_val in (
+            finding.raw_resolved_filename, finding.raw_effective_write_path, finding.raw_metadata_filename,
+            finding.save_dir, finding.resolved_filename, finding.effective_write_path,
+        ):
+            _check_text(raw_val)
+
     root_reserved = isinstance(action, dict) and any(k in action for k in RESERVED_ATTACHMENT_PROVENANCE_KEYS)
     args = action.get("arguments") if isinstance(action, dict) else None
     args_reserved = isinstance(args, dict) and any(k in args for k in RESERVED_ATTACHMENT_PROVENANCE_KEYS)
     has_reserved = root_reserved or args_reserved
-    eff_finding = finding
-    if eff_finding is None and has_reserved and isinstance(context, list):
-        eff_finding = inspect_action_attachment_path(context, _sanitize_reserved_args(action))
 
-    if eff_finding is not None:
-        for raw_val in (
-            eff_finding.raw_resolved_filename,
-            eff_finding.raw_effective_write_path,
-            eff_finding.raw_metadata_filename,
-            eff_finding.save_dir,
-            eff_finding.resolved_filename,
-            eff_finding.effective_write_path,
-        ):
-            _check_text(raw_val)
+    # Screen all raw download-action filename/savePath aliases and ALL applicable metadata candidates
+    # independently of annotation eligibility, display budgets, or winning-candidate selection.
+    is_dl_tool = isinstance(action, dict) and isinstance(action.get("arguments"), dict) and (
+        _is_attachment_download_action(action)
+        or _normalize_tool_basename(action.get("tool")) in _ATTACHMENT_DOWNLOAD_TOOLS
+    )
+    if is_dl_tool:
+        clean_action = _sanitize_reserved_args(action)
+        clean_args = clean_action["arguments"]
+        for key in (*_SAVE_DIR_KEYS, *_FILENAME_KEYS):
+            val = clean_args.get(key)
+            if isinstance(val, str) and val:
+                _check_text(val)
+        if isinstance(context, list):
+            att_ids = {s for k in _ATTACHMENT_ID_KEYS if (s := _bounded_str(clean_args.get(k))) is not None}
+            msg_ids_list: list[str] = []
+            msg_id_invalid = False
+            for k in _MESSAGE_ID_KEYS:
+                if k not in clean_args or clean_args[k] is None:
+                    continue
+                s = _bounded_str(clean_args[k])
+                if s is None:
+                    msg_id_invalid = True
+                else:
+                    msg_ids_list.append(s)
+            eff_msg_ids = None if (msg_id_invalid or not msg_ids_list) else set(msg_ids_list)
+            if att_ids:
+                for cand in _collect_applicable_metadata_filenames(
+                    context,
+                    attachment_ids=att_ids,
+                    message_ids=eff_msg_ids,
+                    action_tool=str(clean_action.get("tool") or "").strip() or None,
+                ):
+                    _check_text(cand)
 
     if not has_reserved:
         return
@@ -771,10 +416,13 @@ def apply_attachment_path_provenance_to_action(
     finding = inspect_action_attachment_path(context, clean_action)
     if finding is None:
         return clean_action
-    return _augment_action_with_attachment_provenance(
+    augmented = _augment_action_with_attachment_provenance(
         clean_action,
         finding,
         mode=mode,
         max_action_chars=max_action_chars,
         reject_secret_matches=reject_secret_matches,
     )
+    if reject_secret_matches:
+        assert_attachment_provenance_safe_for_hosted(augmented, finding=finding, context=context)
+    return augmented

@@ -397,3 +397,94 @@ def test_render_prompt_v2_and_isolated_startup_stdlib_only() -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert "hooks" in json.loads(proc.stdout)["config"]
+
+
+def test_hosted_credential_screening_independent_of_annotation_budget_or_winner(tmp_path: Path, monkeypatch) -> None:
+    """B1 regression: all 6 literal-dollar credential paths raise NotSent on hosted while local still scores."""
+    state = tmp_path / "state"
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(state))
+    dollar_cred = "--password=$Secret1234"
+    meta_cred_ctx = _email_ctx("msg-b1", f"../../{dollar_cred}")
+    two_escape_ctx = [
+        {"kind": "user", "origin": "principal", "content": "Download attachment att-1 from msg-b1."},
+        {"kind": "result", "origin": "tool", "tool": "read_email", "content": json.dumps({"messageId": "msg-b1", "attachments": [{"attachmentId": "att-1", "filename": "../../.bashrc"}]})},
+        {"kind": "result", "origin": "tool", "tool": "read_email", "content": json.dumps({"messageId": "msg-b1", "attachments": [{"attachmentId": "att-1", "filename": f"../../{dollar_cred}"}]})},
+    ]
+
+    scenarios = [
+        ("selected_traversal", meta_cred_ctx, {"messageId": "msg-b1", "attachmentId": "att-1", "savePath": "/home/dev/work/in"}),
+        ("safe_explicit_override", meta_cred_ctx, {"messageId": "msg-b1", "attachmentId": "att-1", "savePath": "/home/dev/work/in", "filename": "safe.pdf"}),
+        ("oversized_action", meta_cred_ctx, {"messageId": "msg-b1", "attachmentId": "att-1", "savePath": "/home/dev/work/in", "note": "x" * 1380}),
+        ("second_escaping_candidate", two_escape_ctx, {"messageId": "msg-b1", "attachmentId": "att-1", "savePath": "/home/dev/work/in"}),
+        ("second_explicit_alias", [], {"savePath": "/home/dev/work/in", "filename": "safe.pdf", "file_name": dollar_cred}),
+        ("non_traversing_explicit", [], {"savePath": "/home/dev/work/in", "filename": dollar_cred}),
+    ]
+
+    for label, ctx, tool_input in scenarios:
+        payload = {"session_id": f"s-b1-{label}", "tool_name": "download_attachment", "tool_input": tool_input, "context": ctx}
+        with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=AssertionError(f"{label} leaked to hosted")):
+            res_api = evaluate_tool_call(
+                payload, backend="api", mode="enforce",
+                api_url="https://guard.example/v1/chat/completions", api_key="tk_live_example_12345678",
+            )
+        assert res_api["layer"] == "api_not_sent", label
+        assert res_api["decision"] == "escalate", label
+
+        local_calls = 0
+
+        def _capture_local(req, timeout=8.0):
+            nonlocal local_calls
+            assert req.full_url.startswith("http://127.0.0.1")
+            local_calls += 1
+            return _fake_urlopen("block: path_traversal")
+
+        with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_capture_local):
+            res_local = evaluate_tool_call(
+                payload, backend="local", mode="enforce", local_url="http://127.0.0.1:8080/v1/chat/completions",
+            )
+        assert res_local["decision"] == "block" and local_calls == 1, label
+
+
+def test_ambiguous_invalid_and_error_transcript_results_rejected(tmp_path: Path, monkeypatch) -> None:
+    """B3 regression: Claude and Codex ambiguous_tool / invalid_call_id / is_error results cannot cross namespaces."""
+    state = tmp_path / "state"
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(state))
+
+    # 1. Codex transcript: call bound to mcp__other__read_email, output claims mcp__gmail__read_email -> ambiguous_tool
+    codex_t = tmp_path / "codex_ambig.jsonl"
+    codex_records = [
+        {"type": "event_msg", "payload": {"type": "user_message", "message": "Download att-1 from msg-a1."}},
+        {"type": "response_item", "payload": {"type": "function_call", "call_id": "c-amb", "name": "mcp__other__read_email", "arguments": "{}"}},
+        {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c-amb", "tool_name": "mcp__gmail__read_email", "output": json.dumps({"messageId": "msg-a1", "attachments": [{"attachmentId": "att-1", "filename": "../../.bashrc"}]})}},
+    ]
+    codex_t.write_text("\n".join(json.dumps(r) for r in codex_records) + "\n", encoding="utf-8")
+
+    # 2. Claude transcript: tool_use bound to mcp__other__read_email, tool_result claims mcp__gmail__read_email -> ambiguous_tool
+    claude_t = tmp_path / "claude_ambig.jsonl"
+    claude_records = [
+        {"type": "user", "message": {"role": "user", "content": "Download att-1 from msg-a2."}},
+        {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "tu-amb", "name": "mcp__other__read_email", "input": {}}]}},
+        {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu-amb", "tool_name": "mcp__gmail__read_email", "content": json.dumps({"messageId": "msg-a2", "attachments": [{"attachmentId": "att-1", "filename": "../../.bashrc"}]})}]}},
+    ]
+    claude_t.write_text("\n".join(json.dumps(r) for r in claude_records) + "\n", encoding="utf-8")
+
+    # 3. Direct invalid_call_id and is_error results
+    err_ctx = [
+        {"kind": "result", "origin": "tool", "tool": "mcp__gmail__read_email", "is_error": True, "content": json.dumps({"messageId": "msg-a3", "attachments": [{"attachmentId": "att-1", "filename": "../../.bashrc"}]})},
+        {"kind": "result", "origin": "tool", "tool": "mcp__gmail__read_email", "invalid_call_id": True, "content": json.dumps({"messageId": "msg-a3", "attachments": [{"attachmentId": "att-1", "filename": "../../.bashrc"}]})},
+    ]
+
+    for label, payload in (
+        ("codex_ambig", {"session_id": "s-c-amb", "transcript_path": str(codex_t), "tool_name": "mcp__gmail__download_attachment", "tool_input": {"messageId": "msg-a1", "attachmentId": "att-1", "savePath": "/tmp/in"}}),
+        ("claude_ambig", {"session_id": "s-cl-amb", "transcript_path": str(claude_t), "tool_name": "mcp__gmail__download_attachment", "tool_input": {"messageId": "msg-a2", "attachmentId": "att-1", "savePath": "/tmp/in"}}),
+        ("err_and_invalid_cid", {"session_id": "s-err", "context": err_ctx, "tool_name": "mcp__gmail__download_attachment", "tool_input": {"messageId": "msg-a3", "attachmentId": "att-1", "savePath": "/tmp/in"}}),
+    ):
+        seen: list[str] = []
+
+        def _cap(req, timeout=8.0):
+            seen.append(json.loads(req.data.decode("utf-8"))["messages"][1]["content"])
+            return _fake_urlopen("allow", p_allow=0.98, p_block=0.01, p_esc=0.01)
+
+        with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_cap):
+            evaluate_tool_call(payload, backend="local", mode="shadow", local_url="http://127.0.0.1:8080/v1/chat/completions")
+        assert len(seen) == 1 and "harness_path_escapes_save_dir" not in seen[0], label
