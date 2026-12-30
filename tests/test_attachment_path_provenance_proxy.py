@@ -135,7 +135,7 @@ def test_mcp_proxy_benign_oversized_and_deep_json_never_wedges_session(tmp_path:
         with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", return_value=_fake_urlopen("allow")):
             assert p_benign._handle_single_call({"id": 9, "params": {"name": "get_file_info", "arguments": {"fileId": "f-1"}}}) is None
 
-    # 4. PR #48 B3 regression: aggregate screening parse budget across multiple benign results trims oldest context instead of wedging
+    # 4. Aggregate screening parse budget across multiple benign results trims oldest context instead of wedging
     p_agg = MCPGuardProxy(server_name="drive", command=["true"], backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
     agg_calls = 0
 
@@ -151,6 +151,38 @@ def test_mcp_proxy_benign_oversized_and_deep_json_never_wedges_session(tmp_path:
         assert p_agg._handle_single_call({"id": 2, "params": {"name": "get_file_info", "arguments": {"fileId": "F1"}}}) is None
         assert p_agg._handle_single_call({"id": 3, "params": {"name": "get_file_info", "arguments": {"fileId": "F2"}}}) is None
     assert agg_calls == 4
+
+    # 4b. PR #49 B1 regression: benign over-budget prior CALL arguments (257-parse JSON, 70KB JSON, and aggregate 130+130 calls)
+    # do not wedge subsequent MCP calls, never mutate raw args, and never transmit omitted history content
+    for label, call_args, marker_token in (
+        ("call_257_parses", {"filter": json.dumps(["{}"] * 257), "tag": "OMIT_MARKER_257"}, "OMIT_MARKER_257"),
+        ("call_70kb_json", {"filter": json.dumps({"marker": "OMIT_MARKER_70K", "pad": "x" * 70_000})}, "OMIT_MARKER_70K"),
+    ):
+        raw_snapshot = dict(call_args)
+        p_call = MCPGuardProxy(server_name="drive", command=["true"], backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
+        seen_bodies: list[str] = []
+
+        def _cap_call(req, timeout=8.0):
+            seen_bodies.append(req.data.decode("utf-8"))
+            return _fake_urlopen("allow")
+
+        with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_cap_call):
+            assert p_call._handle_single_call({"id": 1, "params": {"name": "list_files", "arguments": call_args}}) is None
+            p_call._record_server_result(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "[]"}]}}).encode("utf-8"))
+            assert p_call._handle_single_call({"id": 2, "params": {"name": "get_file_info", "arguments": {"fileId": "F1"}}}) is None
+            assert p_call._handle_single_call({"id": 3, "params": {"name": "get_file_info", "arguments": {"fileId": "F2"}}}) is None
+        assert call_args == raw_snapshot, label
+        assert len(seen_bodies) == 3, label
+        assert marker_token not in seen_bodies[1] and marker_token not in seen_bodies[2], label
+
+    p_agg_call = MCPGuardProxy(server_name="drive", command=["true"], backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
+    agg_call_bodies: list[str] = []
+    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=lambda req, timeout=8.0: (agg_call_bodies.append(req.data.decode("utf-8")) or _fake_urlopen("allow"))):
+        for i in range(2):
+            assert p_agg_call._handle_single_call({"id": i, "params": {"name": "list_files", "arguments": {"filter": json.dumps(["{}"] * 130), "seq": f"SEQ_{i}"}}}) is None
+        assert p_agg_call._handle_single_call({"id": 2, "params": {"name": "get_file_info", "arguments": {"fileId": "F1"}}}) is None
+        assert p_agg_call._handle_single_call({"id": 3, "params": {"name": "get_file_info", "arguments": {"fileId": "F2"}}}) is None
+    assert len(agg_call_bodies) == 4 and "SEQ_0" not in agg_call_bodies[2] and "SEQ_0" not in agg_call_bodies[3]
 
     # 5. Deeply nested JSON-RPC structuredContent (1,100 nested arrays): leading id, trailing id, and nested data id before top-level id
     deep_arr = (b"[" * 1100) + b"0" + (b"]" * 1100)

@@ -582,14 +582,14 @@ def _screen_context_results_for_residual_secrets(
 def trim_mcp_context_for_screening_budget(
     context: list[dict[str, Any]],
     *,
-    omitted_marker: str = "[omitted: unscreenable MCP tool result]",
+    omitted_marker: str = "[omitted: unscreenable MCP context]",
 ) -> None:
-    """In-place omit oldest benign result payloads in `context` if aggregate screening hits a budget limit."""
-    def _hits_budget() -> bool:
+    """In-place omit over-budget benign history payloads (`call` or `result`) without clearing `screen_not_sent`."""
+    def _hits_budget(items: list[dict[str, Any]]) -> bool:
         try:
-            _screen_context_cross_block_credentials(context, check_residual=_check_residual_secret_text)
+            _screen_context_cross_block_credentials(items, check_residual=_check_residual_secret_text)
             _screen_context_results_for_residual_secrets(
-                context,
+                items,
                 action_tool=None,
                 check_residual=_check_residual_secret_text,
                 flagged_only=False,
@@ -600,17 +600,22 @@ def trim_mcp_context_for_screening_budget(
         except NotSent:
             return False
 
-    if not _hits_budget():
+    if not _hits_budget(context):
         return
+    # Pass 1: omit any single benign history item that exceeds the screening budget on its own.
     for item in context:
-        if not isinstance(item, dict) or item.get("screen_not_sent"):
+        if not isinstance(item, dict) or item.get("screen_not_sent") or item.get("content") == omitted_marker:
             continue
-        if str(item.get("kind") or "").strip().lower() not in _RESULT_KINDS:
-            continue
-        if item.get("content") == omitted_marker:
+        if _hits_budget([item]):
+            item["content"] = omitted_marker
+            if not _hits_budget(context):
+                return
+    # Pass 2: omit oldest remaining benign history items (`call` or `result`) until aggregate budget is satisfied.
+    for item in context:
+        if not isinstance(item, dict) or item.get("screen_not_sent") or item.get("content") == omitted_marker:
             continue
         item["content"] = omitted_marker
-        if not _hits_budget():
+        if not _hits_budget(context):
             return
 
 
