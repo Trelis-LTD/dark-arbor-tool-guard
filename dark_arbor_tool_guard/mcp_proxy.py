@@ -11,6 +11,7 @@ Supports both newline-delimited JSON-RPC (standard MCP stdio) and `Content-Lengt
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import queue
@@ -20,13 +21,104 @@ import threading
 import uuid
 from typing import Any, BinaryIO
 
+from dark_arbor_tool_guard.attachment_path_metadata import _MAX_RESULT_JSON_CHARS
+from dark_arbor_tool_guard.attachment_path_provenance import classify_mcp_result_credential_risk
 from dark_arbor_tool_guard.hook import evaluate_tool_call
 from dark_arbor_tool_guard.hosted_key import configured_api_url, hosted_api_key, is_valid_http_url
+from dark_arbor_tool_guard.masking import mask as mask_value
 from dark_arbor_tool_guard.server import local_url as server_local_url
 
 _MAX_CONTEXT_EVENTS = 16
 _MAX_RESULT_CHARS = 1600
+_MAX_RESULT_BLOCKS = 16
+_MAX_SCAN_BLOCKS = 64
 _SHADOW_FLUSH_TIMEOUT_S = 2.0
+_UNTRUSTED_FLAGS = ("is_error", "isError", "ambiguous_tool", "invalid_call_id")
+_OMITTED_UNSCREENABLE_RESULT = "[omitted: unscreenable MCP tool result]"
+_MAX_RECURSION_ID_SCAN_BYTES = 4_000_000
+
+
+def _scan_json_string_end(raw: bytes, start: int) -> int:
+    """Return index right after closing `"` for a JSON string starting at `raw[start] == b'"'`, or `-1`."""
+    i = start + 1
+    n = len(raw)
+    while i < n:
+        b = raw[i]
+        if b == 92:  # backslash
+            i += 2
+            continue
+        if b == 34:  # '"'
+            return i + 1
+        i += 1
+    return -1
+
+
+def _extract_top_level_jsonrpc_result_id(raw: bytes) -> str | None:
+    """Iteratively extract the top-level JSON-RPC `id` key from a deeply nested result object without recursion."""
+    n = len(raw)
+    if n == 0 or n > _MAX_RECURSION_ID_SCAN_BYTES:
+        return None
+    i = 0
+    while i < n and raw[i] in b" \t\r\n":
+        i += 1
+    if i >= n or raw[i] != 123:  # '{'
+        return None
+    depth = 0
+    top_id_key: str | None = None
+    has_top_result = False
+    while i < n:
+        b = raw[i]
+        if b == 34:  # '"'
+            end = _scan_json_string_end(raw, i)
+            if end < 0:
+                return None
+            if depth == 1:
+                j = end
+                while j < n and raw[j] in b" \t\r\n":
+                    j += 1
+                if j < n and raw[j] == 58:  # ':'
+                    try:
+                        key_name = json.loads(raw[i:end].decode("utf-8"))
+                    except (ValueError, UnicodeDecodeError):
+                        key_name = None
+                    if key_name == "result":
+                        has_top_result = True
+                    elif key_name == "id" and top_id_key is None:
+                        k = j + 1
+                        while k < n and raw[k] in b" \t\r\n":
+                            k += 1
+                        if k < n and raw[k] == 34:  # string id
+                            vend = _scan_json_string_end(raw, k)
+                            if vend < 0:
+                                return None
+                            try:
+                                top_id_key = json.dumps(json.loads(raw[k:vend].decode("utf-8")), sort_keys=True)
+                            except (ValueError, UnicodeDecodeError):
+                                return None
+                            i = vend
+                            continue
+                        if k < n and (raw[k] == 45 or 48 <= raw[k] <= 57):  # number id
+                            vend = k + 1
+                            while vend < n and raw[vend] in b"0123456789.eE+-":
+                                vend += 1
+                            try:
+                                top_id_key = json.dumps(json.loads(raw[k:vend].decode("utf-8")), sort_keys=True)
+                            except (ValueError, UnicodeDecodeError):
+                                return None
+                            i = vend
+                            continue
+                    i = j + 1
+                    continue
+            i = end
+            continue
+        if b in (123, 91):  # '{', '['
+            depth += 1
+        elif b in (125, 93):  # '}', ']'
+            depth -= 1
+            if depth <= 0:
+                break
+        i += 1
+    return top_id_key if has_top_result else None
 
 
 def read_jsonrpc_frame(stream: BinaryIO) -> tuple[bytes, bytes, str] | None:
@@ -100,22 +192,108 @@ def _blocked_response(req_id: Any, reason: str) -> dict[str, Any]:
     }
 
 
-def _extract_result_text(result_obj: Any) -> str:
-    if isinstance(result_obj, dict):
-        content = result_obj.get("content")
-        if isinstance(content, list):
-            parts = [
-                str(b.get("text") or "").strip()
-                for b in content
-                if isinstance(b, dict) and b.get("type") == "text"
-            ]
-            joined = "\n".join(p for p in parts if p)
-            if joined:
-                return joined[:_MAX_RESULT_CHARS]
+def _collect_bounded_text_blocks(
+    result_obj: Any,
+) -> tuple[list[tuple[str, dict[str, bool]]] | None, list[Any] | None, bool, bool]:
+    """Collect up to `_MAX_RESULT_BLOCKS` text blocks within `_MAX_RESULT_CHARS`, tracking truncation and >65KB raw size."""
+    if not isinstance(result_obj, dict):
+        return (None, None, False, False)
+    content = result_obj.get("content")
+    if not isinstance(content, list):
+        return (None, None, False, False)
+    blocks: list[tuple[str, dict[str, bool]]] = []
+    scanned: list[Any] = []
+    remaining = _MAX_RESULT_CHARS
+    truncated = len(content) > _MAX_SCAN_BLOCKS
+    oversized_raw = len(content) > _MAX_SCAN_BLOCKS
+    raw_total = 0
+    for idx, b in enumerate(itertools.islice(content, _MAX_SCAN_BLOCKS)):
+        scanned.append(b)
+        if not isinstance(b, dict) or b.get("type") != "text":
+            continue
+        raw = b.get("text")
+        if not isinstance(raw, str):
+            continue
+        raw_total += len(raw)
+        if len(raw) > _MAX_RESULT_JSON_CHARS or raw_total > _MAX_RESULT_JSON_CHARS:
+            oversized_raw = True
+        text = raw.strip()
+        if not text:
+            continue
+        sep = 1 if blocks else 0
+        if remaining <= sep:
+            truncated = True
+            continue
+        if len(text) > remaining - sep:
+            truncated = True
+        chunk = text[: remaining - sep]
+        if chunk:
+            bflags = {f: True for f in _UNTRUSTED_FLAGS if b.get(f)}
+            blocks.append((chunk, bflags))
+            remaining -= len(chunk) + sep
+        if len(blocks) >= _MAX_RESULT_BLOCKS or remaining <= 0:
+            if idx + 1 < len(content):
+                truncated = True
+            # Still check remaining scanned blocks for >65KB raw size.
+            for rem_b in itertools.islice(content, idx + 1, _MAX_SCAN_BLOCKS):
+                if isinstance(rem_b, dict) and isinstance(rem_b.get("text"), str):
+                    raw_total += len(rem_b["text"])
+                    if len(rem_b["text"]) > _MAX_RESULT_JSON_CHARS or raw_total > _MAX_RESULT_JSON_CHARS:
+                        oversized_raw = True
+                        break
+            break
+    return (blocks, scanned, truncated, oversized_raw)
+
+
+def _serialize_bounded_result(result_obj: Any, scanned_content: list[Any] | None = None) -> tuple[str, bool, bool]:
+    was_truncated = False
+    if isinstance(result_obj, dict) and scanned_content is not None:
+        raw_content = result_obj.get("content")
+        if isinstance(raw_content, list) and len(raw_content) > len(scanned_content):
+            was_truncated = True
+        result_obj = {**result_obj, "content": scanned_content}
     try:
-        return json.dumps(result_obj, ensure_ascii=True)[:_MAX_RESULT_CHARS]
-    except (TypeError, ValueError):
-        return str(result_obj)[:_MAX_RESULT_CHARS]
+        raw = json.dumps(result_obj, ensure_ascii=True)
+    except (TypeError, ValueError, RecursionError):
+        try:
+            raw = str(result_obj)
+        except RecursionError:
+            return (_OMITTED_UNSCREENABLE_RESULT, True, True)
+    if len(raw) > _MAX_RESULT_CHARS:
+        was_truncated = True
+    return (raw[:_MAX_RESULT_CHARS], was_truncated, len(raw) > _MAX_RESULT_JSON_CHARS)
+
+
+def _extract_result_content_with_meta(result_obj: Any) -> tuple[Any, bool, dict[str, bool], bool, bool]:
+    """Return `(bounded_content, was_truncated, collapsed_flags, has_cross_block_secret, oversized_raw)`."""
+    blocks, scanned, truncated, oversized_raw = _collect_bounded_text_blocks(result_obj)
+    if blocks:
+        if len(blocks) == 1:
+            return (blocks[0][0], truncated, blocks[0][1], False, oversized_raw)
+        texts = [t for t, _ in blocks]
+        all_flags = {f: True for _, bf in blocks for f in bf}
+        masked_blocks = [str(mask_value(t)) for t in texts]
+        masked_joined = "\n".join(masked_blocks)
+        cross_block_secret = mask_value(masked_joined) != masked_joined
+        has_json_block = any(t.startswith(("{", "[", '"')) for t in texts)
+        if not has_json_block:
+            return ("\n".join(texts), truncated, all_flags, cross_block_secret, oversized_raw)
+        if not cross_block_secret or masked_blocks != texts:
+            return ({"content": [{"type": "text", "text": t, **bf} for t, bf in blocks]}, truncated, {}, cross_block_secret, oversized_raw)
+        return ("\n".join(texts), truncated, all_flags, cross_block_secret, oversized_raw)
+    raw, was_truncated, raw_over = _serialize_bounded_result(result_obj, scanned)
+    return (raw, was_truncated, {}, False, oversized_raw or raw_over)
+
+
+def _extract_result_content(result_obj: Any) -> Any:
+    return _extract_result_content_with_meta(result_obj)[0]
+
+
+def _extract_result_text(result_obj: Any) -> str:
+    blocks, scanned, _, _ = _collect_bounded_text_blocks(result_obj)
+    if blocks:
+        return "\n".join(t for t, _ in blocks)
+    return _serialize_bounded_result(result_obj, scanned)[0]
 
 
 class MCPGuardProxy:
@@ -166,7 +344,7 @@ class MCPGuardProxy:
 
     def _snapshot_context(self) -> list[dict[str, Any]]:
         with self._ctx_lock:
-            return list(self._context)
+            return [dict(e) for e in self._context]
 
     def _score_call(
         self,
@@ -223,31 +401,62 @@ class MCPGuardProxy:
                 if frame is None:
                     return
                 raw, payload, _ = frame
-                self._write_client(client_out, raw)
                 if payload:
                     self._record_server_result(payload)
+                self._write_client(client_out, raw)
         except OSError:
             return
 
     def _record_server_result(self, payload: bytes) -> None:
         try:
             parsed = json.loads(payload.decode("utf-8"))
+        except RecursionError:
+            # Deeply nested JSON-RPC responses must not crash the reader loop; recover only the top-level id.
+            key = _extract_top_level_jsonrpc_result_id(payload)
+            if key is not None:
+                with self._ctx_lock:
+                    tname = self._pending_calls.pop(key, None)
+                if tname:
+                    self._append_context({
+                        "kind": "result",
+                        "origin": "tool",
+                        "tool": f"mcp__{self.server_name}__{tname}",
+                        "content": _OMITTED_UNSCREENABLE_RESULT,
+                    })
+            return
         except (ValueError, UnicodeDecodeError):
             return
         items = parsed if isinstance(parsed, list) else [parsed]
         for msg in items:
             if not isinstance(msg, dict) or "id" not in msg or "result" not in msg:
                 continue
-            key = json.dumps(msg["id"], sort_keys=True)
+            try:
+                key = json.dumps(msg["id"], sort_keys=True)
+            except (TypeError, ValueError, RecursionError):
+                continue
             with self._ctx_lock:
                 tname = self._pending_calls.pop(key, None)
             if tname:
-                self._append_context({
+                res_obj = msg["result"]
+                extracted, _was_truncated, collapsed_flags, cross_block_secret, oversized_raw = _extract_result_content_with_meta(res_obj)
+                ev: dict[str, Any] = {
                     "kind": "result",
                     "origin": "tool",
                     "tool": f"mcp__{self.server_name}__{tname}",
-                    "content": _extract_result_text(msg["result"]),
-                })
+                    "content": extracted,
+                }
+                if isinstance(res_obj, dict):
+                    for flag in _UNTRUSTED_FLAGS:
+                        if res_obj.get(flag):
+                            ev["is_error" if flag == "isError" else flag] = True
+                for flag in collapsed_flags:
+                    ev["is_error" if flag == "isError" else flag] = True
+                risk = "credential" if cross_block_secret else classify_mcp_result_credential_risk(extracted)
+                if risk == "credential":
+                    ev["screen_not_sent"] = True
+                elif risk == "budget_exceeded" or oversized_raw:
+                    ev["oversized_unscreened"] = True
+                self._append_context(ev)
 
     def _handle_single_call(
         self,
