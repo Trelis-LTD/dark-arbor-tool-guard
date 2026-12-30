@@ -201,9 +201,9 @@ def _extract_metadata_id(
     sources: tuple[dict[str, Any], ...],
     keys: tuple[str, ...],
     *,
-    generic_id_source: dict[str, Any] | None = None,
+    generic_id_sources: tuple[dict[str, Any], ...] = (),
 ) -> tuple[str | None, bool]:
-    """Return `(value_or_none, conflicted_or_invalid)` across all synonym ID keys (and optional generic `id`)."""
+    """Return `(value_or_none, conflicted_or_invalid)` across all synonym ID keys (and optional generic `id`s)."""
     value: str | None = None
     for src in sources:
         for k in keys:
@@ -218,8 +218,10 @@ def _extract_metadata_id(
             if value is not None and value != s:
                 return (None, True)
             value = s
-    if generic_id_source is not None and "id" in generic_id_source and generic_id_source["id"] is not None:
-        gid = _bounded_str(generic_id_source["id"])
+    for gsrc in generic_id_sources:
+        if "id" not in gsrc or gsrc["id"] is None:
+            continue
+        gid = _bounded_str(gsrc["id"])
         if gid is None:
             return (None, True)
         if value is not None and value != gid:
@@ -364,6 +366,8 @@ def _extract_attachment_records_from_obj(
 
         if not isinstance(node, dict):
             continue
+        if state == "root" and (node.get("isError") or node.get("is_error")):
+            continue
 
         has_explicit_msg_id = any(k in node and node[k] is not None for k in _MESSAGE_ID_KEYS)
         has_msg_container = any(k in node for k in (*_MESSAGE_DICT_MARKERS, *_CONTAINER_LIST_KEYS, *_MESSAGE_LIST_KEYS))
@@ -378,7 +382,7 @@ def _extract_attachment_records_from_obj(
         next_msg_id = cur_msg_id
         msg_conflict = False
         explicit_msg_id, explicit_msg_bad = _extract_metadata_id(
-            (node,), _MESSAGE_ID_KEYS, generic_id_source=node if is_msg_dict else None
+            (node,), _MESSAGE_ID_KEYS, generic_id_sources=(node,) if is_msg_dict else ()
         )
         if explicit_msg_bad:
             msg_conflict = True
@@ -392,8 +396,9 @@ def _extract_attachment_records_from_obj(
 
         if state in ("root", "msg", "att_item", "mime_part"):
             id_sources = (node, node["body"]) if state == "mime_part" and isinstance(node.get("body"), dict) else (node,)
-            gid_src = node if is_att_dict else None
-            att_id, att_id_bad = _extract_metadata_id(id_sources, _ATTACHMENT_ID_KEYS, generic_id_source=gid_src)
+            att_id, att_id_bad = _extract_metadata_id(
+                id_sources, _ATTACHMENT_ID_KEYS, generic_id_sources=id_sources if is_att_dict else ()
+            )
             if not att_id_bad and att_id is not None:
                 # Record ALL present filename aliases so a benign `filename` cannot mask an escaping `fileName`.
                 for fk in _METADATA_FILENAME_KEYS:

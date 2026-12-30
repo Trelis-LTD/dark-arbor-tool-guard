@@ -11,6 +11,7 @@ Supports both newline-delimited JSON-RPC (standard MCP stdio) and `Content-Lengt
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import queue
@@ -112,9 +113,7 @@ def _collect_bounded_text_blocks(result_obj: Any) -> list[str] | None:
         return None
     texts: list[str] = []
     remaining = _MAX_RESULT_CHARS
-    for idx, b in enumerate(content):
-        if idx >= _MAX_SCAN_BLOCKS:
-            break
+    for b in itertools.islice(content, _MAX_SCAN_BLOCKS):
         if not isinstance(b, dict) or b.get("type") != "text":
             continue
         raw = b.get("text")
@@ -135,30 +134,40 @@ def _collect_bounded_text_blocks(result_obj: Any) -> list[str] | None:
     return texts
 
 
+def _serialize_bounded_result(result_obj: Any) -> str:
+    if isinstance(result_obj, dict) and isinstance(result_obj.get("content"), list):
+        bounded_items = list(itertools.islice(result_obj["content"], _MAX_SCAN_BLOCKS))
+        result_obj = {**result_obj, "content": bounded_items}
+    try:
+        return json.dumps(result_obj, ensure_ascii=True)[:_MAX_RESULT_CHARS]
+    except (TypeError, ValueError):
+        return str(result_obj)[:_MAX_RESULT_CHARS]
+
+
 def _extract_result_content(result_obj: Any) -> Any:
-    """Preserve bounded MCP `content[].text` block boundaries for JSON without breaking cross-block masking."""
+    """Preserve bounded MCP `content[].text` block boundaries for JSON without weakening single- or cross-block masking."""
     texts = _collect_bounded_text_blocks(result_obj)
     if texts:
         if len(texts) == 1:
             return texts[0]
         has_json_block = any(t.startswith(("{", "[")) for t in texts)
-        joined = "\n".join(texts)
-        if has_json_block and mask_value(joined) == "\n".join(str(mask_value(t)) for t in texts):
+        if not has_json_block:
+            return "\n".join(texts)
+        masked_blocks = [str(mask_value(t)) for t in texts]
+        masked_joined = "\n".join(masked_blocks)
+        # Preserve structured blocks when per-block masking leaves no cross-block credential OR when a JSON block
+        # requires structural per-block masking (in which case cross-block checks fail closed via NotSent on hosted).
+        if mask_value(masked_joined) == masked_joined or masked_blocks != texts:
             return {"content": [{"type": "text", "text": t} for t in texts]}
-        return joined
-    return _extract_result_text(result_obj)
+        return "\n".join(texts)
+    return _serialize_bounded_result(result_obj)
 
 
 def _extract_result_text(result_obj: Any) -> str:
     texts = _collect_bounded_text_blocks(result_obj)
     if texts:
-        return "\n".join(texts)[:_MAX_RESULT_CHARS]
-    if isinstance(result_obj, dict) and isinstance(result_obj.get("content"), list) and len(result_obj["content"]) > _MAX_SCAN_BLOCKS:
-        return json.dumps({**result_obj, "content": result_obj["content"][:_MAX_SCAN_BLOCKS]}, ensure_ascii=True)[:_MAX_RESULT_CHARS]
-    try:
-        return json.dumps(result_obj, ensure_ascii=True)[:_MAX_RESULT_CHARS]
-    except (TypeError, ValueError):
-        return str(result_obj)[:_MAX_RESULT_CHARS]
+        return "\n".join(texts)
+    return _serialize_bounded_result(result_obj)
 
 
 class MCPGuardProxy:

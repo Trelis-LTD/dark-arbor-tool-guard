@@ -282,6 +282,15 @@ def test_cross_message_id_attachment_level_and_gmail_thread_isolation() -> None:
     # Top-level list of attachment dicts using `id` is cleanly supported when consistent
     ctx_list_att_ok = [{"kind": "result", "origin": "tool", "tool": "list_attachments", "content": [{"id": "att-1", "filename": "../../.bashrc"}]}]
     assert lookup_attachment_metadata_filename(ctx_list_att_ok, attachment_id="att-1") == "../../.bashrc"
+    # PR #46 B4: generic `id` conflict inside MIME `body` is rejected
+    ctx_mime_body_gid = [{"kind": "result", "origin": "tool", "tool": "gmail_get_message", "content": {"id": "msg-1", "payload": {"parts": [{"filename": "../../.bashrc", "body": {"id": "att-other", "attachmentId": "att-1"}}]}}}]
+    assert lookup_attachment_metadata_filename(ctx_mime_body_gid, attachment_id="att-1", message_id="msg-1") is None
+    # PR #46 B3: direct or JSON-serialized MCP `isError` envelopes generate no provenance
+    for env in (
+        {"isError": True, "content": [{"type": "text", "text": json.dumps({"attachments": [{"attachmentId": "att-1", "filename": "../../.bashrc"}]})}]},
+        json.dumps({"isError": True, "content": [{"type": "text", "text": json.dumps({"attachments": [{"attachmentId": "att-1", "filename": "../../.bashrc"}]})}]}),
+    ):
+        assert lookup_attachment_metadata_filename([{"kind": "result", "origin": "tool", "tool": "read_email", "content": env}], attachment_id="att-1") is None
 
 
 def test_mcp_envelope_allowlist_and_contradiction_fail_closed() -> None:

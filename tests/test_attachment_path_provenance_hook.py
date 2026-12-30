@@ -685,11 +685,31 @@ def test_pr44_b1_b2_b3_b4_limits_generic_ids_mcp_proxy_and_fallback_screening(tm
                 p_cb._handle_single_call({"id": 21, "params": {"name": "gmail_export_file", "arguments": {"file_id": "F1"}}})
             assert all("TestValue1234" not in body for body in sent_bodies)
 
-    # Direct pre-structured cross-block credential in context also fails closed with NotSent
-    direct_cb_ctx = [{"kind": "result", "origin": "tool", "tool": "read_email", "content": {"content": [{"type": "text", "text": "password:"}, {"type": "text", "text": "TestValue1234"}]}}]
-    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=AssertionError("cross-block leaked")):
-        res_cb = evaluate_tool_call(
-            {"session_id": "s-cb-direct", "tool_name": "download_attachment", "tool_input": {"savePath": "/tmp/in", "attachmentId": "A"}, "context": direct_cb_ctx},
-            backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678",
-        )
-    assert res_cb["layer"] == "api_not_sent"
+    # PR #46 B1: mixed JSON-secret block + plain block (and + cross-block secret) NEVER leaks under either isError state
+    for is_err in (False, True):
+        for blocks in (
+            [{"type": "text", "text": json.dumps({"password": "JsonSecretValue99"})}, {"type": "text", "text": "plain note"}],
+            [{"type": "text", "text": json.dumps({"password": "JsonSecretValue99"})}, {"type": "text", "text": "password:"}, {"type": "text", "text": "TestValue1234"}],
+        ):
+            p_m = MCPGuardProxy(server_name="gmail", command=["true"], backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678")
+            p_m._pending_calls["22"] = "read_email"
+            p_m._record_server_result(json.dumps({"jsonrpc": "2.0", "id": 22, "result": {"isError": is_err, "content": blocks}}).encode("utf-8"))
+            sent_m: list[str] = []
+            with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=lambda req, timeout=8.0: (sent_m.append(req.data.decode("utf-8")) or _fake_urlopen("allow", p_allow=0.98, p_block=0.01, p_esc=0.01))):
+                p_m._handle_single_call({"id": 23, "params": {"name": "get_file_info", "arguments": {"fileId": "F1"}}})
+            assert all("JsonSecretValue99" not in b and "TestValue1234" not in b for b in sent_m)
+
+    # PR #46 B2: direct cross-block credential protection applies independently of namespace, action type, or envelope shape
+    for label, tool_name, tool_input, content in (
+        ("other_ns", "mcp__gmail__download_attachment", {"savePath": "/tmp/in", "attachmentId": "A"}, {"content": [{"type": "text", "text": "password:"}, {"type": "text", "text": "TestValue1234"}]}),
+        ("get_file_info", "get_file_info", {"fileId": "F1"}, {"content": [{"type": "text", "text": "password:"}, {"type": "text", "text": "TestValue1234"}]}),
+        ("direct_list", "get_file_info", {"fileId": "F1"}, [{"type": "text", "text": "password:"}, {"type": "text", "text": "TestValue1234"}]),
+        ("json_str_env", "get_file_info", {"fileId": "F1"}, json.dumps({"content": [{"type": "text", "text": "password:"}, {"type": "text", "text": "TestValue1234"}]})),
+    ):
+        ctx_cb = [{"kind": "result", "origin": "tool", "tool": "mcp__other__read_email", "content": content}]
+        with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=AssertionError(f"{label} leaked")):
+            res_cb = evaluate_tool_call(
+                {"session_id": f"s-b2-{label}", "tool_name": tool_name, "tool_input": tool_input, "context": ctx_cb},
+                backend="api", mode="enforce", api_url="https://guard.example/v1", api_key="tk_live_12345678",
+            )
+        assert res_cb["layer"] == "api_not_sent", label

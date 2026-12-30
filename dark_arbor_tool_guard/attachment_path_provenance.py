@@ -59,6 +59,7 @@ from dark_arbor_tool_guard.attachment_path_metadata import (
     _resolve_raw_and_display,
     _sanitize_for_display,
     _split_tool_namespace_and_base,
+    _try_parse_json_structured,
     lookup_attachment_metadata_filename,
     resolve_effective_write_path,
 )
@@ -268,6 +269,55 @@ def _neutralize_literal_dollars(text: str) -> str:
     return out.replace("$", "x")
 
 
+def _extract_block_texts_for_cross_block_check(raw_content: Any, *, parse_budget: list[int]) -> list[str]:
+    """Extract bounded text-block lists from direct lists, MCP envelopes, or JSON-serialized envelopes."""
+    block_list: list[Any] | None = None
+    if isinstance(raw_content, list):
+        block_list = raw_content
+    elif isinstance(raw_content, dict) and isinstance(raw_content.get("content"), list):
+        block_list = raw_content["content"]
+    elif isinstance(raw_content, str):
+        stripped = raw_content.strip()
+        if stripped.startswith(("{", "[")) and '"text"' in stripped:
+            parsed = _try_parse_json_structured(stripped, parse_budget=parse_budget)
+            if isinstance(parsed, list):
+                block_list = parsed
+            elif isinstance(parsed, dict) and isinstance(parsed.get("content"), list):
+                block_list = parsed["content"]
+    if not block_list:
+        return []
+    out: list[str] = []
+    for b in block_list[:_MAX_CONTAINER_ITEMS_PER_NODE]:
+        if isinstance(b, dict) and b.get("type") in ("text", "input_text") and isinstance(b.get("text"), str) and b["text"].strip():
+            out.append(b["text"])
+        elif isinstance(b, str) and b.strip():
+            out.append(b)
+    return out
+
+
+def _screen_context_cross_block_credentials(context: list[dict[str, Any]], *, check_residual: Any) -> None:
+    """Screen structured multi-block context items for cross-block credentials independently of tool/action type."""
+    from dark_arbor_tool_guard.masking import NotSent, mask
+
+    parse_budget = [_MAX_JSON_PARSES, _MAX_TOTAL_JSON_CHARS]
+    chars_left = _MAX_SCREEN_CONTEXT_CHARS
+    for item in context[-_MAX_CONTEXT_ITEMS_SCANNED:]:
+        if not isinstance(item, dict):
+            continue
+        blk_texts = _extract_block_texts_for_cross_block_check(item.get("content"), parse_budget=parse_budget)
+        if len(blk_texts) <= 1:
+            continue
+        joined = "\n".join(blk_texts)
+        if len(joined) > chars_left:
+            raise NotSent("context text blocks exceeded credential-screening budget")
+        chars_left -= len(joined)
+        masked_blocks = [str(mask(t)) for t in blk_texts]
+        joined_masked = "\n".join(masked_blocks)
+        if mask(joined_masked) != joined_masked:
+            raise NotSent("context text blocks may contain a cross-block credential")
+        check_residual(joined_masked)
+
+
 def _screen_context_results_for_residual_secrets(
     context: list[dict[str, Any]],
     *,
@@ -292,21 +342,7 @@ def _screen_context_results_for_residual_secrets(
         flagged = bool(item.get("ambiguous_tool") or item.get("invalid_call_id") or item.get("is_error"))
         if not flagged and not _is_eligible_metadata_tool(item.get("tool"), action_tool):
             continue
-        raw_content = item.get("content")
-        if isinstance(raw_content, dict) and isinstance(raw_content.get("content"), list):
-            blk_texts = [
-                b["text"] for b in raw_content["content"][:_MAX_CONTAINER_ITEMS_PER_NODE]
-                if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip()
-            ]
-            if len(blk_texts) > 1:
-                joined = "\n".join(blk_texts)
-                if len(joined) > chars_left:
-                    raise NotSent("attachment metadata exceeded credential-screening budget")
-                masked_joined = mask(joined)
-                if masked_joined != "\n".join(str(mask(t)) for t in blk_texts):
-                    raise NotSent("attachment metadata may contain a cross-block credential")
-                check_residual(masked_joined)
-        stack: list[Any] = [raw_content]
+        stack: list[Any] = [item.get("content")]
         while stack:
             if nodes_left <= 0:
                 raise NotSent("attachment metadata exceeded credential-screening budget")
@@ -387,6 +423,10 @@ def assert_attachment_provenance_safe_for_hosted(
             eff_finding.save_dir, eff_finding.resolved_filename, eff_finding.effective_write_path,
         ):
             _check_text(raw_val)
+
+    # Screen cross-block credentials in structured context items independently of tool/action type (B2).
+    if isinstance(context, list):
+        _screen_context_cross_block_credentials(context, check_residual=_check_residual)
 
     # Screen all raw download-action filename/savePath aliases and walk eligible/flagged context results
     # directly after `mask()` so extraction limits, ID conflicts, numeric IDs, and truncated JSON never leak.
