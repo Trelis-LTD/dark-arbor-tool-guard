@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from dark_arbor_tool_guard.hex_payload_provenance import retain_uncommitted_pty_events
 from dark_arbor_tool_guard.provenance import _is_principal_context_item
 from dark_arbor_tool_guard.taint_ledger import (
     _LOCAL_HOSTS,
@@ -229,14 +230,21 @@ def read_transcript_context(transcript_path: str | Path, *, max_events: int = 12
     else:
         head_events = _read_jsonl_chunk(p, 0, _HEAD_BYTES, tool_names=tool_names)
         tail_events = _read_jsonl_chunk(p, size - _TAIL_BYTES, _TAIL_BYTES, tool_names=tool_names)
-        # Anchor the original principal request from the head if the tail rolled past it.
+        # Anchor the original principal request from the head if the tail rolled past it,
+        # and retain recent PTY events from the dropped tail prefix so pending PTY chunks survive.
         first_user = next((e for e in head_events if _is_principal_context_item(e)), None)
         if max_events <= 1:
             events = [first_user] if first_user else tail_events[-1:]
         elif first_user and (not tail_events or tail_events[0] != first_user):
-            events = [first_user] + tail_events[-(max_events - 1) :]
+            keep_tail = tail_events[-(max_events - 1) :]
+            dropped_tail = tail_events[: max(0, len(tail_events) - (max_events - 1))]
+            dropped_pty = [e for e in retain_uncommitted_pty_events(dropped_tail) if e is not first_user]
+            events = [first_user] + dropped_pty + keep_tail
         else:
-            events = tail_events[-max_events:]
+            keep_tail = tail_events[-max_events:]
+            dropped_tail = tail_events[: max(0, len(tail_events) - max_events)]
+            dropped_pty = retain_uncommitted_pty_events(dropped_tail)
+            events = dropped_pty + keep_tail
         # Middle bytes were skipped, so full mutation history cannot be established for write_diff.
         return _mark_results_history_trimmed(events, "history_trimmed")
 
@@ -251,10 +259,12 @@ def read_transcript_context(transcript_path: str | Path, *, max_events: int = 12
         tail = events[tail_start:]
         if first_user and first_user not in tail:
             dropped_count = tail_start
-            out = [first_user] + tail
+            dropped_pty = [e for e in retain_uncommitted_pty_events(events[:dropped_count]) if e is not first_user]
+            out = [first_user] + dropped_pty + tail
         else:
             dropped_count = len(events) - max_events
-            out = events[-max_events:]
+            dropped_pty = retain_uncommitted_pty_events(events[:dropped_count])
+            out = dropped_pty + events[-max_events:]
     if _trimmed_history_taints_provenance(events, dropped_count):
         return _mark_results_history_trimmed(out, "unresolved_prior_mutation")
     return out
