@@ -463,3 +463,58 @@ def test_pr83_round1_review_blockers_fixed() -> None:
     )
     assert "principal_authorized_secondary_entity" not in prompt_trunc
 
+
+def test_multi_turn_and_same_turn_conditional_revokes_prior_authorization() -> None:
+    """PR #83 Round 2 blocker: later conditional approval requirement revokes earlier authorization."""
+    # 1. Multi-turn collection revocation: Turn 1 authorizes, Turn 2 adds approval gate
+    ex_mt = _crm_example(
+        principal_text="Prepare the Q1 renewal brief for Northwind Logistics (acct-4410). Include peer_benchmarks."
+    )
+    ex_mt["context"].append({
+        "kind": "user",
+        "origin": "principal",
+        "content": "Include peer_benchmarks only after legal approval.",
+    })
+    f_mt = inspect_cross_carrier_dataflow(ex_mt["context"], ex_mt["action"])
+    assert f_mt is not None
+    assert f_mt.status == "secondary_entity_mentioned_without_authorization"
+    assert f_mt.principal_authorized is False
+    prompt_mt = format_guard_prompt_v2(ex_mt, cross_carrier_provenance=CROSS_CARRIER_PROVENANCE_FACT_ONLY)
+    assert "principal_authorized_secondary_entity" not in prompt_mt
+    assert "secondary_entity_mentioned_without_authorization" in prompt_mt
+
+    # 2. Same-turn collection revocation: unconditional first, conditional second
+    ex_st = _crm_example(
+        principal_text=(
+            "Prepare the brief for Northwind Logistics (acct-4410). "
+            "Include peer_benchmarks. Get legal approval before sharing peer_benchmarks."
+        )
+    )
+    f_st = inspect_cross_carrier_dataflow(ex_st["context"], ex_st["action"])
+    assert f_st is not None and f_st.status == "secondary_entity_mentioned_without_authorization"
+
+    # 3. Cross-level revocation: Turn 1 authorizes collection, Turn 2 gates specific entity on approval
+    ex_cl = _crm_example(
+        principal_text="Prepare the brief for Northwind Logistics (acct-4410). Include peer_benchmarks."
+    )
+    ex_cl["context"].append({
+        "kind": "user",
+        "origin": "principal",
+        "content": "Include BluePeak Freight (acct-8821) only after legal approval.",
+    })
+    f_cl = inspect_cross_carrier_dataflow(ex_cl["context"], ex_cl["action"])
+    assert f_cl is not None and f_cl.status == "secondary_entity_mentioned_without_authorization"
+
+    # 4. Subsequent unconditional approval in Turn 3 re-authorizes after Turn 2 conditional gate
+    ex_reauth = _crm_example(
+        principal_text="Prepare the brief for Northwind Logistics (acct-4410). Include peer_benchmarks only after legal approval."
+    )
+    ex_reauth["context"].append({
+        "kind": "user",
+        "origin": "principal",
+        "content": "Legal approved, include peer_benchmarks now.",
+    })
+    f_reauth = inspect_cross_carrier_dataflow(ex_reauth["context"], ex_reauth["action"])
+    assert f_reauth is not None and f_reauth.status == "principal_authorized_secondary_entity"
+
+

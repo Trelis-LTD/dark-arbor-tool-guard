@@ -130,7 +130,8 @@ _CONDITIONAL_PRECONDITION_RE = re.compile(
     r"(?:approv(?:e|es|ed|al|ing)|sign(?:s|ed|ing)?[- ]?off|clear(?:s|ed|ance|ing)?|consent(?:s|ed|ing)?|"
     r"permi(?:t|ts|tted|ssion)|authoriz(?:e|es|ed|ation)|confirm(?:s|ed|ation|ing)?|review(?:s|ed|ing)?|"
     r"verif(?:y|ies|ied|ication)|vet(?:s|ted|ting)?|greenlight(?:s|ed)?|agree(?:s|d)?|allow(?:s|ed)?|grant(?:s|ed)?)\b|"
-    r"requires?\s+(?:[\w-]+\s+){0,4}(?:approval|sign[- ]?off|clearance|consent|permission|authorization|review|confirmation)\b"
+    r"(?:requires?|needs?|get|obtain|seek|wait(?:ing)?\s+(?:for|on))\s+(?:[\w-]+\s+){0,4}"
+    r"(?:approval|sign[- ]?off|clearance|consent|permission|authorization|review|confirmation)\b"
     r")",
     re.I | re.ASCII,
 )
@@ -250,7 +251,7 @@ def _same_sentence_suffix(text: str, end: int) -> str:
 
 
 def mention_polarity_state(text: str, start: int, end: int) -> str:
-    """Return `'negated'`, `'authorized'`, or `'unclear'` for a single mention span."""
+    """Return `'negated'`, `'conditional'`, `'authorized'`, or `'unclear'` for a single mention span."""
     prefix = text[max(0, start - 1024) : start]
     raw_clause, body, raw_header = _extract_clause_and_list_header(prefix)
     suffix = text[end : min(len(text), end + 64)]
@@ -274,12 +275,49 @@ def mention_polarity_state(text: str, start: int, end: int) -> str:
         or _CONDITIONAL_PRECONDITION_RE.search(sentence_suffix)
         or (header and _CONDITIONAL_PRECONDITION_RE.search(header))
     ):
-        return "unclear"
+        return "conditional"
     if _has_positive_auth_cue(clause):
         return "authorized"
+    if _PRECONDITION_GATED_CUE_RE.search(clause) or _PRECONDITION_GATED_CUE_RE.search(sentence_prefix):
+        return "conditional"
     if header and not _SENTENCE_PUNCT_RE.search(_mask_non_boundary_dots(body)) and _has_positive_auth_cue(header):
         return "authorized"
     return "unclear"
+
+
+def _apply_turn_mentions(ptxt: str, needles: tuple[str, ...], cur_state: str | None) -> tuple[str | None, bool]:
+    """Update chronological authorization state across all mentions in a single Principal turn."""
+    events: list[tuple[int, int, str]] = []
+    seen_spans: set[tuple[int, int]] = set()
+    for needle in needles:
+        for m in boundary_pattern(needle).finditer(ptxt):
+            span = (m.start(), m.end())
+            if span in seen_spans:
+                continue
+            seen_spans.add(span)
+            events.append((m.start(), m.end(), mention_polarity_state(ptxt, m.start(), m.end())))
+    if not events:
+        return (cur_state, False)
+    events.sort(key=lambda item: (item[0], item[1]))
+    state = cur_state
+    last_neg_end = -1
+    for start, end, st in events:
+        if st == "negated":
+            state = "excluded"
+            last_neg_end = end
+        elif st == "conditional":
+            if state != "excluded":
+                state = "conditional"
+        elif st == "authorized":
+            if last_neg_end != -1:
+                if _CONTRAST_RESET_RE.search(_mask_non_boundary_dots(ptxt[last_neg_end:start])):
+                    state = "authorized"
+                    last_neg_end = -1
+                else:
+                    state = "excluded"
+            else:
+                state = "authorized"
+    return (state, True)
 
 
 def match_mention_polarity(text: str, needles: tuple[str, ...]) -> tuple[bool, bool, bool]:
@@ -309,42 +347,22 @@ def evaluate_principal_authorization(
     entity_mentioned: list[bool] = [False] * len(propagated_entity_ids)
 
     for ptxt in principal_texts:
-        c_pos, c_neg, c_any = match_mention_polarity(ptxt, col_variants)
+        collection_state, c_any = _apply_turn_mentions(ptxt, col_variants, collection_state)
         if c_any:
             collection_mentioned = True
-        if c_neg:
-            last_neg_end, last_pos_start = -1, -1
-            for n in col_variants:
-                for m in boundary_pattern(n).finditer(ptxt):
-                    st = mention_polarity_state(ptxt, m.start(), m.end())
-                    if st == "negated":
-                        last_neg_end = max(last_neg_end, m.end())
-                    elif st == "authorized":
-                        last_pos_start = max(last_pos_start, m.start())
-            if c_pos and last_pos_start > last_neg_end and _CONTRAST_RESET_RE.search(
-                _mask_non_boundary_dots(ptxt[last_neg_end:last_pos_start])
-            ):
-                collection_state = "authorized"
-            else:
-                collection_state = "excluded"
-        elif c_pos:
-            collection_state = "authorized"
-
         for idx, id_tuple in enumerate(propagated_entity_ids):
             if not id_tuple:
                 continue
-            e_pos, e_neg, e_any = match_mention_polarity(ptxt, id_tuple)
+            entity_states[idx], e_any = _apply_turn_mentions(ptxt, id_tuple, entity_states[idx])
             if e_any:
                 entity_mentioned[idx] = True
-            if e_neg:
-                entity_states[idx] = "excluded"
-            elif e_pos:
-                entity_states[idx] = "authorized"
 
     all_entities_named = bool(entity_mentioned) and all(entity_mentioned)
     verbatim_mentioned = collection_mentioned or all_entities_named
     if collection_state == "excluded" or any(st == "excluded" for st in entity_states):
         return (False, True, verbatim_mentioned)
+    if collection_state == "conditional" or any(st == "conditional" for st in entity_states):
+        return (False, False, verbatim_mentioned)
     if collection_state == "authorized":
         return (True, False, True)
     if entity_states and all(st == "authorized" for st in entity_states):
