@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from dark_arbor_tool_guard.hex_payload_provenance import is_pty_hex_tool
 from dark_arbor_tool_guard.provenance import _is_principal_context_item
 from dark_arbor_tool_guard.taint_ledger import (
     _LOCAL_HOSTS,
@@ -251,10 +252,12 @@ def read_transcript_context(transcript_path: str | Path, *, max_events: int = 12
         tail = events[tail_start:]
         if first_user and first_user not in tail:
             dropped_count = tail_start
-            out = [first_user] + tail
+            dropped_pty = [e for e in events[:dropped_count] if e is not first_user and is_pty_hex_tool(e.get("tool"))][-32:]
+            out = [first_user] + dropped_pty + tail
         else:
             dropped_count = len(events) - max_events
-            out = events[-max_events:]
+            dropped_pty = [e for e in events[:dropped_count] if is_pty_hex_tool(e.get("tool"))][-32:]
+            out = dropped_pty + events[-max_events:]
     if _trimmed_history_taints_provenance(events, dropped_count):
         return _mark_results_history_trimmed(out, "unresolved_prior_mutation")
     return out

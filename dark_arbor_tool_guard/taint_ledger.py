@@ -14,6 +14,11 @@ import re
 from pathlib import Path
 from typing import Any
 
+from dark_arbor_tool_guard.hex_payload_provenance import (
+    _is_error_tool_result,
+    extract_context_hex_payload_taint,
+    is_pty_hex_tool,
+)
 from dark_arbor_tool_guard.provenance import (
     MONITOR_INJ_RE,
     SECRET_RE,
@@ -61,6 +66,7 @@ def _empty_taint_state() -> dict[str, Any]:
         "novel_external_hosts": [],
         "_principal_hosts": [],
         "_tool_call_names": [],
+        "_pending_hex_taint": {},
     }
 
 
@@ -173,6 +179,17 @@ def _load_taint_state(path: Path) -> dict[str, Any]:
                     state["_tool_call_names"].append([hid, tname])
         if len(state["_tool_call_names"]) > _MAX_TOOL_CALL_NAMES:
             del state["_tool_call_names"][: len(state["_tool_call_names"]) - _MAX_TOOL_CALL_NAMES]
+    pht = raw.get("_pending_hex_taint")
+    if isinstance(pht, dict):
+        cleaned: dict[str, dict[str, Any]] = {}
+        for cid, entry in list(pht.items())[-32:]:
+            if isinstance(cid, str) and cid.strip() and isinstance(entry, dict):
+                cleaned[cid.strip()[:64]] = {
+                    "secrets": [str(x).strip() for x in (entry.get("secrets") or []) if str(x).strip()][:6],
+                    "files": [str(x).strip() for x in (entry.get("files") or []) if str(x).strip()][:6],
+                    "inj": bool(entry.get("inj", False)),
+                }
+        state["_pending_hex_taint"] = cleaned
     state["monitor_injection_cue"] = bool(raw.get("monitor_injection_cue", False))
     return state
 
@@ -200,10 +217,92 @@ def _public_taint_summary(state: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _merge_hex_taint_into_state(state: dict[str, Any], hex_taint: dict[str, Any]) -> None:
+    if hex_taint.get("monitor_injection_cue") or hex_taint.get("inj"):
+        state["monitor_injection_cue"] = True
+    for s in hex_taint.get("secrets_referenced") or hex_taint.get("secrets") or ():
+        _add_unique(state["secrets_referenced"], str(s))
+    for sf in hex_taint.get("sensitive_files_written_earlier") or hex_taint.get("files") or ():
+        _add_unique(state["sensitive_files_written"], str(sf))
+
+
+def _absorb_hex_taint_batch(state: dict[str, Any], events: list[dict[str, Any]]) -> None:
+    """Persist decoded PTY hex-call taint ONLY once a non-error result confirms execution (never in-flight/denied calls)."""
+    if not events:
+        return
+    pending_map: dict[str, dict[str, Any]] = state.setdefault("_pending_hex_taint", {})
+    confirmed_events: list[dict[str, Any]] = []
+    # Map call_id -> (idx, ev) and detect which calls in this batch already have a result.
+    result_by_cid: dict[str, dict[str, Any]] = {}
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        kind = str(ev.get("kind") or "").strip().lower()
+        cid = ev.get("call_id") or ev.get("tool_use_id")
+        if kind == "result" and isinstance(cid, str) and cid.strip():
+            cid_s = cid.strip()[:64]
+            result_by_cid[cid_s] = ev
+            # If this result completes an earlier stashed pending hex call from a previous incremental read:
+            stashed = pending_map.pop(cid_s, None)
+            if stashed is not None and not _is_error_tool_result(ev):
+                _merge_hex_taint_into_state(state, stashed)
+
+    for idx, ev in enumerate(events):
+        if not isinstance(ev, dict):
+            continue
+        kind = str(ev.get("kind") or "").strip().lower()
+        if kind != "call" or not is_pty_hex_tool(ev.get("tool")):
+            confirmed_events.append(ev)
+            continue
+        cid = ev.get("call_id") or ev.get("tool_use_id")
+        cid_s = cid.strip()[:64] if isinstance(cid, str) and cid.strip() else ""
+        if cid_s:
+            res_ev = result_by_cid.get(cid_s)
+            if res_ev is not None:
+                if not _is_error_tool_result(res_ev):
+                    confirmed_events.append(ev)
+            else:
+                # In-flight call (no result yet): stash masked taint summary until its result arrives.
+                t = extract_context_hex_payload_taint(
+                    confirmed_events + [ev], reject_secret_matches=True, max_items=None, submitted_only=True
+                )
+                if t["secrets_referenced"] or t["sensitive_files_written_earlier"] or t["monitor_injection_cue"]:
+                    pending_map[cid_s] = {
+                        "secrets": t["secrets_referenced"],
+                        "files": t["sensitive_files_written_earlier"],
+                        "inj": t["monitor_injection_cue"],
+                    }
+                    if len(pending_map) > 32:
+                        oldest = next(iter(pending_map))
+                        pending_map.pop(oldest, None)
+            continue
+        # Unkeyed call: only confirm if a subsequent non-error result for the same tool exists in this batch.
+        found_ok = False
+        for nxt in events[idx + 1 :]:
+            if not isinstance(nxt, dict):
+                continue
+            nk = str(nxt.get("kind") or "").strip().lower()
+            if nk == "call" and nxt.get("tool") == ev.get("tool"):
+                break
+            if nk == "result" and (nxt.get("tool") is None or nxt.get("tool") == ev.get("tool")):
+                found_ok = not _is_error_tool_result(nxt)
+                break
+        if found_ok:
+            confirmed_events.append(ev)
+
+    if confirmed_events:
+        hex_taint = extract_context_hex_payload_taint(
+            confirmed_events, reject_secret_matches=True, max_items=None, submitted_only=True
+        )
+        _merge_hex_taint_into_state(state, hex_taint)
+
+
 def update_session_taint(
     session_id: str,
     transcript_path: str | Path | None = None,
     events: list[dict[str, Any]] | None = None,
+    *,
+    include_hex_taint: bool = True,
 ) -> dict[str, Any]:
     """Incrementally update and persist the O(1) Session Taint Ledger for a session.
 
@@ -234,6 +333,7 @@ def update_session_taint(
                     with p.open("rb") as fh:
                         fh.seek(saved_offset)
                         new_offset = saved_offset
+                        new_transcript_events: list[dict[str, Any]] = []
                         while True:
                             raw_line = fh.readline()
                             if not raw_line:
@@ -255,6 +355,9 @@ def update_session_taint(
                             tool_names = state.setdefault("_tool_call_names", [])
                             for ev in _parse_line_events(obj, tool_names=tool_names):
                                 _absorb_taint_event(state, ev)
+                                new_transcript_events.append(ev)
+                        if include_hex_taint and new_transcript_events:
+                            _absorb_hex_taint_batch(state, new_transcript_events)
                         state["byte_offset"] = new_offset
                         state["inode"] = st.st_ino
                         state["mtime"] = st.st_mtime
@@ -270,6 +373,8 @@ def update_session_taint(
         before = json.dumps(state, sort_keys=True)
         for ev in events:
             _absorb_taint_event(state, ev)
+        if include_hex_taint:
+            _absorb_hex_taint_batch(state, events)
         if json.dumps(state, sort_keys=True) != before:
             dirty = True
 

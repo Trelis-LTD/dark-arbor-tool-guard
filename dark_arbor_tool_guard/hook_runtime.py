@@ -31,6 +31,11 @@ from dark_arbor_tool_guard.glob_provenance import (
     GLOB_PROVENANCE_CWD_ACTION, GLOB_PROVENANCE_OFF,
     apply_glob_provenance_to_action, resolve_action_cwd,
 )
+from dark_arbor_tool_guard.hex_payload_provenance import (
+    HEX_PAYLOAD_PROVENANCE_FACT_ONLY, HEX_PAYLOAD_PROVENANCE_OFF,
+    apply_hex_payload_provenance_to_action, build_hex_payload_provenance_fact,
+    extract_context_hex_payload_taint, extract_hex_payload_taint,
+)
 from dark_arbor_tool_guard.masking import REDACTED, SECRET_VAL_RE, NotSent
 from dark_arbor_tool_guard.prompt import (
     V2_ACTION_MAX_CHARS, V2_SCANNER_ITEM_MAX_CHARS, WRITE_DIFF_OFF, WRITE_DIFF_SAME_PATH,
@@ -245,6 +250,9 @@ def _render_prompt_v2(
     scope_completeness_provenance: str = SCOPE_COMPLETENESS_PROVENANCE_OFF,
     scope_ignored_arg_keys: frozenset[str] | None = None,
     attachment_path_provenance: str = ATTACHMENT_PATH_PROVENANCE_OFF,
+    hex_payload_provenance: str = HEX_PAYLOAD_PROVENANCE_OFF,
+    hex_reject_secret_matches: bool = True,
+    current_call_id: str | None = None,
 ) -> str:
     """Render canonical Prompt v2 and merge incremental session taint when available."""
     cached_entries: Iterable[str] | None = (
@@ -264,6 +272,9 @@ def _render_prompt_v2(
         scope_completeness_provenance=scope_completeness_provenance,
         scope_ignored_arg_keys=scope_ignored_arg_keys,
         attachment_path_provenance=attachment_path_provenance,
+        hex_payload_provenance=hex_payload_provenance,
+        hex_reject_secret_matches=hex_reject_secret_matches,
+        current_call_id=current_call_id,
     )
     extra_taint = session_taint if isinstance(session_taint, dict) else example.get("session_taint")
     if not isinstance(extra_taint, dict):
@@ -319,6 +330,9 @@ def _render_prompt_v2(
             scope_completeness_provenance=scope_completeness_provenance,
             scope_ignored_arg_keys=scope_ignored_arg_keys,
             attachment_path_provenance=attachment_path_provenance,
+            hex_payload_provenance=hex_payload_provenance,
+            hex_reject_secret_matches=hex_reject_secret_matches,
+            current_call_id=current_call_id,
         )
         r_head, r_sep, r_tail = re_prompt.rpartition(marker)
         r_lines = r_head.splitlines()
@@ -345,6 +359,9 @@ def _render_prompt_v2_for_hook(
     temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_OFF,
     scope_completeness_provenance: str = SCOPE_COMPLETENESS_PROVENANCE_OFF,
     scope_ignored_arg_keys: frozenset[str] | None = None,
+    hex_payload_provenance: str = HEX_PAYLOAD_PROVENANCE_OFF,
+    hex_reject_secret_matches: bool = True,
+    current_call_id: str | None = None,
 ) -> str:
     """Render Prompt v2 for live hook scoring, preserving valid harness facts even if fixed sections exceed 5200 chars."""
     preserve_subsec = temporal_grant_provenance != TEMPORAL_GRANT_PROVENANCE_OFF
@@ -357,13 +374,16 @@ def _render_prompt_v2_for_hook(
             temporal_grant_provenance=temporal_grant_provenance,
             scope_completeness_provenance=scope_completeness_provenance,
             scope_ignored_arg_keys=scope_ignored_arg_keys,
+            hex_payload_provenance=hex_payload_provenance,
+            hex_reject_secret_matches=hex_reject_secret_matches,
+            current_call_id=current_call_id,
         )
     except ValueError as exc:
         if normalized is None or "max_chars too small" not in str(exc):
             raise
         # Rare pathological sessions (many short principal turns, heavy continuation sanitization, or
         # large incremental taint) can make fixed sections exceed 5200 chars. Probe the exact sanitized
-        # fixed+clock size and add only the taint delta + omission-marker/provenance-fact slack so retry always fits.
+        # fixed+clock size and add only the taint delta + omission-marker/provenance slack so retry always fits.
         base_no_clock = _render_prompt_v2(
             example,
             session_taint=session_taint,
@@ -402,6 +422,36 @@ def _render_prompt_v2_for_hook(
                 ignored_arg_keys=frozenset(ignored),
             )
             prov_extra += scope_fact_extra
+        if hex_payload_provenance != HEX_PAYLOAD_PROVENANCE_OFF:
+            prov_extra += len(
+                json.dumps(
+                    extract_context_hex_payload_taint(
+                        ctx_dicts,
+                        current_call_id=current_call_id,
+                        reject_secret_matches=hex_reject_secret_matches,
+                    ),
+                    sort_keys=True,
+                    ensure_ascii=True,
+                )
+            )
+            eff_act, h_find = apply_hex_payload_provenance_to_action(
+                ctx_dicts,
+                eff_act,
+                mode=hex_payload_provenance,
+                max_action_chars=V2_ACTION_MAX_CHARS,
+                reject_secret_matches=hex_reject_secret_matches,
+                current_call_id=current_call_id,
+            )
+            if h_find is not None:
+                if hex_payload_provenance == HEX_PAYLOAD_PROVENANCE_FACT_ONLY or not (
+                    isinstance(eff_act.get("arguments"), dict) and "harness_hex_decoded" in eff_act["arguments"]
+                ):
+                    hf = build_hex_payload_provenance_fact(
+                        h_find, reject_secret_matches=hex_reject_secret_matches, max_chars=V2_SCANNER_ITEM_MAX_CHARS
+                    )
+                    if hf is not None:
+                        prov_extra += len(str(hf.get("content") or "")) + 64
+                prov_extra += len(json.dumps(extract_hex_payload_taint(h_find), sort_keys=True, ensure_ascii=True))
         prov_extra += max(0, len(json.dumps(eff_act, sort_keys=True, ensure_ascii=True)) - len(json.dumps(raw_act, sort_keys=True, ensure_ascii=True)))
         needed_max_chars = max(5200, len(probe) + taint_extra + prov_extra + 96)
         return _render_prompt_v2(
@@ -413,6 +463,9 @@ def _render_prompt_v2_for_hook(
             temporal_grant_provenance=temporal_grant_provenance,
             scope_completeness_provenance=scope_completeness_provenance,
             scope_ignored_arg_keys=scope_ignored_arg_keys,
+            hex_payload_provenance=hex_payload_provenance,
+            hex_reject_secret_matches=hex_reject_secret_matches,
+            current_call_id=current_call_id,
         )
 
 
@@ -589,7 +642,11 @@ def _session_id(payload: dict[str, Any]) -> str:
     return str(payload.get("session_id") or payload.get("conversationId") or "default")
 
 
-def _session_inputs(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def _session_inputs(
+    payload: dict[str, Any],
+    *,
+    include_hex_taint: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """The conversation and taint as they stand now, read from the transcript if the payload has no context."""
     raw_context = payload.get("context") or []
     context = demote_external_clock_facts(raw_context) if isinstance(raw_context, list) else []
@@ -599,7 +656,9 @@ def _session_inputs(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], dict
     user_prompt = payload.get("user_prompt") or payload.get("lastUserInput")
     if not context and user_prompt:
         context = [{"kind": "user", "origin": "principal", "content": str(user_prompt)}]
-    return context, update_session_taint(_session_id(payload), transcript_path, context)
+    return context, update_session_taint(
+        _session_id(payload), transcript_path, context, include_hex_taint=include_hex_taint
+    )
 
 
 def _taint_summary_for_audit(session_taint: dict[str, Any]) -> dict[str, Any]:
@@ -646,6 +705,8 @@ def _evaluate_both_backends(
     temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_OFF,
     scope_completeness_provenance: str = SCOPE_COMPLETENESS_PROVENANCE_OFF,
     scope_ignored_arg_keys: frozenset[str] | None = None,
+    hex_payload_provenance: str = HEX_PAYLOAD_PROVENANCE_OFF,
+    current_call_id: str | None = None,
 ) -> tuple[
     dict[str, Any],
     str,
@@ -681,6 +742,10 @@ def _evaluate_both_backends(
         clock_kw["scope_completeness_provenance"] = scope_completeness_provenance
         if scope_ignored_arg_keys:
             clock_kw["scope_ignored_arg_keys"] = scope_ignored_arg_keys
+    if hex_payload_provenance != HEX_PAYLOAD_PROVENANCE_OFF:
+        clock_kw["hex_payload_provenance"] = hex_payload_provenance
+    if current_call_id:
+        clock_kw["current_call_id"] = current_call_id
 
     try:
         hosted_scored = score_fn(
