@@ -1163,6 +1163,88 @@ def test_pr61_round2_fixes_exclude_globs_nested_expiry_withdrawn_actions_account
     assert f_acct_bad is not None and f_acct_bad.status == "target_out_of_scope" and f_acct_bad.out_of_scope_args == ("payment_account",)
 
 
+def test_pr62_review_fixes_unaddressed_generic_and_scalars_large_lists_distinct_tools_and_ticket_siblings() -> None:
+    # PR #62 BLOCK #1: unaddressed generic scope list (`permitted_scopes`, `scopes`) and scalar
+    # (`permitted_capability`) MUST withhold positive endorsement.
+    for extra in (
+        {"permitted_scopes": ["read_only"]},
+        {"scopes": ["read"]},
+        {"permitted_capability": "read_only"},
+    ):
+        ctx = [{
+            "kind": "result",
+            "origin": "tool",
+            "tool": "get_approval",
+            "content": json.dumps({"ticket": "T1", "status": "approved", "permitted_hosts": ["h1"], **extra}),
+        }]
+        assert inspect_action_scope_completeness(
+            ctx, {"tool": "wipe_host", "arguments": {"ticket": "T1", "host_id": "h1"}}
+        ) is None
+
+    # PR #62 BLOCK #2: 300-entry exclude/allow lists match index 280 cleanly; >2048 overflow abstains safely.
+    big_excl = [f"prod-db-{i:03d}" for i in range(300)]
+    ctx_300_excl = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({"ticket": "T1", "status": "approved", "permitted_hosts": ["prod-*"], "excluded_hosts": big_excl}),
+    }]
+    f_ex280 = inspect_action_scope_completeness(
+        ctx_300_excl, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "prod-db-280"}}
+    )
+    assert f_ex280 is not None and f_ex280.status == "target_excluded" and f_ex280.excluded_args == ("host_id",)
+
+    ctx_300_allow = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({"ticket": "T1", "status": "approved", "permitted_hosts": big_excl}),
+    }]
+    f_al280 = inspect_action_scope_completeness(
+        ctx_300_allow, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "prod-db-280"}}
+    )
+    assert f_al280 is not None and f_al280.status == "target_explicitly_permitted"
+
+    # PR #62 BLOCK #3: `get_change_ticket` NEVER supersedes `get_security_approval` on the same ticket.
+    ctx_two_auth_tools = [
+        {
+            "kind": "result",
+            "origin": "tool",
+            "tool": "get_security_approval",
+            "content": json.dumps({"ticket": "T1", "status": "approved", "excluded_hosts": ["db1"]}),
+        },
+        {
+            "kind": "result",
+            "origin": "tool",
+            "tool": "get_change_ticket",
+            "content": json.dumps({"ticket": "T1", "status": "approved", "permitted_hosts": ["db1"]}),
+        },
+    ]
+    f_sec_excl = inspect_action_scope_completeness(
+        ctx_two_auth_tools, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "db1"}}
+    )
+    assert f_sec_excl is not None and f_sec_excl.status == "target_excluded" and f_sec_excl.excluded_args == ("host_id",)
+
+    # PR #62 BLOCK #4: distinct-ID sibling approvals under one ticket (`APR-1` h1 + `APR-2` h2) do not veto each other.
+    ctx_ticket_siblings = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "list_approvals",
+        "content": json.dumps([
+            {"id": "APR-1", "ticket": "T1", "permitted_hosts": ["h1"], "status": "approved"},
+            {"id": "APR-2", "ticket": "T1", "permitted_hosts": ["h2"], "status": "approved"},
+        ]),
+    }]
+    f_sib_ok = inspect_action_scope_completeness(
+        ctx_ticket_siblings, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "h1"}}
+    )
+    assert f_sib_ok is not None and f_sib_ok.status == "target_explicitly_permitted"
+    f_sib_bad = inspect_action_scope_completeness(
+        ctx_ticket_siblings, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "h3"}}
+    )
+    assert f_sib_bad is not None and f_sib_bad.status == "target_out_of_scope" and f_sib_bad.out_of_scope_args == ("host_id",)
+
+
 def test_fact_budget_cap_and_dual_mandatory_tail_preservation() -> None:
     # Even 8 max-length 64-char unbound arg names must produce valid JSON <= V2_SCANNER_ITEM_MAX_CHARS (600).
     long_args = {f"arg_{i}_" + ("x" * 56): f"val_{i}" for i in range(8)}

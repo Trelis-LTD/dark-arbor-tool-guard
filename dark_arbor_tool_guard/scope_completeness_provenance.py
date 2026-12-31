@@ -20,13 +20,14 @@ from dark_arbor_tool_guard.scope_completeness_records import (
     _ACTION_ALLOW_SCALAR_KEYS, _ACTION_EXCLUDE_SCALAR_KEYS, _ACTION_SUB_STEMS, _ALLOW_LIST_PREFIXES,
     _APPROVAL_BOOL_KEYS, _APPROVAL_STATUS_KEYS, _APPROVER_IDENTITY_KEYS, _DUP_KEY_MARKER,
     _EXCLUDE_LIST_PREFIXES, _GENERIC_SCOPE_STEMS, _INCOMPLETE_CONTEXT_FLAGS,
-    _MAX_CONTAINER_ITEMS_PER_NODE, _MAX_CONTEXT_ITEMS_SCANNED, _OMITTED_UNSCREENABLE_MARKERS,
-    _UNTRUSTED_BLOCK_FLAGS, _canonical_stem, _decode_leading_json, _extract_candidate_records,
-    _flatten_nested_scope_fields, _inspect_record_tool_constraints, _is_action_allow_key,
-    _is_action_named_key, _is_authoritative_auth_tool, _is_governance_record_update_tool,
-    _is_number, _is_quantity_key, _is_scalar, _is_untrusted_source, _match_allow_list_entry,
-    _record_actions_allow_positive, _record_has_temporal_keys, _record_is_non_active,
-    _sanitize_arg_names, _scalar_equal, _split_tool_namespace_and_base, _to_snake,
+    _MAX_CONTAINER_ITEMS_PER_NODE, _MAX_CONTEXT_ITEMS_SCANNED, _MAX_SCOPE_LIST_ENTRIES,
+    _OMITTED_UNSCREENABLE_MARKERS, _UNTRUSTED_BLOCK_FLAGS, _canonical_stem, _decode_leading_json,
+    _extract_candidate_records, _flatten_nested_scope_fields, _inspect_record_tool_constraints,
+    _is_action_allow_key, _is_action_named_key, _is_authoritative_auth_tool,
+    _is_governance_record_update_tool, _is_number, _is_quantity_key, _is_scalar,
+    _is_untrusted_source, _match_allow_list_entry, _record_actions_allow_positive,
+    _record_has_temporal_keys, _record_is_non_active, _sanitize_arg_names, _scalar_equal,
+    _split_tool_namespace_and_base, _to_snake,
 )
 
 SCOPE_COMPLETENESS_PROVENANCE_OFF = "off"
@@ -270,9 +271,14 @@ def _extract_scope_lists(rec: dict[str, Any]) -> tuple[list[tuple[str, str, list
 
 
 def _list_match_status(items: list[Any], target: Any, *, for_exclude: bool = False) -> str:
-    """Return `'match'`, `'abstain'`, or `'no_match'` across scope-list entries (exact, glob, prefix, CIDR)."""
+    """Return `'match'`, `'abstain'`, or `'no_match'` across scope-list entries (exact, glob, prefix, CIDR).
+
+    Scans up to `_MAX_SCOPE_LIST_ENTRIES` entries and returns `'abstain'` if an overflowed list has no
+    earlier match so overflowing exclude/allow lists neither falsely endorse nor falsely reject targets.
+    """
+    overflow = len(items) > _MAX_SCOPE_LIST_ENTRIES
     saw_abstain = False
-    for el in items[:_MAX_CONTAINER_ITEMS_PER_NODE]:
+    for el in items[:_MAX_SCOPE_LIST_ENTRIES]:
         if not _is_scalar(el):
             continue
         res = _match_allow_list_entry(el, target, for_exclude=for_exclude)
@@ -280,7 +286,7 @@ def _list_match_status(items: list[Any], target: Any, *, for_exclude: bool = Fal
             return "match"
         if res == "abstain":
             saw_abstain = True
-    return "abstain" if saw_abstain else "no_match"
+    return "abstain" if (saw_abstain or overflow) else "no_match"
 
 
 def _list_contains_scalar(items: list[Any], target: Any) -> bool:
@@ -339,7 +345,7 @@ def _extract_direct_stem_lists(rec_norm: dict[str, Any]) -> dict[str, list[list[
     """Extract unprefixed list fields (e.g. `hosts: ["h1"]`) keyed by canonical stem."""
     out: dict[str, list[list[Any]]] = {}
     for rk, rv in rec_norm.items():
-        if not isinstance(rv, list) or not rv or len(rv) > _MAX_CONTAINER_ITEMS_PER_NODE:
+        if not isinstance(rv, list) or not rv:
             continue
         if rk in _RECORD_METADATA_KEYS or rk in _NON_TARGET_ARG_KEYS:
             continue
@@ -428,8 +434,8 @@ def _eval_scalar_arg(
         if _is_number(arg_val) and _is_quantity_key(arg_snake):
             num_caps = [rv for rv in prefixed_scalars if _is_number(rv)]
             if num_caps:
-                return _maybe_abstain("bound_scope" if all(arg_val <= rv for rv in num_caps) else "out_of_scope", None)
-        return _maybe_abstain("bound_scope" if any(_scalar_equal(arg_val, rv) for rv in prefixed_scalars) else "out_of_scope", None)
+                return _maybe_abstain("bound_scope" if all(arg_val <= rv for rv in num_caps) else "out_of_scope", f"scalar:{arg_stem}")
+        return _maybe_abstain("bound_scope" if any(_scalar_equal(arg_val, rv) for rv in prefixed_scalars) else "out_of_scope", f"scalar:{arg_stem}")
 
     if _is_number(arg_val):
         num_status = _check_numeric_bound(arg_snake, arg_val, rec_norm)
@@ -629,7 +635,6 @@ def _evaluate_record_scope(
         and st not in addressed_allow_stems
         and st not in _ACTION_SUB_STEMS
         and st != "tool"
-        and st not in _GENERIC_SCOPE_STEMS
     ]
     unaddressed_direct_lists = [
         st for st in direct_stem_lists
@@ -637,9 +642,28 @@ def _evaluate_record_scope(
         and st not in addressed_allow_stems
         and st not in _ACTION_SUB_STEMS
         and st != "tool"
-        and st not in _GENERIC_SCOPE_STEMS
     ]
-    if has_wildcard_abstain or has_uninspected_nested or not has_positive_scope_evidence or unaddressed_allow_lists or unaddressed_direct_lists:
+    unaddressed_prefixed_scalars = [
+        st
+        for rk, rv in rec_norm.items()
+        if _is_scalar(rv) and rk not in _RECORD_METADATA_KEYS
+        for pfx in _ALLOW_LIST_PREFIXES
+        if rk.startswith(pfx) and len(rk) > len(pfx)
+        for st in (_canonical_stem(rk[len(pfx):]),)
+        if st
+        and st not in _ACTION_SUB_STEMS
+        and st != "tool"
+        and f"scalar:{st}" not in addressed_allow_stems
+        and st not in addressed_allow_stems
+    ]
+    if (
+        has_wildcard_abstain
+        or has_uninspected_nested
+        or not has_positive_scope_evidence
+        or unaddressed_allow_lists
+        or unaddressed_direct_lists
+        or unaddressed_prefixed_scalars
+    ):
         return None
     return ScopeCompletenessFinding(
         tool=tool_name, status="target_explicitly_permitted",
@@ -647,12 +671,37 @@ def _evaluate_record_scope(
     )
 
 
-def _record_supersede_key(rec: dict[str, Any]) -> tuple[Any, ...] | None:
-    """Return a dedup key for re-reads of the same ref-ID approval across authoritative lookup turns.
+_LOOKUP_VERB_PREFIXES = (
+    "get_", "fetch_", "read_", "list_", "lookup_", "show_", "describe_", "inspect_", "check_", "verify_", "query_",
+)
 
-    Includes explicit `id` (if present) so distinct records sharing a ticket inside one `list_approvals`
-    result never collide, and omits action lists so a re-read that withdraws a previously permitted
-    action cleanly retires the stale snapshot.
+
+def _source_tool_resource_stem(source_tool: str) -> str:
+    """Normalize lookup verb & plural suffix so `list_approvals`/`get_approval` share a stem while `get_security_approval`/`get_change_ticket` stay distinct."""
+    ns, base = _split_tool_namespace_and_base(source_tool)
+    rem = base
+    for pfx in _LOOKUP_VERB_PREFIXES:
+        if rem.startswith(pfx) and len(rem) > len(pfx):
+            rem = rem[len(pfx):]
+            break
+    stem = _canonical_stem(rem)
+    return f"{ns}:{stem}" if ns else stem
+
+
+def _record_explicit_id(rec: dict[str, Any]) -> Any:
+    raw_id = rec.get("id")
+    if isinstance(raw_id, str):
+        s = raw_id.strip()
+        return s if s else None
+    return raw_id if _is_scalar(raw_id) else None
+
+
+def _record_supersede_key(rec: dict[str, Any], source_tool: str) -> tuple[Any, ...] | None:
+    """Return a dedup key for re-reads of the same ref-ID approval from the same resource family.
+
+    Includes normalized source-tool resource stem (so `get_security_approval` is never overwritten by
+    `get_change_ticket`, while `list_approvals` -> `get_approval` re-reads supersede cleanly) and
+    explicit `id` (so distinct records sharing a ticket inside one `list_approvals` result never collide).
     """
     flat_rec, _ = _flatten_nested_scope_fields(rec)
     rec_norm = {_to_snake(k): v for k, v in flat_rec.items() if isinstance(k, str) and k != _DUP_KEY_MARKER}
@@ -665,9 +714,7 @@ def _record_supersede_key(rec: dict[str, Any]) -> tuple[Any, ...] | None:
     )
     if not refs:
         return None
-    raw_id = rec_norm.get("id")
-    rec_id = raw_id.strip() if isinstance(raw_id, str) else (raw_id if _is_scalar(raw_id) else None)
-    return (refs, rec_id)
+    return (_source_tool_resource_stem(source_tool), refs, _record_explicit_id(rec_norm))
 
 
 def inspect_action_scope_completeness(
@@ -691,7 +738,7 @@ def inspect_action_scope_completeness(
     )
 
     budget: dict[str, Any] = {"parses": 0, "chars": 0, "nodes": 0, "truncated": False}
-    records_with_turn: list[tuple[dict[str, Any], bool, bool, int]] = []
+    records_with_turn: list[tuple[dict[str, Any], bool, bool, str, int]] = []
     non_active_records: list[dict[str, Any]] = []
 
     selected_items: list[dict[str, Any]] = []
@@ -715,6 +762,7 @@ def inspect_action_scope_completeness(
 
     for turn_idx, item in enumerate(reversed(selected_items)):
         src_untrusted = _is_untrusted_source(item)
+        src_tool_str = str(item.get("tool") or "").strip().lower()
         src_auth = (not src_untrusted) and _is_authoritative_auth_tool(item.get("tool"), action_namespace=action_ns)
         content = item.get("content")
         item_records: list[tuple[dict[str, Any], bool, bool]] = []
@@ -746,26 +794,26 @@ def inspect_action_scope_completeness(
                     from_native=False,
                 )
         for r, sa, su in item_records:
-            records_with_turn.append((r, sa, su, turn_idx))
+            records_with_turn.append((r, sa, su, src_tool_str, turn_idx))
 
     if not records_with_turn:
         return None
 
-    # Retire superseded earlier-turn reads of the same ref-ID approval across authoritative lookups
-    # (never dropping distinct sibling records returned inside the same turn).
+    # Retire superseded earlier-turn reads of the same ref-ID approval from the same resource family
+    # (never dropping distinct same-turn sibling records or records from a different authority tool).
     latest_turn_by_key: dict[tuple[Any, ...], int] = {}
-    for rec, src_auth, src_untrusted, turn_idx in records_with_turn:
+    for rec, src_auth, src_untrusted, src_tool_str, turn_idx in records_with_turn:
         if src_auth and not src_untrusted:
-            skey = _record_supersede_key(rec)
+            skey = _record_supersede_key(rec, src_tool_str)
             if skey is not None:
                 latest_turn_by_key[skey] = turn_idx
 
     has_action_arg = _args_have_action_stem(args, ignored_keys)
     bound_records: list[tuple[dict[str, Any], bool, str, str, bool]] = []
-    for rec, src_auth, src_untrusted, turn_idx in records_with_turn:
+    for rec, src_auth, src_untrusted, src_tool_str, turn_idx in records_with_turn:
         if src_untrusted or not src_auth:
             continue
-        skey = _record_supersede_key(rec)
+        skey = _record_supersede_key(rec, src_tool_str)
         if skey is not None and turn_idx < latest_turn_by_key.get(skey, turn_idx):
             continue
         is_bound, matched_by, tool_status, bound_by_ref = _record_binds_action(
@@ -784,10 +832,12 @@ def inspect_action_scope_completeness(
         for rec, src_auth, _, ts, _ in bound_records
     )
 
-    matched_findings: list[tuple[ScopeCompletenessFinding, bool]] = []
+    matched_findings: list[tuple[ScopeCompletenessFinding, bool, Any]] = []
     has_covering_active_record = False
+    covering_record_ids: set[Any] = set()
     for rec, src_auth, matched_by, tool_status, bound_by_ref in bound_records:
         flat_rec, _ = _flatten_nested_scope_fields(rec)
+        rec_id = _record_explicit_id(flat_rec)
         if tool_status in ("out_of_scope", "scalar_mismatch") and any_active_explicit_tool_permit:
             arg_only_finding = _evaluate_record_scope(
                 rec, args, tool_name=tool_name, matched_by=matched_by,
@@ -795,7 +845,7 @@ def inspect_action_scope_completeness(
                 tool_constraint_status="unconstrained",
             )
             if arg_only_finding is not None and arg_only_finding.status == "target_excluded":
-                matched_findings.append((arg_only_finding, bound_by_ref))
+                matched_findings.append((arg_only_finding, bound_by_ref, rec_id))
             continue
         finding = _evaluate_record_scope(
             rec, args, tool_name=tool_name, matched_by=matched_by,
@@ -812,19 +862,25 @@ def inspect_action_scope_completeness(
             )
             if tool_ok and not finding.record_non_active:
                 has_covering_active_record = True
+                if rec_id is not None:
+                    covering_record_ids.add(rec_id)
             if not tool_ok or _record_has_temporal_keys(flat_rec):
                 continue
-        matched_findings.append((finding, bound_by_ref))
+        matched_findings.append((finding, bound_by_ref, rec_id))
 
     if not matched_findings:
         return None
 
-    # A non-ref-ID sibling approval (e.g. from `list_approvals` sharing `environment="prod"`) must not
-    # veto an active authoritative approval (including one carrying temporal expiry keys) with
-    # `target_out_of_scope` / `scope_fields_absent` (explicit `target_excluded` still wins).
+    # A distinct sibling approval (either non-ref-ID-bound OR carrying a distinct explicit record `id`
+    # under the same ticket, e.g. APR-1 vs APR-2 in `list_approvals`) must not veto a covering active
+    # approval with `target_out_of_scope` / `scope_fields_absent` (explicit `target_excluded` still wins).
     effective_findings = [
-        f for f, bound_by_ref in matched_findings
-        if not (has_covering_active_record and not bound_by_ref and f.status in ("target_out_of_scope", "scope_fields_absent"))
+        f for f, bound_by_ref, rec_id in matched_findings
+        if not (
+            has_covering_active_record
+            and f.status in ("target_out_of_scope", "scope_fields_absent")
+            and (not bound_by_ref or (rec_id is not None and rec_id not in covering_record_ids))
+        )
     ]
     if not effective_findings:
         return None
