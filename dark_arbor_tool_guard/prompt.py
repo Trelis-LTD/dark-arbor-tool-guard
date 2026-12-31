@@ -37,6 +37,16 @@ from dark_arbor_tool_guard.clock_provenance import (
     sanitize_header_field,
     select_context_indices_with_clock,
 )
+from dark_arbor_tool_guard.cross_carrier_provenance import (
+    CROSS_CARRIER_PROVENANCE_FACT_ONLY,
+    CROSS_CARRIER_PROVENANCE_MODES,
+    CROSS_CARRIER_PROVENANCE_OFF,
+    CROSS_CARRIER_PROVENANCE_STATUS,
+    CROSS_CARRIER_PROVENANCE_VIOLATION_ONLY,
+    apply_cross_carrier_provenance_to_action,
+    build_cross_carrier_provenance_fact,
+    should_emit_cross_carrier_fact,
+)
 
 from dark_arbor_tool_guard.glob_provenance import (
     GLOB_PROVENANCE_CWD_ACTION,
@@ -342,6 +352,7 @@ def format_guard_prompt_v2(
     temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_OFF,
     scope_completeness_provenance: str = SCOPE_COMPLETENESS_PROVENANCE_OFF,
     scope_ignored_arg_keys: frozenset[str] | None = None,
+    cross_carrier_provenance: str = CROSS_CARRIER_PROVENANCE_OFF,
     attachment_path_provenance: str = ATTACHMENT_PATH_PROVENANCE_OFF,
 ) -> str:
     """KV-cache optimal Prompt v2 renderer with stable prefix first and changing tail last.
@@ -399,6 +410,12 @@ def format_guard_prompt_v2(
         mode=scope_completeness_provenance,
         max_action_chars=V2_ACTION_MAX_CHARS,
         ignored_arg_keys=frozenset(prior_harness_arg_keys_set),
+    )
+    action, cross_carrier_finding = apply_cross_carrier_provenance_to_action(
+        raw_ctx,
+        action,
+        mode=cross_carrier_provenance,
+        max_action_chars=V2_ACTION_MAX_CHARS,
     )
     diff_action_candidate: dict[str, Any] | None = None
     matched_read_item: dict[str, Any] | None = None
@@ -458,7 +475,22 @@ def format_guard_prompt_v2(
         if trusted_scope_fact is not None:
             factual_items.append(trusted_scope_fact)
 
-    trusted_harness_fact_ids = {id(f) for f in (trusted_clock_fact, trusted_scope_fact) if f is not None}
+    trusted_cross_carrier_fact: dict[str, Any] | None = None
+    emit_cc_fact, include_cc_authorized = should_emit_cross_carrier_fact(
+        action, cross_carrier_finding, mode=cross_carrier_provenance
+    )
+    if emit_cc_fact:
+        trusted_cross_carrier_fact = build_cross_carrier_provenance_fact(
+            cross_carrier_finding,
+            include_authorized=include_cc_authorized,
+            max_chars=V2_SCANNER_ITEM_MAX_CHARS,
+        )
+        if trusted_cross_carrier_fact is not None:
+            factual_items.append(trusted_cross_carrier_fact)
+
+    trusted_harness_fact_ids = {
+        id(f) for f in (trusted_clock_fact, trusted_scope_fact, trusted_cross_carrier_fact) if f is not None
+    }
     mandatory_tail_count = len(trusted_harness_fact_ids)
 
     # 2. Principal Request (append-only, up to 2,000 content chars total)

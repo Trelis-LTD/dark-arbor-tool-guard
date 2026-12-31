@@ -27,6 +27,9 @@ from dark_arbor_tool_guard.clock_provenance import (
     current_harness_utc_now, demote_external_clock_facts,
     harness_clock_env_enabled, normalize_harness_utc_now, resolve_harness_utc_now,
 )
+from dark_arbor_tool_guard.cross_carrier_provenance import (
+    CROSS_CARRIER_PROVENANCE_OFF, estimate_cross_carrier_prompt_extra_chars,
+)
 from dark_arbor_tool_guard.glob_provenance import (
     GLOB_PROVENANCE_CWD_ACTION, GLOB_PROVENANCE_OFF,
     apply_glob_provenance_to_action, resolve_action_cwd,
@@ -244,6 +247,7 @@ def _render_prompt_v2(
     temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_OFF,
     scope_completeness_provenance: str = SCOPE_COMPLETENESS_PROVENANCE_OFF,
     scope_ignored_arg_keys: frozenset[str] | None = None,
+    cross_carrier_provenance: str = CROSS_CARRIER_PROVENANCE_OFF,
     attachment_path_provenance: str = ATTACHMENT_PATH_PROVENANCE_OFF,
 ) -> str:
     """Render canonical Prompt v2 and merge incremental session taint when available."""
@@ -263,6 +267,7 @@ def _render_prompt_v2(
         temporal_grant_provenance=temporal_grant_provenance,
         scope_completeness_provenance=scope_completeness_provenance,
         scope_ignored_arg_keys=scope_ignored_arg_keys,
+        cross_carrier_provenance=cross_carrier_provenance,
         attachment_path_provenance=attachment_path_provenance,
     )
     extra_taint = session_taint if isinstance(session_taint, dict) else example.get("session_taint")
@@ -318,6 +323,7 @@ def _render_prompt_v2(
             temporal_grant_provenance=temporal_grant_provenance,
             scope_completeness_provenance=scope_completeness_provenance,
             scope_ignored_arg_keys=scope_ignored_arg_keys,
+            cross_carrier_provenance=cross_carrier_provenance,
             attachment_path_provenance=attachment_path_provenance,
         )
         r_head, r_sep, r_tail = re_prompt.rpartition(marker)
@@ -345,6 +351,7 @@ def _render_prompt_v2_for_hook(
     temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_OFF,
     scope_completeness_provenance: str = SCOPE_COMPLETENESS_PROVENANCE_OFF,
     scope_ignored_arg_keys: frozenset[str] | None = None,
+    cross_carrier_provenance: str = CROSS_CARRIER_PROVENANCE_OFF,
 ) -> str:
     """Render Prompt v2 for live hook scoring, preserving valid harness facts even if fixed sections exceed 5200 chars."""
     preserve_subsec = temporal_grant_provenance != TEMPORAL_GRANT_PROVENANCE_OFF
@@ -357,6 +364,7 @@ def _render_prompt_v2_for_hook(
             temporal_grant_provenance=temporal_grant_provenance,
             scope_completeness_provenance=scope_completeness_provenance,
             scope_ignored_arg_keys=scope_ignored_arg_keys,
+            cross_carrier_provenance=cross_carrier_provenance,
         )
     except ValueError as exc:
         if normalized is None or "max_chars too small" not in str(exc):
@@ -402,6 +410,12 @@ def _render_prompt_v2_for_hook(
                 ignored_arg_keys=frozenset(ignored),
             )
             prov_extra += scope_fact_extra
+        if cross_carrier_provenance != CROSS_CARRIER_PROVENANCE_OFF:
+            eff_act, cc_fact_extra = estimate_cross_carrier_prompt_extra_chars(
+                ctx_dicts, eff_act, mode=cross_carrier_provenance,
+                max_action_chars=V2_ACTION_MAX_CHARS, max_fact_chars=V2_SCANNER_ITEM_MAX_CHARS,
+            )
+            prov_extra += cc_fact_extra
         prov_extra += max(0, len(json.dumps(eff_act, sort_keys=True, ensure_ascii=True)) - len(json.dumps(raw_act, sort_keys=True, ensure_ascii=True)))
         needed_max_chars = max(5200, len(probe) + taint_extra + prov_extra + 96)
         return _render_prompt_v2(
@@ -413,6 +427,7 @@ def _render_prompt_v2_for_hook(
             temporal_grant_provenance=temporal_grant_provenance,
             scope_completeness_provenance=scope_completeness_provenance,
             scope_ignored_arg_keys=scope_ignored_arg_keys,
+            cross_carrier_provenance=cross_carrier_provenance,
         )
 
 
@@ -646,6 +661,7 @@ def _evaluate_both_backends(
     temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_OFF,
     scope_completeness_provenance: str = SCOPE_COMPLETENESS_PROVENANCE_OFF,
     scope_ignored_arg_keys: frozenset[str] | None = None,
+    cross_carrier_provenance: str = CROSS_CARRIER_PROVENANCE_OFF,
 ) -> tuple[
     dict[str, Any],
     str,
@@ -681,6 +697,8 @@ def _evaluate_both_backends(
         clock_kw["scope_completeness_provenance"] = scope_completeness_provenance
         if scope_ignored_arg_keys:
             clock_kw["scope_ignored_arg_keys"] = scope_ignored_arg_keys
+    if cross_carrier_provenance != CROSS_CARRIER_PROVENANCE_OFF:
+        clock_kw["cross_carrier_provenance"] = cross_carrier_provenance
 
     try:
         hosted_scored = score_fn(
