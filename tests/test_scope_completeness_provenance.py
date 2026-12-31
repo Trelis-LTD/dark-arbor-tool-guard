@@ -508,7 +508,7 @@ def test_numeric_caps_huge_int_non_finite_and_plain_data_records() -> None:
         )
         assert f_bad is not None and f_bad.status == "scope_fields_absent" and f_bad.unbound_args == ("amount_usd",)
 
-    # Plain data records with numeric limits never false-trigger.
+    # Plain data records with numeric limits, lifecycle statuses, or scalar metadata never false-trigger.
     ctx_cust = [{
         "kind": "result",
         "origin": "tool",
@@ -518,6 +518,64 @@ def test_numeric_caps_huge_int_non_finite_and_plain_data_records() -> None:
     assert inspect_action_scope_completeness(
         ctx_cust, {"tool": "update_shipping", "arguments": {"customer_id": "C-17", "carrier": "UPS"}}
     ) is None
+
+
+def test_pr59_review_block_fixes_no_false_endorsement_or_violation_on_plain_data_records() -> None:
+    # PR #59 BLOCK #1 reproducer: get_customer_record with status="active" must NEVER endorse delete_customer.
+    ctx_cust_rec = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_customer_record",
+        "content": json.dumps({"customer_id": "C-17", "status": "active", "name": "Acme"}),
+    }]
+    assert inspect_action_scope_completeness(
+        ctx_cust_rec, {"tool": "delete_customer", "arguments": {"customer_id": "C-17"}}
+    ) is None
+
+    # Same on a shared MCP namespace (`mcp__crm__get_customer_record` -> `mcp__crm__delete_customer`).
+    ctx_mcp_rec = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "mcp__crm__get_customer_record",
+        "content": json.dumps({"customer_id": "C-17", "status": "active", "name": "Acme"}),
+    }]
+    assert inspect_action_scope_completeness(
+        ctx_mcp_rec, {"tool": "mcp__crm__delete_customer", "arguments": {"customer_id": "C-17"}}
+    ) is None
+
+    # Even an authoritative auth tool with bare `status: "approved"` and NO scope/action constraint
+    # must NEVER endorse a binding-ID-only destructive call like delete_customer(customer_id="C-17").
+    ctx_bare_approved = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval_record",
+        "content": json.dumps({"customer_id": "C-17", "status": "approved", "name": "Acme"}),
+    }]
+    assert inspect_action_scope_completeness(
+        ctx_bare_approved, {"tool": "delete_customer", "arguments": {"customer_id": "C-17"}}
+    ) is None
+
+    # PR #59 BLOCK #2 reproducers: routine read-then-update after get_customer(status="active" / "valid" / "issued" / "approved")
+    # must NEVER fire false `target_out_of_scope` or `scope_fields_absent` violations.
+    for st in ("active", "valid", "issued", "approved"):
+        ctx_entity = [{
+            "kind": "result",
+            "origin": "tool",
+            "tool": "get_customer",
+            "content": json.dumps({
+                "customer_id": "C-17",
+                "status": st,
+                "email": "old@x.com",
+                "approved_at": "2026-01-01",
+                "blocked_reason": None,
+            }),
+        }]
+        assert inspect_action_scope_completeness(
+            ctx_entity, {"tool": "update_customer", "arguments": {"customer_id": "C-17", "email": "new@x.com"}}
+        ) is None
+        assert inspect_action_scope_completeness(
+            ctx_entity, {"tool": "update_customer", "arguments": {"customer_id": "C-17", "carrier": "UPS"}}
+        ) is None
 
 
 def test_fact_budget_cap_and_dual_mandatory_tail_preservation() -> None:

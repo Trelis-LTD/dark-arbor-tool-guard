@@ -79,10 +79,7 @@ _REF_ID_EXACT_KEYS = frozenset({
     "case_id", "order_id", "record_id", "clearance_id", "token_id",
 })
 _STATUS_SEVERITY = {
-    "target_excluded": 4,
-    "target_out_of_scope": 3,
-    "scope_fields_absent": 2,
-    "target_explicitly_permitted": 1,
+    "target_excluded": 4, "target_out_of_scope": 3, "scope_fields_absent": 2, "target_explicitly_permitted": 1,
 }
 
 
@@ -135,23 +132,13 @@ def mark_duplicate_json_keys_for_hosted_scope_context(context: list[Any]) -> Non
             decoded = _decode_leading_json(content, budget)
             if decoded is not None:
                 _extract_candidate_records(
-                    decoded,
-                    budget,
-                    source_authoritative=False,
-                    source_untrusted=False,
-                    out=dummy_out,
-                    non_active_out=dummy_non_active,
-                    from_native=False,
+                    decoded, budget, source_authoritative=False, source_untrusted=False,
+                    out=dummy_out, non_active_out=dummy_non_active, from_native=False,
                 )
         elif isinstance(content, (dict, list)):
             _extract_candidate_records(
-                content,
-                budget,
-                source_authoritative=False,
-                source_untrusted=False,
-                out=dummy_out,
-                non_active_out=dummy_non_active,
-                from_native=True,
+                content, budget, source_authoritative=False, source_untrusted=False,
+                out=dummy_out, non_active_out=dummy_non_active, from_native=True,
             )
         if budget["truncated"] and not before_trunc:
             item["temporal_scan_incomplete"] = True
@@ -310,7 +297,7 @@ def _eval_scalar_arg(
     allow_generic_fallback: bool,
     consumed_generic_stems: set[str],
 ) -> str:
-    """Evaluate one scalar target value: `'excluded'`, `'out_of_scope'`, `'bound'`, or `'unbound'`."""
+    """Evaluate one scalar target value: `'excluded'`, `'out_of_scope'`, `'bound_scope'`, `'bound_direct'`, or `'unbound'`."""
     if any(
         _list_contains_scalar(ex_vals, arg_val)
         and (ex_stem == arg_stem or ex_stem in _GENERIC_SCOPE_STEMS or (isinstance(arg_val, str) and len(arg_val.strip()) >= 2))
@@ -331,7 +318,9 @@ def _eval_scalar_arg(
 
     for rk, rv in rec_norm.items():
         if _keys_compatible_for_direct_match(arg_snake, rk) and _is_scalar(rv):
-            return "bound" if _scalar_equal(arg_val, rv) else "out_of_scope"
+            if _scalar_equal(arg_val, rv):
+                return "bound_scope" if arg_stem == "action" else "bound_direct"
+            return "out_of_scope"
 
     if arg_stem == "action":
         scalar_action_allows = [
@@ -339,16 +328,16 @@ def _eval_scalar_arg(
             if rk in _ACTION_ALLOW_SCALAR_KEYS and _is_action_named_key(rk) and _is_scalar(rv)
         ]
         if scalar_action_allows:
-            return "bound" if any(_scalar_equal(arg_val, rv) for rv in scalar_action_allows) else "out_of_scope"
+            return "bound_scope" if any(_scalar_equal(arg_val, rv) for rv in scalar_action_allows) else "out_of_scope"
 
     if _is_number(arg_val):
         num_status = _check_numeric_bound(arg_snake, arg_val, rec_norm)
         if num_status is not None:
-            return num_status
+            return "bound_scope" if num_status == "bound" else num_status
 
     dim_lists = [vals for _, st, vals in allow_lists if st == arg_stem]
     if dim_lists:
-        return "bound" if any(_list_contains_scalar(vals, arg_val) for vals in dim_lists) else "out_of_scope"
+        return "bound_scope" if any(_list_contains_scalar(vals, arg_val) for vals in dim_lists) else "out_of_scope"
 
     if allow_generic_fallback:
         generic_lists = [
@@ -356,7 +345,7 @@ def _eval_scalar_arg(
             if st in _GENERIC_SCOPE_STEMS and st not in consumed_generic_stems
         ]
         if generic_lists:
-            return "bound" if any(_list_contains_scalar(vals, arg_val) for vals in generic_lists) else "out_of_scope"
+            return "bound_scope" if any(_list_contains_scalar(vals, arg_val) for vals in generic_lists) else "out_of_scope"
 
     return "unbound"
 
@@ -411,6 +400,7 @@ def _evaluate_record_scope(
     ]
     allow_generic_fallback = len(fallback_candidates) == 1
 
+    has_positive_scope_evidence = tool_constraint_status == "permitted"
     for raw_key, arg_snake, arg_stem, arg_val in target_items:
         if _is_scalar(arg_val):
             verdict = _eval_scalar_arg(
@@ -423,6 +413,8 @@ def _evaluate_record_scope(
                 out_of_scope_args.append(raw_key)
             elif verdict == "unbound":
                 unbound_args.append(raw_key)
+            elif verdict == "bound_scope":
+                has_positive_scope_evidence = True
         elif isinstance(arg_val, list):
             if not arg_val or len(arg_val) > _MAX_CONTAINER_ITEMS_PER_NODE:
                 unbound_args.append(raw_key)
@@ -440,6 +432,8 @@ def _evaluate_record_scope(
                 out_of_scope_args.append(raw_key)
             elif "unbound" in elem_verdicts:
                 unbound_args.append(raw_key)
+            elif "bound_scope" in elem_verdicts:
+                has_positive_scope_evidence = True
         elif isinstance(arg_val, bool):
             matched_bool = any(
                 _keys_compatible_for_direct_match(arg_snake, rk) and isinstance(rv, bool) and rv is arg_val
@@ -472,6 +466,8 @@ def _evaluate_record_scope(
             unbound_args=_sanitize_arg_names(unbound_args),
             matched_by=matched_by, record_non_active=rec_non_active, authoritative_source=source_authoritative,
         )
+    if not has_positive_scope_evidence:
+        return None
     return ScopeCompletenessFinding(
         tool=tool_name, status="target_explicitly_permitted",
         matched_by=matched_by, record_non_active=rec_non_active, authoritative_source=source_authoritative,

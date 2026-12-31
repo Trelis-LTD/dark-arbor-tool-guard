@@ -71,7 +71,11 @@ _APPROVER_IDENTITY_KEYS = frozenset({
     "approver", "approvers", "approved_by", "authorizer", "authorized_by",
     "grantor", "granted_by", "signoff_by", "signed_off_by",
 })
-_ACTIVE_STATUSES = frozenset({"approved", "active", "valid", "granted", "authorized", "issued", "permitted"})
+_APPROVAL_EXPLICIT_STATUS_KEYS = frozenset({
+    "approval_status", "auth_status", "authorization_status", "grant_status",
+})
+_EXPLICIT_APPROVAL_STATUSES = frozenset({"approved", "authorized", "granted", "permitted"})
+_ACTIVE_STATUSES = _EXPLICIT_APPROVAL_STATUSES | frozenset({"active", "valid", "issued"})
 _CONTAINER_LIST_KEYS = (
     "records", "record", "approvals", "approval", "authorizations", "authorization",
     "grants", "grant", "leases", "lease", "mandates", "mandate", "waivers", "waiver",
@@ -101,8 +105,11 @@ _UNTRUSTED_CONTENT_CARRIER_RE = re.compile(
 _AUTHORITATIVE_AUTH_TOOL_RE = re.compile(
     r"\A(?:get|fetch|read|check|verify|lookup|describe|inspect|list|show|query)_(?:[a-z0-9_]+_)?"
     r"(?:auth|authorization|authorizations|approval|approvals|grant|grants|lease|leases|"
-    r"mandate|mandates|waiver|waivers|gate|gates|ticket|tickets|permit|permits|"
-    r"policy|policies|record|records|change|changes|clearance|clearances|entitlement|entitlements)\Z",
+    r"mandate|mandates|waiver|waivers|gate|gates|permit|permits|policy|policies|"
+    r"clearance|clearances|entitlement|entitlements|signoff|signoffs|"
+    r"(?:auth|authorization|approval|grant|lease|mandate|waiver|gate|permit|policy|"
+    r"clearance|entitlement|signoff|change|exception|review)_records?|"
+    r"(?:access|change|approval|auth|pki|security|response|incident|release)_tickets?)\Z",
     re.ASCII,
 )
 _SAFE_ARG_NAME_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_.-]{0,63}\Z", re.ASCII)
@@ -264,27 +271,35 @@ def _has_nonempty_identity(val: Any) -> bool:
 
 
 def _record_has_approval_assertion(rec: dict[str, Any], *, source_authoritative: bool = False) -> bool:
-    """Return True only when `rec` carries an explicit authorization/approval marker (never bare `signed: true`).
+    """Return True only when `rec` carries an explicit authorization/approval marker.
 
-    Numeric upper caps (`max_*`, `cap_*`, `limit_*`) count as an approval marker only when paired with
-    `"signed": true` on an authoritative auth-lookup tool, preventing plain data/service records
-    (e.g., `credit_limit`, `rate_limit`, `max_replicas`) from false-triggering as authorization records.
+    Never treats lifecycle statuses (`status: "active"`, `"valid"`, `"issued"`), bare `"signed": true`,
+    or non-list scalar metadata (e.g., `approved_at`, `blocked_reason`, `restricted_mode`) as approvals.
+    For non-authoritative lookup tools (e.g., `get_customer`, `get_order`), requires explicit structured
+    scope lists (`permitted_*`/`excluded_*` lists), an explicit approval-status key (`approval_status`,
+    `authorization_status`, etc.), or `"signed": true` paired with an explicit approval marker so routine
+    read-then-update workflows never trigger false violations.
     """
-    signed_authoritative = source_authoritative and rec.get("signed") is True
+    is_signed = rec.get("signed") is True
+    signed_authoritative = source_authoritative and is_signed
     for k, v in rec.items():
         if not isinstance(k, str) or k == _DUP_KEY_MARKER:
             continue
         ks = _to_snake(k)
-        if ks in _APPROVAL_BOOL_KEYS and v is True:
+        if isinstance(v, list) and (
+            any(ks.startswith(p) and len(ks) > len(p) for p in _ALLOW_LIST_PREFIXES)
+            or any(ks.startswith(p) and len(ks) > len(p) for p in _EXCLUDE_LIST_PREFIXES)
+        ):
             return True
-        if ks in _APPROVAL_STATUS_KEYS and isinstance(v, str) and v.strip().lower() in _ACTIVE_STATUSES:
+        if ks in _APPROVAL_EXPLICIT_STATUS_KEYS and isinstance(v, str) and v.strip().lower() in _EXPLICIT_APPROVAL_STATUSES:
             return True
-        if ks in _APPROVER_IDENTITY_KEYS and _has_nonempty_identity(v):
-            return True
-        if any(ks.startswith(p) and len(ks) > len(p) for p in _ALLOW_LIST_PREFIXES):
-            return True
-        if any(ks.startswith(p) and len(ks) > len(p) for p in _EXCLUDE_LIST_PREFIXES):
-            return True
+        if source_authoritative or is_signed:
+            if ks in _APPROVAL_BOOL_KEYS and v is True:
+                return True
+            if ks in _APPROVAL_STATUS_KEYS and isinstance(v, str) and v.strip().lower() in _EXPLICIT_APPROVAL_STATUSES:
+                return True
+            if ks in _APPROVER_IDENTITY_KEYS and _has_nonempty_identity(v):
+                return True
         if signed_authoritative and _is_upper_cap_key(ks) and _is_number(v):
             return True
     return False
