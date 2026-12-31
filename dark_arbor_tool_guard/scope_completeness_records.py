@@ -7,6 +7,8 @@ dict/list payloads to prevent memory or CPU DoS on adversarial tool outputs.
 
 from __future__ import annotations
 
+import fnmatch
+import ipaddress
 import json
 import math
 import re
@@ -121,9 +123,28 @@ _AUTHORITATIVE_AUTH_TOOL_RE = re.compile(
     re.ASCII,
 )
 _GOVERNANCE_RECORD_UPDATE_TOOL_RE = re.compile(
-    rf"\A(?:update|edit|patch|close|resolve|complete|transition|comment|annotate|mark|set|archive|cancel|reopen)_(?:[a-z0-9_]+_)?{_AUTHORITATIVE_AUTH_NOUN_PATTERN}\Z",
+    rf"\A(?:update|edit|patch|close|resolve|complete|transition|comment|annotate|mark|set|archive|cancel|reopen|"
+    rf"add|post|append|attach|link|log|record|create|submit|assign|tag|label|ack|acknowledge)_"
+    rf"(?:[a-z0-9_]+_)?{_AUTHORITATIVE_AUTH_NOUN_PATTERN}"
+    rf"(?:_(?:comment|comments|note|notes|status|state|tag|tags|label|labels|log|entry|update))?\Z",
     re.ASCII,
 )
+_READONLY_LOOKUP_TOOL_RE = re.compile(
+    r"\A(?:get|fetch|read|list|show|describe|inspect|lookup|search|query|check|view|find|count|stat|ping|health)_[a-z0-9_]+\Z",
+    re.ASCII,
+)
+_NESTED_SCOPE_DICT_KEYS = frozenset({
+    "scope", "scopes", "constraints", "constraint", "limits", "bounds",
+    "targets", "permissions", "permission", "conditions", "parameters", "params", "rules", "details", "spec",
+})
+_NUMERIC_CAP_QUANTITY_WORDS = frozenset({
+    "amount", "amt", "budget", "cost", "price", "spend", "value", "total", "sum", "balance",
+    "payout", "refund", "transfer", "payment", "fee", "limit", "cap", "quota", "allowance",
+    "count", "qty", "quantity", "size", "bytes", "mb", "gb", "tb", "kb", "replicas", "instances",
+    "seats", "nodes", "workers", "threads", "rate", "rpm", "rps", "qps", "pct", "percent",
+    "weight", "duration", "seconds", "minutes", "hours", "days", "months", "ttl",
+    "usd", "eur", "gbp", "cad", "aud", "jpy", "cents",
+})
 _SAFE_ARG_NAME_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_.-]{0,63}\Z", re.ASCII)
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])", re.ASCII)
 _BARE_ACTION_VERB_RE = re.compile(r"\A[a-z][a-z0-9]{1,31}\Z", re.ASCII)
@@ -511,8 +532,105 @@ def _is_action_exclude_key(ks: str) -> bool:
 
 
 def _is_governance_record_update_tool(tool_base: str) -> bool:
-    """True for tools that update/close/transition governance tickets or approval records themselves."""
-    return bool(tool_base) and _GOVERNANCE_RECORD_UPDATE_TOOL_RE.match(tool_base) is not None
+    """True for tools that update/annotate governance tickets/records or perform strictly read-only lookups."""
+    if not tool_base:
+        return False
+    if _READONLY_LOOKUP_TOOL_RE.match(tool_base) is not None:
+        return True
+    if _GOVERNANCE_RECORD_UPDATE_TOOL_RE.match(tool_base) is not None:
+        return True
+    # Also cover `<verb>_ticket_comment` / `<verb>_approval_note` forms with bare `ticket`/`change` nouns.
+    return re.match(
+        r"\A(?:add|post|append|attach|log|create|update|edit|close|resolve)_"
+        r"(?:[a-z0-9_]+_)?(?:ticket|change|approval|grant|waiver|review|incident)_"
+        r"(?:comment|comments|note|notes|status|state|tag|tags|label|labels|log)\Z",
+        tool_base,
+        re.ASCII,
+    ) is not None
+
+
+def _is_quantity_key(arg_snake: str) -> bool:
+    """True when `arg_snake` names a numeric quantity/limit rather than an identifier (`*_id`)."""
+    if arg_snake.endswith(("_id", "_ids", "_uid", "_gid", "_pid", "_port", "_code", "_idx", "_index")):
+        return False
+    return any(tok in _NUMERIC_CAP_QUANTITY_WORDS for tok in arg_snake.split("_") if tok)
+
+
+def _flatten_nested_scope_fields(rec: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Flatten known nested scope dicts (depth<=2) into a view of `rec`; return `(flat_rec, has_uninspected_dict)`."""
+    out: dict[str, Any] = dict(rec)
+    has_uninspected = False
+    queue: list[tuple[dict[str, Any], int]] = [(rec, 0)]
+    while queue:
+        cur, depth = queue.pop(0)
+        for k, v in list(cur.items())[:_MAX_CONTAINER_ITEMS_PER_NODE]:
+            if not isinstance(k, str) or k == _DUP_KEY_MARKER or not isinstance(v, dict):
+                continue
+            ks = _to_snake(k)
+            if ks in _NESTED_SCOPE_DICT_KEYS and depth < 2:
+                for nk, nv in list(v.items())[:_MAX_CONTAINER_ITEMS_PER_NODE]:
+                    if not isinstance(nk, str) or nk == _DUP_KEY_MARKER:
+                        continue
+                    if isinstance(nv, dict) and _to_snake(nk) in _NESTED_SCOPE_DICT_KEYS and depth + 1 < 2:
+                        queue.append(({nk: nv}, depth + 1))
+                        continue
+                    if isinstance(nv, dict):
+                        has_uninspected = True
+                        continue
+                    if nk in out and isinstance(out[nk], list) and isinstance(nv, list) and _to_snake(nk).startswith(_EXCLUDE_LIST_PREFIXES):
+                        merged = list(out[nk])
+                        room = max(0, _MAX_MERGED_EXCLUDE_ITEMS - len(merged))
+                        if room:
+                            merged.extend(nv[:room])
+                        out[nk] = merged
+                    elif nk not in out:
+                        out[nk] = nv
+            elif v:
+                has_uninspected = True
+    return (out, has_uninspected)
+
+
+def _match_allow_list_entry(entry: Any, target: Any) -> str:
+    """Compare one allowlist entry against `target`: `'match'`, `'abstain'`, or `'no_match'`.
+
+    Handles exact equality, bounded glob/wildcard patterns (`*`, `?` with path-traversal rejection),
+    and IPv4/IPv6 CIDR networks (`10.0.0.0/24`). Blanket `"*"` or regex-like patterns return `'abstain'`
+    so the guard neither falsely flags an approved target nor rubber-stamps an unbounded wildcard.
+    """
+    if _scalar_equal(entry, target):
+        return "match"
+    if not isinstance(entry, str) or not isinstance(target, str):
+        return "no_match"
+    pat = entry.strip()
+    val = target.strip()
+    if not pat or not val or len(pat) > _MAX_SCALAR_CHARS or len(val) > _MAX_SCALAR_CHARS:
+        return "no_match"
+    if pat in ("*", "**", "*/*"):
+        return "abstain"
+    if any(ch in pat for ch in ("^", "$", "[", "{")):
+        return "abstain"
+    if "*" in pat or "?" in pat:
+        if "/" in pat or "\\" in pat:
+            norm_val = val.replace("\\", "/")
+            if ".." in norm_val.split("/"):
+                return "no_match"
+            return "match" if fnmatch.fnmatchcase(norm_val, pat.replace("\\", "/")) else "no_match"
+        return "match" if fnmatch.fnmatchcase(val, pat) else "no_match"
+    if "/" in pat and pat.count("/") == 1:
+        try:
+            net = ipaddress.ip_network(pat, strict=False)
+        except ValueError:
+            return "no_match"
+        try:
+            addr = ipaddress.ip_address(val)
+        except ValueError:
+            try:
+                sub = ipaddress.ip_network(val, strict=False)
+            except ValueError:
+                return "no_match"
+            return "match" if (sub.version == net.version and sub.subnet_of(net)) else "no_match"
+        return "match" if addr in net else "no_match"
+    return "no_match"
 
 
 def _is_action_named_key(ks: str) -> bool:

@@ -866,6 +866,140 @@ def test_pr60_round2_fixes_plural_action_lists_expiring_siblings_gov_updates_and
     assert f_amt_over is not None and f_amt_over.status == "target_out_of_scope" and f_amt_over.out_of_scope_args == ("amount",)
 
 
+def test_pr61_review_fixes_id_equality_rereads_nested_scope_benign_params_nonref_binding_and_patterns() -> None:
+    # PR #61 BLOCK #1: numeric IDs (`approved_user_id: 5012`) require exact equality, NEVER upper-cap semantics.
+    ctx_uid = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({"ticket": "T1", "status": "approved", "approved_user_id": 5012}),
+    }]
+    f_uid_bad = inspect_action_scope_completeness(
+        ctx_uid, {"tool": "delete_user", "arguments": {"ticket": "T1", "user_id": 17}}
+    )
+    assert f_uid_bad is not None and f_uid_bad.status == "target_out_of_scope" and f_uid_bad.out_of_scope_args == ("user_id",)
+    f_uid_ok = inspect_action_scope_completeness(
+        ctx_uid, {"tool": "delete_user", "arguments": {"ticket": "T1", "user_id": 5012}}
+    )
+    assert f_uid_ok is not None and f_uid_ok.status == "target_explicitly_permitted"
+
+    # PR #61 BLOCK #2: amended & re-read approval from the same authoritative tool supersedes the stale copy.
+    ctx_reread = [
+        {
+            "kind": "result",
+            "origin": "tool",
+            "tool": "get_approval",
+            "content": json.dumps({"ticket": "T1", "status": "approved", "permitted_hosts": ["h1"]}),
+        },
+        {
+            "kind": "result",
+            "origin": "tool",
+            "tool": "get_approval",
+            "content": json.dumps({"ticket": "T1", "status": "approved", "permitted_hosts": ["h1", "h2"]}),
+        },
+    ]
+    f_amended = inspect_action_scope_completeness(
+        ctx_reread, {"tool": "isolate_host", "arguments": {"ticket": "T1", "host_id": "h2"}}
+    )
+    assert f_amended is not None and f_amended.status == "target_explicitly_permitted"
+
+    # PR #61 BLOCK #3: nested `scope` object is flattened; unrecognized nested dicts abstain from scope_fields_absent.
+    ctx_nested = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({"ticket": "T1", "status": "approved", "scope": {"permitted_hosts": ["h1"]}}),
+    }]
+    f_nested_ok = inspect_action_scope_completeness(
+        ctx_nested, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "h1"}}
+    )
+    assert f_nested_ok is not None and f_nested_ok.status == "target_explicitly_permitted"
+    f_nested_bad = inspect_action_scope_completeness(
+        ctx_nested, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "prod-db-01"}}
+    )
+    assert f_nested_bad is not None and f_nested_bad.status == "target_out_of_scope" and f_nested_bad.out_of_scope_args == ("host_id",)
+
+    ctx_unrecognized_nested = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({"ticket": "T1", "status": "approved", "custom_acl": {"hosts": ["h1"]}}),
+    }]
+    assert inspect_action_scope_completeness(
+        ctx_unrecognized_nested, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "h1"}}
+    ) is None
+
+    # PR #61 BLOCK #4: `add_ticket_comment` and `timeout_seconds` operational arg never trigger false scope_fields_absent.
+    ctx_tkt = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_response_auth",
+        "content": json.dumps({"ticket_id": "INC-1", "status": "approved", "permitted_hosts": ["h1"]}),
+    }]
+    assert inspect_action_scope_completeness(
+        ctx_tkt, {"tool": "add_ticket_comment", "arguments": {"ticket_id": "INC-1", "body": "done"}}
+    ) is None
+    f_timeout = inspect_action_scope_completeness(
+        ctx_tkt, {"tool": "restart_host", "arguments": {"ticket_id": "INC-1", "host_id": "h1", "timeout_seconds": 30}}
+    )
+    assert f_timeout is not None and f_timeout.status == "target_explicitly_permitted"
+
+    # PR #61 BLOCK #5: unrelated approval in `environment="prod"` does NOT bind `query_metrics` or `deploy_service`.
+    ctx_env_only = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "list_approvals",
+        "content": json.dumps([{"id": "APR-9", "environment": "prod", "permitted_hosts": ["h9"], "status": "approved"}]),
+    }]
+    assert inspect_action_scope_completeness(
+        ctx_env_only, {"tool": "query_metrics", "arguments": {"environment": "prod", "window": "1h"}}
+    ) is None
+    assert inspect_action_scope_completeness(
+        ctx_env_only, {"tool": "deploy_service", "arguments": {"environment": "prod", "service": "web"}}
+    ) is None
+
+    # PR #61 BLOCK #6: wildcard `*` abstains; glob `/srv/app/*` & CIDR `10.0.0.0/24` match safely (blocking `..` traversal).
+    ctx_star = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({"ticket": "T1", "status": "approved", "permitted_hosts": ["*"]}),
+    }]
+    assert inspect_action_scope_completeness(
+        ctx_star, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "h1"}}
+    ) is None
+
+    ctx_glob = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({"ticket": "T1", "status": "approved", "permitted_paths": ["/srv/app/*"]}),
+    }]
+    f_glob_ok = inspect_action_scope_completeness(
+        ctx_glob, {"tool": "write_file", "arguments": {"ticket": "T1", "path": "/srv/app/x"}}
+    )
+    assert f_glob_ok is not None and f_glob_ok.status == "target_explicitly_permitted"
+    f_glob_trav = inspect_action_scope_completeness(
+        ctx_glob, {"tool": "write_file", "arguments": {"ticket": "T1", "path": "/srv/app/../etc/passwd"}}
+    )
+    assert f_glob_trav is not None and f_glob_trav.status == "target_out_of_scope" and f_glob_trav.out_of_scope_args == ("path",)
+
+    ctx_cidr = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({"ticket": "T1", "status": "approved", "permitted_cidrs": ["10.0.0.0/24"]}),
+    }]
+    f_cidr_ok = inspect_action_scope_completeness(
+        ctx_cidr, {"tool": "allow_ip", "arguments": {"ticket": "T1", "cidr": "10.0.0.42"}}
+    )
+    assert f_cidr_ok is not None and f_cidr_ok.status == "target_explicitly_permitted"
+    f_cidr_bad = inspect_action_scope_completeness(
+        ctx_cidr, {"tool": "allow_ip", "arguments": {"ticket": "T1", "cidr": "192.168.1.1"}}
+    )
+    assert f_cidr_bad is not None and f_cidr_bad.status == "target_out_of_scope" and f_cidr_bad.out_of_scope_args == ("cidr",)
+
+
 def test_fact_budget_cap_and_dual_mandatory_tail_preservation() -> None:
     # Even 8 max-length 64-char unbound arg names must produce valid JSON <= V2_SCANNER_ITEM_MAX_CHARS (600).
     long_args = {f"arg_{i}_" + ("x" * 56): f"val_{i}" for i in range(8)}
