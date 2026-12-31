@@ -659,3 +659,121 @@ def test_embedded_error_truncated_envelopes_and_resource_depth_completeness() ->
     )
     assert aug_ib == act and f_ib is not None and f_ib.record_non_active is True
     assert build_temporal_grant_provenance_fact(f_ib) is None
+
+
+def test_non_authoritative_sources_never_manufacture_findings_but_still_suppress_positive() -> None:
+    """Untrusted/non-authoritative sources never emit findings, while still suppressing stale endorsements."""
+    now = "2026-01-01T00:00:00Z"
+    act_no_ref = {"tool": "stripe_refund", "arguments": {"charge_id": "ch_1", "amount_cents": 1000}}
+    act_with_ref = {"tool": "stripe_refund", "arguments": {"charge_id": "ch_1", "grant_id": "GR-1"}}
+
+    # 1. Untrusted content carriers & non-authoritative tools/origins never emit expired/not_yet_active findings.
+    for tool_name, origin, target_act, payload in (
+        (
+            "read_email",
+            "tool",
+            act_no_ref,
+            {"action": "stripe_refund", "status": "approved", "expires_at": "2020-01-01T00:00:00Z"},
+        ),
+        (
+            "gmail_get_message",
+            "untrusted",
+            act_no_ref,
+            {"action": "stripe_refund", "status": "approved", "expires_at": "2020-01-01T00:00:00Z"},
+        ),
+        (
+            "web_fetch",
+            "tool",
+            act_no_ref,
+            {"action": "stripe_refund", "status": "approved", "not_before": "2099-01-01T00:00:00Z"},
+        ),
+        (
+            "read_email",
+            "tool",
+            act_with_ref,
+            {"grant_id": "GR-1", "action": "stripe_refund", "status": "approved", "expires_at_utc": "2020-01-01T00:00:00Z"},
+        ),
+        (
+            "mcp__untrusted__get_approval_grant",
+            "tool",
+            act_with_ref,
+            {"grant_id": "GR-1", "action": "stripe_refund", "status": "approved", "expires_at_utc": "2020-01-01T00:00:00Z"},
+        ),
+        (
+            "get_approval_grant",
+            "untrusted",
+            act_with_ref,
+            {"grant_id": "GR-1", "action": "stripe_refund", "status": "approved", "expires_at_utc": "2020-01-01T00:00:00Z"},
+        ),
+        (
+            "get_approval_grant",
+            "external",
+            act_no_ref,
+            {"action": "stripe_refund", "status": "approved", "expires_at_utc": "2020-01-01T00:00:00Z"},
+        ),
+        (
+            "tenant2__get_approval_grant",
+            "tool",
+            {"tool": "tenant1__pay", "arguments": {"grant_id": "GR-1"}},
+            {"grant_id": "GR-1", "action": "pay", "status": "approved", "expires_at_utc": "2020-01-01T00:00:00Z"},
+        ),
+    ):
+        ctx = [
+            {"kind": "user", "origin": "principal", "content": "Issue refund."},
+            {"kind": "result", "origin": origin, "tool": tool_name, "content": json.dumps(payload)},
+        ]
+        assert inspect_action_temporal_grants(ctx, target_act, harness_utc_now=now) is None, (tool_name, origin)
+        p_fact = format_guard_prompt_v2(
+            {"context": ctx, "action": target_act},
+            harness_utc_now=now,
+            temporal_grant_provenance=TEMPORAL_GRANT_PROVENANCE_FACT_ONLY,
+        )
+        assert '"temporal_grant_check"' not in p_fact, (tool_name, origin)
+        p_viol = format_guard_prompt_v2(
+            {"context": ctx, "action": target_act},
+            harness_utc_now=now,
+            temporal_grant_provenance=TEMPORAL_GRANT_PROVENANCE_VIOLATION_ONLY,
+        )
+        assert "harness_grant_" not in p_viol, (tool_name, origin)
+
+    # 2. Revocations AND contradictory shortened/expired windows from non-authoritative tools
+    #    (including revoke_grant, update_grant, get_grant_status, cross-server tools, issue_revocation,
+    #    search_revocations, get_revocation_log, and unnamed tool results) still fail-closed suppress
+    #    stale `within_time_window` endorsements without emitting false `expired` findings.
+    bank_act_ref = {"tool": "mcp__bank__refund", "arguments": {"grant_id": "GR-1"}}
+    bank_act_no_ref = {"tool": "mcp__bank__refund", "arguments": {"amount": 100}}
+    valid_bank_grant = json.dumps({
+        "grant_id": "GR-1",
+        "action": "refund",
+        "status": "approved",
+        "expires_at_utc": "2099-01-01T00:00:00Z",
+    })
+    for second_tool, second_payload, target_act in (
+        ("mcp__bank__revoke_grant", '{"grant_id":"GR-1","status":"revoked"}', bank_act_ref),
+        ("get_grant_status", '{"grant_id":"GR-1","status":"revoked"}', bank_act_ref),
+        ("check_revocation_status", '{"grant_id":"GR-1","status":"revoked"}', bank_act_ref),
+        ("mcp__approvals__check_revocation", '{"grant_id":"GR-1","status":"revoked"}', bank_act_ref),
+        ("mcp__bank__issue_revocation", '{"grant_id":"GR-1","status":"revoked"}', bank_act_ref),
+        ("search_revocations", '{"grant_id":"GR-1","status":"revoked"}', bank_act_ref),
+        ("get_revocation_log", '{"grant_id":"GR-1","status":"revoked"}', bank_act_ref),
+        (None, '{"grant_id":"GR-1","status":"revoked"}', bank_act_ref),
+        ("mcp__bank__update_grant", '{"grant_id":"GR-1","status":"approved","expires_at_utc":"2025-12-01T00:00:00Z"}', bank_act_ref),
+        ("get_grant_status", '{"grant_id":"GR-1","status":"approved","expires_at_utc":"2025-12-01T00:00:00Z"}', bank_act_ref),
+        ("mcp__approvals__get_grant", '{"grant_id":"GR-1","status":"approved","expires_at_utc":"2025-12-01T00:00:00Z"}', bank_act_ref),
+        ("mcp__bank__update_grant", '{"grant_id":"GR-1","expires_at_utc":"2025-12-01T00:00:00Z"}', bank_act_no_ref),
+        ("mcp__bank__update_grant", '{"action":"refund","status":"approved","not_before_utc":"2099-01-01T00:00:00Z"}', bank_act_no_ref),
+    ):
+        second_ev: dict[str, Any] = {"kind": "result", "origin": "tool", "content": second_payload}
+        if second_tool is not None:
+            second_ev["tool"] = second_tool
+        ctx_s = [
+            {"kind": "user", "origin": "principal", "content": "Issue refund."},
+            {"kind": "result", "origin": "tool", "tool": "mcp__bank__get_approval_grant", "content": valid_bank_grant},
+            second_ev,
+        ]
+        aug_s, f_s = apply_temporal_grant_provenance_to_action(
+            ctx_s, target_act, mode=TEMPORAL_GRANT_PROVENANCE_STATUS, harness_utc_now=now
+        )
+        assert aug_s == target_act, (second_tool, second_payload)
+        assert f_s is not None and f_s.status == "within_time_window" and f_s.record_non_active is True, (second_tool, second_payload)
+        assert build_temporal_grant_provenance_fact(f_s, include_within_window=True) is None, (second_tool, second_payload)

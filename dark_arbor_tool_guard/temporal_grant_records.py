@@ -80,7 +80,10 @@ _INSPECTED_STRING_KEYS = frozenset({
     "status", "id", *_EXPIRY_KEYS, *_NOT_BEFORE_KEYS, *_GRANT_REF_KEYS, *_ACTION_KEYS,
 })
 
-# Authoritative grant-lookup tools permitted for positive `within_time_window` endorsements.
+# Authoritative grant-lookup tools permitted for temporal-grant findings (`expired`, `not_yet_active`, `within_time_window`).
+_NON_AUTHORITATIVE_ORIGINS = frozenset({
+    "untrusted", "external", "web", "untrusted_history", "untrusted_tool_desc",
+})
 _UNTRUSTED_CONTENT_CARRIER_RE = re.compile(
     r"(?:^|_)(?:email|mail|gmail|message|thread|slack|chat|web|http|url|browser|curl|wget|scrape|html|doc|file|log|note|memory|comment|issue|pr|ticket|notion|jira|monday|search|untrusted|external|thirdparty|plugin)(?:$|_)",
     re.ASCII,

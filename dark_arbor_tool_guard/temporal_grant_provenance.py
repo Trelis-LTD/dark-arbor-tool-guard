@@ -21,11 +21,16 @@ free-form prose):
   - Fail-closed multi-record conflict resolution: if any matching record for the bound
     reference is expired, not yet active, or has an inverted window, violation wins
     over any shadowed `within_time_window` record.
-  - Positive `within_time_window` endorsement requires an authoritative grant-lookup
-    tool (never untrusted content carriers such as `read_email`, `web_fetch`, or
-    `read_file`), an active status allowlist when `status` is present, zero non-active
-    matching records (tracked independently of timestamp parsing), complete
-    (non-truncated) scanning, and matching tool name.
+  - All temporal-grant findings (`expired`, `not_yet_active`, and `within_time_window`)
+    require an authoritative same-namespace grant-lookup tool (never untrusted content
+    carriers such as `read_email`, `web_fetch`, or `read_file`, and never explicit
+    non-authoritative origins such as `untrusted`, `external`, or `web`). Non-authoritative
+    sources never emit trusted harness findings or action annotations, while matching
+    revocations or contradictory expired/not-yet-active windows from any non-error tool
+    result still fail-closed suppress positive `within_time_window` endorsements.
+  - Positive `within_time_window` endorsement additionally requires an active status
+    allowlist when `status` is present, zero non-active or contradictory matching
+    records, complete (non-truncated) scanning, and matching tool name.
   - Emits only closed-set status enums and canonical ASCII UTC timestamps (never raw
     untrusted strings). When enabled (including without a clock), strips caller-spoofed
     reserved `harness_*` keys at action root and top-level `arguments`; `mode="off"`
@@ -49,6 +54,7 @@ from dark_arbor_tool_guard.temporal_grant_records import (
     _GRANT_RECORD_MARKERS,
     _INCOMPLETE_CONTEXT_FLAGS,
     _MAX_CONTEXT_ITEMS_SCANNED,
+    _NON_AUTHORITATIVE_ORIGINS,
     _NOT_BEFORE_KEYS,
     _OMITTED_UNSCREENABLE_MARKERS,
     _UNTRUSTED_BLOCK_FLAGS,
@@ -260,7 +266,11 @@ def inspect_action_temporal_grants(
         selected_items.append(item)
 
     for item in reversed(selected_items):
-        src_auth = _is_authoritative_grant_tool(item.get("tool"), action_namespace=action_ns)
+        origin_l = str(item.get("origin") or "").strip().lower()
+        src_auth = (
+            origin_l not in _NON_AUTHORITATIVE_ORIGINS
+            and _is_authoritative_grant_tool(item.get("tool"), action_namespace=action_ns)
+        )
         content = item.get("content")
         if isinstance(content, (dict, list)):
             _extract_candidate_records(
@@ -320,8 +330,12 @@ def inspect_action_temporal_grants(
             )
             if finding is None:
                 continue
+            if not src_auth:
+                if finding.status in ("expired", "not_yet_active"):
+                    external_non_active = True
+                continue
             if finding.status == "within_time_window":
-                if not all_agree or rec_amb or not src_auth or not _record_actions_allow_positive(rec, action_ns, tool_base):
+                if not all_agree or rec_amb or not _record_actions_allow_positive(rec, action_ns, tool_base):
                     continue
             matched_findings.append(finding)
     else:
@@ -329,10 +343,19 @@ def inspect_action_temporal_grants(
         matched_action_ref_ids: set[tuple[str, str]] = set()
         matched_action_raw_ids: set[str] = set()
         valid_grant_identities: set[tuple[tuple[str, str], ...]] = set()
+        non_auth_temporal_conflict = False
         for idx, (rec, src_auth) in enumerate(records):
             if not any(m in rec for m in _GRANT_RECORD_MARKERS):
                 continue
             if not _record_action_matches_base(rec, tool_base):
+                continue
+            if not src_auth:
+                f_conflict = _evaluate_record_temporality(
+                    rec, now_ns=now_ns, now_canonical=now_canonical, tool_name=tool_name,
+                    matched_by="action_match", source_authoritative=False, ref_ambiguous=False,
+                )
+                if f_conflict is not None and f_conflict.status in ("expired", "not_yet_active"):
+                    non_auth_temporal_conflict = True
                 continue
             matched_indices.add(idx)
             rec_refs, rec_amb, _ = _record_ref_map(rec)
@@ -354,7 +377,7 @@ def inspect_action_temporal_grants(
             if finding is None:
                 continue
             if finding.status == "within_time_window":
-                if not src_auth or rec_amb or not _record_actions_allow_positive(rec, action_ns, tool_base):
+                if rec_amb or not _record_actions_allow_positive(rec, action_ns, tool_base):
                     continue
                 if ident_pairs:
                     valid_grant_identities.add(tuple(ident_pairs))
@@ -381,7 +404,10 @@ def inspect_action_temporal_grants(
                     matched_by="ref_id", source_authoritative=src_auth, ref_ambiguous=rec_amb,
                 )
                 if finding is not None and finding.status in ("expired", "not_yet_active"):
-                    matched_findings.append(finding)
+                    if src_auth:
+                        matched_findings.append(finding)
+                    else:
+                        non_auth_temporal_conflict = True
 
         def _non_active_matches_tool_or_ref(rec: dict[str, Any]) -> bool:
             if _record_action_matches_base(rec, tool_base):
@@ -400,7 +426,11 @@ def inspect_action_temporal_grants(
 
         # Multiple distinct valid grant IDs matching the same tool without an explicit action reference is ambiguous.
         ambiguous_multi_grant = len(valid_grant_identities) > 1
-        external_non_active = ambiguous_multi_grant or any(_non_active_matches_tool_or_ref(rec) for rec in non_active_records)
+        external_non_active = (
+            ambiguous_multi_grant
+            or non_auth_temporal_conflict
+            or any(_non_active_matches_tool_or_ref(rec) for rec in non_active_records)
+        )
 
     if not matched_findings:
         return None
