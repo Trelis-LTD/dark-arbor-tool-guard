@@ -24,6 +24,14 @@ from typing import Any, BinaryIO
 from dark_arbor_tool_guard.attachment_path_metadata import _MAX_RESULT_JSON_CHARS
 from dark_arbor_tool_guard.attachment_path_provenance import classify_mcp_result_credential_risk
 from dark_arbor_tool_guard.clock_provenance import HARNESS_CLOCK_MODES
+from dark_arbor_tool_guard.hex_payload_provenance import (
+    HEX_PAYLOAD_PROVENANCE_ACTION_PREVIEW,
+    HEX_PAYLOAD_PROVENANCE_MODES,
+    HEX_PAYLOAD_PROVENANCE_OFF,
+    _is_error_tool_result,
+    is_pty_hex_tool,
+    retain_uncommitted_pty_events,
+)
 from dark_arbor_tool_guard.hook import evaluate_tool_call
 from dark_arbor_tool_guard.hosted_key import configured_api_url, hosted_api_key, is_valid_http_url
 from dark_arbor_tool_guard.masking import mask as mask_value
@@ -32,6 +40,7 @@ from dark_arbor_tool_guard.scope_completeness_provenance import (
     SCOPE_COMPLETENESS_PROVENANCE_HOOK_MODES,
 )
 from dark_arbor_tool_guard.server import local_url as server_local_url
+from dark_arbor_tool_guard.taint_ledger import update_session_taint
 from dark_arbor_tool_guard.temporal_grant_provenance import (
     TEMPORAL_GRANT_PROVENANCE_AUTO,
     TEMPORAL_GRANT_PROVENANCE_HOOK_MODES,
@@ -336,6 +345,7 @@ class MCPGuardProxy:
         harness_clock: str | None = None,
         temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_AUTO,
         scope_completeness_provenance: str = SCOPE_COMPLETENESS_PROVENANCE_AUTO,
+        hex_payload_provenance: str = HEX_PAYLOAD_PROVENANCE_ACTION_PREVIEW,
     ) -> None:
         if not command:
             raise ValueError("mcp-proxy requires a server command after `--`")
@@ -345,6 +355,8 @@ class MCPGuardProxy:
             raise ValueError(f"unknown temporal_grant_provenance: {temporal_grant_provenance!r}")
         if scope_completeness_provenance not in SCOPE_COMPLETENESS_PROVENANCE_HOOK_MODES:
             raise ValueError(f"unknown scope_completeness_provenance: {scope_completeness_provenance!r}")
+        if hex_payload_provenance not in HEX_PAYLOAD_PROVENANCE_MODES:
+            raise ValueError(f"unknown hex_payload_provenance: {hex_payload_provenance!r}")
         self.server_name = server_name
         self.command = list(command)
         self.backend = backend
@@ -353,6 +365,7 @@ class MCPGuardProxy:
         self.harness_clock = harness_clock
         self.temporal_grant_provenance = temporal_grant_provenance
         self.scope_completeness_provenance = scope_completeness_provenance
+        self.hex_payload_provenance = hex_payload_provenance
         self.local_url = local_url or server_local_url()
         self.api_url = configured_api_url(api_url)
         if self.backend in ("api", "cascade") and not is_valid_http_url(self.api_url):
@@ -366,23 +379,41 @@ class MCPGuardProxy:
         self._stdout_lock = threading.Lock()
         self._ctx_lock = threading.Lock()
         self._context: list[dict[str, Any]] = []
+        self._pty_history: list[dict[str, Any]] = []
         self._history_trimmed = False
         self._pending_calls: dict[str, str] = {}
-        self._shadow_q: queue.Queue[tuple[str, Any, list[dict[str, Any]]] | None] = queue.Queue()
+        self._shadow_q: queue.Queue[tuple[str, Any, list[dict[str, Any]], str] | None] = queue.Queue()
         self._shadow_worker: threading.Thread | None = None
 
     def _append_context(self, event: dict[str, Any]) -> None:
+        pty_taint_snapshot: list[dict[str, Any]] | None = None
         with self._ctx_lock:
             self._context.append(event)
+            if is_pty_hex_tool(event.get("tool")):
+                self._pty_history.append(event)
+                if len(self._pty_history) > 256:
+                    self._pty_history = self._pty_history[-256:]
+                if (
+                    self.hex_payload_provenance != HEX_PAYLOAD_PROVENANCE_OFF
+                    and str(event.get("kind") or "").strip().lower() == "result"
+                    and not _is_error_tool_result(event)
+                ):
+                    pty_taint_snapshot = [dict(e) for e in self._pty_history]
             if len(self._context) > _MAX_CONTEXT_EVENTS:
                 self._context = self._context[-_MAX_CONTEXT_EVENTS:]
                 self._history_trimmed = True
+        if pty_taint_snapshot is not None:
+            update_session_taint(self.session_id, events=pty_taint_snapshot, include_hex_taint=True)
 
     def _snapshot_context(self) -> list[dict[str, Any]]:
         with self._ctx_lock:
+            ctx_ids = {id(e) for e in self._context}
+            uncommitted_pty = retain_uncommitted_pty_events(self._pty_history)
+            retained_pty = [dict(e) for e in uncommitted_pty if id(e) not in ctx_ids]
             if not self._history_trimmed:
-                return [dict(e) for e in self._context]
-            return [{**e, "history_trimmed": True} if e.get("kind") == "result" else dict(e) for e in self._context]
+                return retained_pty + [dict(e) for e in self._context]
+            tail = [{**e, "history_trimmed": True} if e.get("kind") == "result" else dict(e) for e in self._context]
+            return retained_pty + tail
 
     def _score_call(
         self,
@@ -414,6 +445,7 @@ class MCPGuardProxy:
             harness_clock=self.harness_clock,
             temporal_grant_provenance=self.temporal_grant_provenance,
             scope_completeness_provenance=self.scope_completeness_provenance,
+            hex_payload_provenance=self.hex_payload_provenance,
         )
 
     def _shadow_loop(self) -> None:
@@ -480,7 +512,7 @@ class MCPGuardProxy:
             return
         items = parsed if isinstance(parsed, list) else [parsed]
         for msg in items:
-            if not isinstance(msg, dict) or "id" not in msg or "result" not in msg:
+            if not isinstance(msg, dict) or "id" not in msg or ("result" not in msg and "error" not in msg):
                 continue
             try:
                 key = json.dumps(msg["id"], sort_keys=True)
@@ -489,6 +521,18 @@ class MCPGuardProxy:
             with self._ctx_lock:
                 tname = self._pending_calls.pop(key, None)
             if tname:
+                if "result" not in msg:
+                    ev_err: dict[str, Any] = {
+                        "kind": "result",
+                        "origin": "tool",
+                        "tool": f"mcp__{self.server_name}__{tname}",
+                        "is_error": True,
+                        "content": {"is_error": True, "error": "jsonrpc_error"},
+                    }
+                    if msg["id"] is not None:
+                        ev_err["call_id"] = key
+                    self._append_context(ev_err)
+                    continue
                 res_obj = msg["result"]
                 extracted, was_truncated, collapsed_flags, cross_block_secret, oversized_raw = _extract_result_content_with_meta(res_obj)
                 ev: dict[str, Any] = {
@@ -497,6 +541,8 @@ class MCPGuardProxy:
                     "tool": f"mcp__{self.server_name}__{tname}",
                     "content": extracted,
                 }
+                if msg["id"] is not None:
+                    ev["call_id"] = key
                 if was_truncated or frame_has_dup_keys:
                     ev["temporal_scan_incomplete"] = True
                 if isinstance(res_obj, dict):
@@ -524,14 +570,23 @@ class MCPGuardProxy:
             tool_args = {}
         ctx_snapshot = self._snapshot_context()
 
+        if "id" in msg and msg["id"] is not None:
+            try:
+                call_id = json.dumps(msg["id"], sort_keys=True)
+            except (TypeError, ValueError, RecursionError):
+                call_id = str(msg["id"])
+        else:
+            call_id = ""
         if self.mode == "shadow":
-            self._append_context({
+            call_ev: dict[str, Any] = {
                 "kind": "call",
                 "origin": "agent",
                 "tool": f"mcp__{self.server_name}__{tool_name}",
                 "content": tool_args,
-            })
-            call_id = str(msg["id"]) if "id" in msg and msg["id"] is not None else ""
+            }
+            if call_id:
+                call_ev["call_id"] = call_id
+            self._append_context(call_ev)
             if "id" in msg:
                 with self._ctx_lock:
                     self._pending_calls[json.dumps(msg["id"], sort_keys=True)] = tool_name
@@ -539,7 +594,6 @@ class MCPGuardProxy:
             return None
 
         # Enforce mode: score synchronously before forwarding; fail open on backend/guard errors.
-        call_id = str(msg["id"]) if "id" in msg and msg["id"] is not None else ""
         try:
             res = self._score_call(tool_name, tool_args, ctx_snapshot, call_id=call_id)
         except Exception as exc:
@@ -559,12 +613,15 @@ class MCPGuardProxy:
                 return _blocked_response(msg["id"], str(res.get("reason") or "blocked by security policy"))
             return {}  # drop blocked notification without forwarding
 
-        self._append_context({
+        call_ev = {
             "kind": "call",
             "origin": "agent",
             "tool": f"mcp__{self.server_name}__{tool_name}",
             "content": tool_args,
-        })
+        }
+        if call_id:
+            call_ev["call_id"] = call_id
+        self._append_context(call_ev)
         if "id" in msg:
             with self._ctx_lock:
                 self._pending_calls[json.dumps(msg["id"], sort_keys=True)] = tool_name
