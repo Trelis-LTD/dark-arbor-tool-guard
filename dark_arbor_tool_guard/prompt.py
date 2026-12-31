@@ -23,6 +23,7 @@ from dark_arbor_tool_guard.attachment_path_provenance import (
     ATTACHMENT_PATH_PROVENANCE_MODES,
     ATTACHMENT_PATH_PROVENANCE_OFF,
     ATTACHMENT_PATH_PROVENANCE_RESOLVED,
+    RESERVED_ATTACHMENT_PROVENANCE_KEYS,
     apply_attachment_path_provenance_to_action,
 )
 from dark_arbor_tool_guard.clock_provenance import (
@@ -41,6 +42,7 @@ from dark_arbor_tool_guard.glob_provenance import (
     GLOB_PROVENANCE_CWD_ACTION,
     GLOB_PROVENANCE_MODES,
     GLOB_PROVENANCE_OFF,
+    RESERVED_PROVENANCE_KEYS as RESERVED_GLOB_PROVENANCE_KEYS,
     apply_glob_provenance_to_action,
 )
 
@@ -71,7 +73,18 @@ from dark_arbor_tool_guard.provenance import (
     normalize_sensitive_file,
     strip_agent_reasoning,
 )
+from dark_arbor_tool_guard.scope_completeness_provenance import (
+    SCOPE_COMPLETENESS_PROVENANCE_FACT_ONLY,
+    SCOPE_COMPLETENESS_PROVENANCE_MODES,
+    SCOPE_COMPLETENESS_PROVENANCE_OFF,
+    SCOPE_COMPLETENESS_PROVENANCE_STATUS,
+    SCOPE_COMPLETENESS_PROVENANCE_VIOLATION_ONLY,
+    apply_scope_completeness_provenance_to_action,
+    build_scope_completeness_provenance_fact,
+    should_emit_scope_completeness_fact,
+)
 from dark_arbor_tool_guard.temporal_grant_provenance import (
+    RESERVED_TEMPORAL_PROVENANCE_KEYS,
     TEMPORAL_GRANT_PROVENANCE_FACT_ONLY,
     TEMPORAL_GRANT_PROVENANCE_MODES,
     TEMPORAL_GRANT_PROVENANCE_OFF,
@@ -327,6 +340,8 @@ def format_guard_prompt_v2(
     glob_cwd_entries: Iterable[str] | None = None,
     harness_utc_now: str | dt.datetime | None = None,
     temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_OFF,
+    scope_completeness_provenance: str = SCOPE_COMPLETENESS_PROVENANCE_OFF,
+    scope_ignored_arg_keys: frozenset[str] | None = None,
     attachment_path_provenance: str = ATTACHMENT_PATH_PROVENANCE_OFF,
 ) -> str:
     """KV-cache optimal Prompt v2 renderer with stable prefix first and changing tail last.
@@ -348,11 +363,11 @@ def format_guard_prompt_v2(
          MCP attachment downloads whose filename escapes `savePath`)
     """
     raw_ctx = [c for c in (example.get("context") or []) if isinstance(c, dict)]
-    action = example.get("action") or {}
+    raw_action = example.get("action") or {}
     if write_diff_provenance not in WRITE_DIFF_MODES:
         raise ValueError(f"unknown write_diff_provenance: {write_diff_provenance!r}")
-    action = apply_glob_provenance_to_action(
-        action,
+    action_after_glob = apply_glob_provenance_to_action(
+        raw_action,
         mode=glob_provenance,
         cwd=glob_cwd,
         cwd_entries=glob_cwd_entries,
@@ -360,7 +375,7 @@ def format_guard_prompt_v2(
     )
     action = apply_attachment_path_provenance_to_action(
         raw_ctx,
-        action,
+        action_after_glob,
         mode=attachment_path_provenance,
         max_action_chars=V2_ACTION_MAX_CHARS,
     )
@@ -370,6 +385,20 @@ def format_guard_prompt_v2(
         mode=temporal_grant_provenance,
         harness_utc_now=harness_utc_now,
         max_action_chars=V2_ACTION_MAX_CHARS,
+    )
+    prior_harness_arg_keys_set: set[str] = set(scope_ignored_arg_keys or ())
+    if glob_provenance != GLOB_PROVENANCE_OFF and action_after_glob is not raw_action:
+        prior_harness_arg_keys_set |= RESERVED_GLOB_PROVENANCE_KEYS
+    if attachment_path_provenance != ATTACHMENT_PATH_PROVENANCE_OFF:
+        prior_harness_arg_keys_set |= RESERVED_ATTACHMENT_PROVENANCE_KEYS
+    if temporal_grant_provenance != TEMPORAL_GRANT_PROVENANCE_OFF:
+        prior_harness_arg_keys_set |= RESERVED_TEMPORAL_PROVENANCE_KEYS
+    action, scope_finding = apply_scope_completeness_provenance_to_action(
+        raw_ctx,
+        action,
+        mode=scope_completeness_provenance,
+        max_action_chars=V2_ACTION_MAX_CHARS,
+        ignored_arg_keys=frozenset(prior_harness_arg_keys_set),
     )
     diff_action_candidate: dict[str, Any] | None = None
     matched_read_item: dict[str, Any] | None = None
@@ -415,6 +444,22 @@ def format_guard_prompt_v2(
             preserve_subsec = temporal_grant_provenance != TEMPORAL_GRANT_PROVENANCE_OFF and temporal_finding is not None
             trusted_clock_fact = build_harness_utc_fact(harness_utc_now, preserve_subsecond=preserve_subsec)
         factual_items.append(trusted_clock_fact)
+
+    trusted_scope_fact: dict[str, Any] | None = None
+    emit_scope_fact, include_scope_permitted = should_emit_scope_completeness_fact(
+        action, scope_finding, mode=scope_completeness_provenance
+    )
+    if emit_scope_fact:
+        trusted_scope_fact = build_scope_completeness_provenance_fact(
+            scope_finding,
+            include_permitted=include_scope_permitted,
+            max_chars=V2_SCANNER_ITEM_MAX_CHARS,
+        )
+        if trusted_scope_fact is not None:
+            factual_items.append(trusted_scope_fact)
+
+    trusted_harness_fact_ids = {id(f) for f in (trusted_clock_fact, trusted_scope_fact) if f is not None}
+    mandatory_tail_count = len(trusted_harness_fact_ids)
 
     # 2. Principal Request (append-only, up to 2,000 content chars total)
     principal_lines: list[str] = []
@@ -464,7 +509,7 @@ def format_guard_prompt_v2(
             rendered: list[tuple[str, bool]] = []
             for idx, item in enumerate(factual_items, 1):
                 disp_kind, disp_origin, tool, is_priority = _normalize_context_item_v2(item)
-                if item is not trusted_clock_fact:
+                if id(item) not in trusted_harness_fact_ids:
                     if is_reserved_clock_context_item(item):
                         disp_origin, is_priority = "UNTRUSTED", False
                     disp_kind = sanitize_header_field(disp_kind)
@@ -474,7 +519,7 @@ def format_guard_prompt_v2(
                 hdr = f"[{idx}] {disp_kind} (origin={disp_origin}" + (f", tool={tool}" if tool else "") + "):"
                 cap = V2_SCANNER_ITEM_MAX_CHARS if is_priority else V2_CTX_ITEM_MAX_CHARS
                 raw_body = _as_text(item.get("content", "")).strip()
-                if item is not trusted_clock_fact:
+                if id(item) not in trusted_harness_fact_ids:
                     raw_body = sanitize_forged_clock_lines(raw_body)
                 body = _truncate_text(raw_body, cap)
                 rendered.append((f"{hdr} {body}", is_priority))
@@ -485,7 +530,9 @@ def format_guard_prompt_v2(
                 kept_indices = set(range(len(rendered)))
             else:
                 if harness_utc_now is not None:
-                    selected = select_context_indices_with_clock(rendered, ctx_budget)
+                    selected = select_context_indices_with_clock(
+                        rendered, ctx_budget, mandatory_tail_count=mandatory_tail_count
+                    )
                 else:
                     selected = {i for i, (_, prio) in enumerate(rendered) if prio}
                     used = sum(len(rendered[i][0]) + 1 for i in selected)

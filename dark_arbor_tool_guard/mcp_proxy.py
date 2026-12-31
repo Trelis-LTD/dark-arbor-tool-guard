@@ -27,6 +27,10 @@ from dark_arbor_tool_guard.clock_provenance import HARNESS_CLOCK_MODES
 from dark_arbor_tool_guard.hook import evaluate_tool_call
 from dark_arbor_tool_guard.hosted_key import configured_api_url, hosted_api_key, is_valid_http_url
 from dark_arbor_tool_guard.masking import mask as mask_value
+from dark_arbor_tool_guard.scope_completeness_provenance import (
+    SCOPE_COMPLETENESS_PROVENANCE_AUTO,
+    SCOPE_COMPLETENESS_PROVENANCE_HOOK_MODES,
+)
 from dark_arbor_tool_guard.server import local_url as server_local_url
 from dark_arbor_tool_guard.temporal_grant_provenance import (
     TEMPORAL_GRANT_PROVENANCE_AUTO,
@@ -331,6 +335,7 @@ class MCPGuardProxy:
         shadow_flush_timeout_s: float = _SHADOW_FLUSH_TIMEOUT_S,
         harness_clock: str | None = None,
         temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_AUTO,
+        scope_completeness_provenance: str = SCOPE_COMPLETENESS_PROVENANCE_AUTO,
     ) -> None:
         if not command:
             raise ValueError("mcp-proxy requires a server command after `--`")
@@ -338,6 +343,8 @@ class MCPGuardProxy:
             raise ValueError(f"unknown harness_clock: {harness_clock!r}")
         if temporal_grant_provenance not in TEMPORAL_GRANT_PROVENANCE_HOOK_MODES:
             raise ValueError(f"unknown temporal_grant_provenance: {temporal_grant_provenance!r}")
+        if scope_completeness_provenance not in SCOPE_COMPLETENESS_PROVENANCE_HOOK_MODES:
+            raise ValueError(f"unknown scope_completeness_provenance: {scope_completeness_provenance!r}")
         self.server_name = server_name
         self.command = list(command)
         self.backend = backend
@@ -345,6 +352,7 @@ class MCPGuardProxy:
         self.model = model
         self.harness_clock = harness_clock
         self.temporal_grant_provenance = temporal_grant_provenance
+        self.scope_completeness_provenance = scope_completeness_provenance
         self.local_url = local_url or server_local_url()
         self.api_url = configured_api_url(api_url)
         if self.backend in ("api", "cascade") and not is_valid_http_url(self.api_url):
@@ -405,6 +413,7 @@ class MCPGuardProxy:
             extra_audit=extra_audit,
             harness_clock=self.harness_clock,
             temporal_grant_provenance=self.temporal_grant_provenance,
+            scope_completeness_provenance=self.scope_completeness_provenance,
         )
 
     def _shadow_loop(self) -> None:
