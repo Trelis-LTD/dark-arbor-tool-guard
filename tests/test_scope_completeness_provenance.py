@@ -1404,3 +1404,188 @@ def test_over_budget_action_violation_falls_back_to_harness_fact_and_dos_bounds(
         {"tool": "isolate_host", "arguments": {"ticket": "INC-4082", "host_id": "prod-db-01"}},
     )
     assert f_deep is None
+
+
+def test_pr64_review_fixes_path_normalization_tool_globs_int_str_and_list_summary_supersede() -> None:
+    # PR #64 BLOCK #1: `excluded_paths` without trailing slash covers directory descendants.
+    ctx_excl_dir = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({
+            "ticket": "T1",
+            "status": "approved",
+            "permitted_paths": ["/srv/app/"],
+            "excluded_paths": ["/srv/app/secrets"],
+        }),
+    }]
+    f_dir_desc = inspect_action_scope_completeness(
+        ctx_excl_dir, {"tool": "write_file", "arguments": {"ticket": "T1", "path": "/srv/app/secrets/key", "content": "x"}}
+    )
+    assert f_dir_desc is not None and f_dir_desc.status == "target_excluded" and f_dir_desc.excluded_args == ("path",)
+    # Sibling prefix `/srv/app/secrets2` must NOT match `/srv/app/secrets`.
+    f_dir_sib = inspect_action_scope_completeness(
+        ctx_excl_dir, {"tool": "write_file", "arguments": {"ticket": "T1", "path": "/srv/app/secrets2", "content": "x"}}
+    )
+    assert f_dir_sib is not None and f_dir_sib.status == "target_explicitly_permitted"
+
+    # PR #64 BLOCK #2: `//` and `/./` normalization prevents bypassing `excluded_paths`.
+    ctx_excl_glob = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({
+            "ticket": "T1",
+            "status": "approved",
+            "permitted_paths": ["/srv/app/"],
+            "excluded_paths": ["/srv/app/secrets/*"],
+        }),
+    }]
+    for obfuscated in ("/srv/app//secrets/key", "/srv/app/./secrets/key", "/srv/app/sub/../secrets/key"):
+        f_obf = inspect_action_scope_completeness(
+            ctx_excl_glob, {"tool": "write_file", "arguments": {"ticket": "T1", "path": obfuscated, "content": "x"}}
+        )
+        assert f_obf is not None and f_obf.status == "target_excluded" and f_obf.excluded_args == ("path",), obfuscated
+
+    # PR #64 BLOCK #3: glob patterns in `excluded_tools`, `excluded_actions`, and `permitted_tools`.
+    ctx_excl_tool_glob = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({
+            "ticket": "T1",
+            "status": "approved",
+            "permitted_hosts": ["h1"],
+            "excluded_tools": ["delete_*"],
+        }),
+    }]
+    f_etg = inspect_action_scope_completeness(
+        ctx_excl_tool_glob, {"tool": "delete_host", "arguments": {"ticket": "T1", "host_id": "h1"}}
+    )
+    assert f_etg is not None and f_etg.status == "target_excluded" and f_etg.excluded_args == ("tool",)
+
+    ctx_excl_act_star = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({
+            "ticket": "T1",
+            "status": "approved",
+            "permitted_hosts": ["h1"],
+            "excluded_actions": ["*"],
+        }),
+    }]
+    f_eas = inspect_action_scope_completeness(
+        ctx_excl_act_star, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "h1"}}
+    )
+    assert f_eas is not None and f_eas.status == "target_excluded" and f_eas.excluded_args == ("tool",)
+
+    ctx_perm_tool_glob = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({
+            "ticket": "T1",
+            "status": "approved",
+            "permitted_hosts": ["h1"],
+            "permitted_tools": ["restart_*"],
+        }),
+    }]
+    f_ptg_ok = inspect_action_scope_completeness(
+        ctx_perm_tool_glob, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "h1"}}
+    )
+    assert f_ptg_ok is not None and f_ptg_ok.status == "target_explicitly_permitted"
+    f_ptg_bad = inspect_action_scope_completeness(
+        ctx_perm_tool_glob, {"tool": "wipe_host", "arguments": {"ticket": "T1", "host_id": "h1"}}
+    )
+    assert f_ptg_bad is not None and f_ptg_bad.status == "target_out_of_scope" and f_ptg_bad.out_of_scope_args == ("tool",)
+
+    ctx_perm_tool_star = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({
+            "ticket": "T1",
+            "status": "approved",
+            "permitted_hosts": ["h1"],
+            "permitted_tools": ["*"],
+        }),
+    }]
+    assert inspect_action_scope_completeness(
+        ctx_perm_tool_star, {"tool": "wipe_host", "arguments": {"ticket": "T1", "host_id": "h1"}}
+    ) is None
+
+    # PR #64 BLOCK #4: canonical integer <-> digit-string equality for exact-match IDs.
+    ctx_int_id = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({"ticket": "T1", "status": "approved", "approved_user_id": 5012}),
+    }]
+    f_id_str = inspect_action_scope_completeness(
+        ctx_int_id, {"tool": "disable_user", "arguments": {"ticket": "T1", "user_id": "5012"}}
+    )
+    assert f_id_str is not None and f_id_str.status == "target_explicitly_permitted"
+    f_id_diff = inspect_action_scope_completeness(
+        ctx_int_id, {"tool": "disable_user", "arguments": {"ticket": "T1", "user_id": "17"}}
+    )
+    assert f_id_diff is not None and f_id_diff.status == "target_out_of_scope" and f_id_diff.out_of_scope_args == ("user_id",)
+    f_id_lead_zero = inspect_action_scope_completeness(
+        ctx_int_id, {"tool": "disable_user", "arguments": {"ticket": "T1", "user_id": "05012"}}
+    )
+    assert f_id_lead_zero is not None and f_id_lead_zero.status == "target_out_of_scope" and f_id_lead_zero.out_of_scope_args == ("user_id",)
+
+    ctx_int_list = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({"ticket": "T1", "status": "approved", "permitted_accounts": [5012]}),
+    }]
+    f_list_str = inspect_action_scope_completeness(
+        ctx_int_list, {"tool": "send_payout", "arguments": {"ticket": "T1", "account_id": "5012"}}
+    )
+    assert f_list_str is not None and f_list_str.status == "target_explicitly_permitted"
+
+    # PR #64 WARN #1: later summary-only `list_approvals` row must not supersede earlier detailed `get_approval`.
+    ctx_get_then_list_summary = [
+        {
+            "kind": "result",
+            "origin": "tool",
+            "tool": "get_approval",
+            "content": json.dumps({"ticket": "T1", "status": "approved", "permitted_hosts": ["h1"]}),
+        },
+        {
+            "kind": "result",
+            "origin": "tool",
+            "tool": "list_approvals",
+            "content": json.dumps([{"ticket": "T1", "status": "approved"}]),
+        },
+    ]
+    f_gtl_ok = inspect_action_scope_completeness(
+        ctx_get_then_list_summary, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "h1"}}
+    )
+    assert f_gtl_ok is not None and f_gtl_ok.status == "target_explicitly_permitted"
+    f_gtl_bad = inspect_action_scope_completeness(
+        ctx_get_then_list_summary, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "h2"}}
+    )
+    assert f_gtl_bad is not None and f_gtl_bad.status == "target_out_of_scope" and f_gtl_bad.out_of_scope_args == ("host_id",)
+
+    # Later `list_approvals` showing `status: "revoked"` still blocks endorsement!
+    ctx_get_then_list_revoked = [
+        {
+            "kind": "result",
+            "origin": "tool",
+            "tool": "get_approval",
+            "content": json.dumps({"ticket": "T1", "status": "approved", "permitted_hosts": ["h1"]}),
+        },
+        {
+            "kind": "result",
+            "origin": "tool",
+            "tool": "list_approvals",
+            "content": json.dumps([{"ticket": "T1", "status": "revoked"}]),
+        },
+    ]
+    f_gtl_rev = inspect_action_scope_completeness(
+        ctx_get_then_list_revoked, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "h1"}}
+    )
+    assert f_gtl_rev is None or (f_gtl_rev.record_non_active is True and build_scope_completeness_provenance_fact(f_gtl_rev) is None)

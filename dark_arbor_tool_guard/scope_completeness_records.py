@@ -229,12 +229,34 @@ def _is_scalar(val: Any) -> bool:
     return _is_number(val)
 
 
+def _canonical_int_str(val: Any) -> str | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if not s or len(s) > 32:
+            return None
+        if s == "0":
+            return "0"
+        digits = s[1:] if s[0] == "-" else s
+        if digits and digits.isascii() and digits.isdigit() and not digits.startswith("0"):
+            return s
+    return None
+
+
 def _scalar_equal(a: Any, b: Any) -> bool:
     if isinstance(a, bool) or isinstance(b, bool) or a is None or b is None:
         return False
     if isinstance(a, str) and isinstance(b, str):
         return a.strip() == b.strip()
-    return _is_number(a) and _is_number(b) and a == b
+    if _is_number(a) and _is_number(b):
+        return a == b
+    if (isinstance(a, int) and isinstance(b, str)) or (isinstance(b, int) and isinstance(a, str)):
+        ca, cb = _canonical_int_str(a), _canonical_int_str(b)
+        return ca is not None and ca == cb
+    return False
 
 
 def _sanitize_arg_names(names: list[str] | tuple[str, ...]) -> tuple[str, ...]:
@@ -601,13 +623,24 @@ def _flatten_nested_scope_fields(rec: dict[str, Any]) -> tuple[dict[str, Any], b
     return (out, has_uninspected)
 
 
+def _norm_posix_path(raw: str) -> str:
+    """Normalize slash separators, `//`, and `.` segments into a canonical POSIX path."""
+    s = raw.replace("\\", "/")
+    norm = posixpath.normpath(s)
+    # posixpath.normpath preserves leading `//` per POSIX; collapse `//` to `/` for filesystem path matching.
+    if norm.startswith("//") and not norm.startswith("///"):
+        norm = norm[1:]
+    return norm
+
+
 def _match_allow_list_entry(entry: Any, target: Any, *, for_exclude: bool = False) -> str:
     """Compare one scope-list entry against `target`: `'match'`, `'abstain'`, or `'no_match'`.
 
-    Handles exact equality, trailing-slash directory prefixes (`/srv/app/`), bounded glob/wildcard
-    patterns (`*`, `?` with path-traversal rejection on allow lists and path normalization on exclude
-    lists), and IPv4/IPv6 CIDR networks (`10.0.0.0/24`). Blanket `"*"` or regex-like patterns return
-    `'abstain'` so the guard neither falsely flags an approved target nor rubber-stamps an unbounded rule.
+    Handles exact equality, IPv4/IPv6 CIDR networks (`10.0.0.0/24`), normalized POSIX path matching
+    (collapsing `//` and `.` segments, rejecting `..` traversal on allow lists, normalizing `..` and
+    covering directory descendants on exclude lists), trailing-slash directory prefixes (`/srv/app/`),
+    and bounded glob/wildcard patterns (`*`, `?`). Blanket `"*"` returns `'match'` on excludes and
+    `'abstain'` on allows; regex-like entries return `'abstain'`.
     """
     if _scalar_equal(entry, target):
         return "match"
@@ -621,43 +654,45 @@ def _match_allow_list_entry(entry: Any, target: Any, *, for_exclude: bool = Fals
         return "match" if for_exclude else "abstain"
     if any(ch in pat for ch in ("^", "$", "[", "{")):
         return "abstain"
-    if "*" in pat or "?" in pat:
-        if "/" in pat or "\\" in pat:
-            norm_pat = pat.replace("\\", "/")
-            norm_val = val.replace("\\", "/")
-            if not for_exclude and ".." in norm_val.split("/"):
-                return "no_match"
-            if for_exclude and ".." in norm_val.split("/"):
-                if fnmatch.fnmatchcase(posixpath.normpath(norm_val), norm_pat):
-                    return "match"
-            return "match" if fnmatch.fnmatchcase(norm_val, norm_pat) else "no_match"
-        return "match" if fnmatch.fnmatchcase(val, pat) else "no_match"
-    if len(pat) > 1 and (pat.endswith("/") or pat.endswith("\\")):
-        norm_pat = pat.replace("\\", "/")
-        norm_val = val.replace("\\", "/")
-        if not for_exclude and ".." in norm_val.split("/"):
-            return "no_match"
-        if for_exclude and ".." in norm_val.split("/"):
-            norm_collapsed = posixpath.normpath(norm_val)
-            if norm_collapsed.startswith(norm_pat) or norm_collapsed.rstrip("/") == norm_pat.rstrip("/"):
-                return "match"
-        if norm_val.startswith(norm_pat) or norm_val.rstrip("/") == norm_pat.rstrip("/"):
-            return "match"
-        return "no_match"
-    if "/" in pat and pat.count("/") == 1:
+
+    # Check IPv4/IPv6 CIDR networks before slash-based path normalization.
+    if "/" in pat and pat.count("/") == 1 and "*" not in pat and "?" not in pat and not pat.startswith("/"):
         try:
             net = ipaddress.ip_network(pat, strict=False)
         except ValueError:
-            return "no_match"
-        try:
-            addr = ipaddress.ip_address(val)
-        except ValueError:
+            net = None
+        if net is not None:
             try:
-                sub = ipaddress.ip_network(val, strict=False)
+                addr = ipaddress.ip_address(val)
             except ValueError:
-                return "no_match"
-            return "match" if (sub.version == net.version and sub.subnet_of(net)) else "no_match"
-        return "match" if addr in net else "no_match"
+                try:
+                    sub = ipaddress.ip_network(val, strict=False)
+                except ValueError:
+                    return "no_match"
+                return "match" if (sub.version == net.version and sub.subnet_of(net)) else "no_match"
+            return "match" if addr in net else "no_match"
+
+    is_path_pat = "/" in pat or "\\" in pat
+    raw_val_slash = val.replace("\\", "/")
+    if is_path_pat and not for_exclude and ".." in raw_val_slash.split("/"):
+        return "no_match"
+
+    if "*" in pat or "?" in pat:
+        if is_path_pat:
+            norm_pat = _norm_posix_path(pat)
+            norm_val = _norm_posix_path(val)
+            return "match" if fnmatch.fnmatchcase(norm_val, norm_pat) else "no_match"
+        return "match" if fnmatch.fnmatchcase(val, pat) else "no_match"
+
+    if is_path_pat:
+        norm_pat = _norm_posix_path(pat)
+        norm_val = _norm_posix_path(val)
+        if norm_val == norm_pat:
+            return "match"
+        if pat.endswith(("/", "\\")) or for_exclude:
+            prefix = "/" if norm_pat == "/" else norm_pat + "/"
+            if norm_val.startswith(prefix):
+                return "match"
     return "no_match"
 
 
@@ -678,11 +713,51 @@ def _is_bare_action_verb(val: Any) -> bool:
     return _BARE_ACTION_VERB_RE.match(val.strip().lower()) is not None
 
 
-def _tool_spec_matches(val: Any, action_ns: str | None, tool_base: str) -> bool:
+def _tool_spec_match_status(val: Any, action_ns: str | None, tool_base: str, *, for_exclude: bool = False) -> str:
+    """Compare a tool spec against `(action_ns, tool_base)`: `'match'`, `'abstain'`, or `'no_match'`."""
     if not isinstance(val, str):
-        return False
-    ns, base = _split_tool_namespace_and_base(val)
-    return bool(base) and base == tool_base and (ns is None or ns == action_ns)
+        return "no_match"
+    raw = val.strip().lower()
+    if not raw:
+        return "no_match"
+    if raw in ("*", "**"):
+        return "match" if for_exclude else "abstain"
+    if any(ch in raw for ch in ("^", "$", "[", "{")):
+        return "abstain"
+    ns, base = _split_tool_namespace_and_base(raw)
+    if not base or (ns is not None and ns != action_ns):
+        return "no_match"
+    if base in ("*", "**"):
+        return "match" if for_exclude else "abstain"
+    if base == tool_base:
+        return "match"
+    if "*" in base or "?" in base:
+        return "match" if fnmatch.fnmatchcase(tool_base, base) else "no_match"
+    return "no_match"
+
+
+def _tool_spec_matches(val: Any, action_ns: str | None, tool_base: str) -> bool:
+    return _tool_spec_match_status(val, action_ns, tool_base, for_exclude=False) == "match"
+
+
+def _action_spec_match_status(
+    val: Any,
+    action_ns: str | None,
+    tool_base: str,
+    *,
+    allow_verb_prefix: bool,
+    for_exclude: bool = False,
+) -> str:
+    """Match an action/tool spec against `(action_ns, tool_base)`: `'match'`, `'abstain'`, or `'no_match'`."""
+    st = _tool_spec_match_status(val, action_ns, tool_base, for_exclude=for_exclude)
+    if st != "no_match":
+        return st
+    if not allow_verb_prefix or not isinstance(val, str):
+        return "no_match"
+    verb = val.strip().lower()
+    if _BARE_ACTION_VERB_RE.match(verb) is not None and (tool_base == verb or tool_base.startswith(verb + "_")):
+        return "match"
+    return "no_match"
 
 
 def _action_spec_matches(
@@ -692,20 +767,7 @@ def _action_spec_matches(
     *,
     allow_verb_prefix: bool,
 ) -> bool:
-    """Match an action/tool spec against `(action_ns, tool_base)`.
-
-    Exact tool-name match always applies. Bare single-word verbs (e.g. `"restart"` in `permitted_actions`)
-    also match verb-prefixed tool names (e.g. `restart_host`) when `allow_verb_prefix=True`, never for
-    explicit `*_tool`/`*_tools` keys.
-    """
-    if _tool_spec_matches(val, action_ns, tool_base):
-        return True
-    if not allow_verb_prefix or not isinstance(val, str):
-        return False
-    verb = val.strip().lower()
-    return _BARE_ACTION_VERB_RE.match(verb) is not None and (
-        tool_base == verb or tool_base.startswith(verb + "_")
-    )
+    return _action_spec_match_status(val, action_ns, tool_base, allow_verb_prefix=allow_verb_prefix, for_exclude=False) == "match"
 
 
 def _can_delegate_action_value(
@@ -779,15 +841,21 @@ def _inspect_record_tool_constraints(
         ks = _to_snake(k)
         if _is_action_exclude_key(ks):
             allow_verb = _is_action_named_key(ks)
-            if isinstance(v, str) and _action_spec_matches(v, action_ns, tool_base, allow_verb_prefix=allow_verb):
-                return ("excluded", has_scalar_allow or has_list_allow, has_list_allow)
-            if isinstance(v, list):
-                if any(
-                    _action_spec_matches(el, action_ns, tool_base, allow_verb_prefix=allow_verb)
-                    for el in v[:_MAX_SCOPE_LIST_ENTRIES]
-                ):
+            if isinstance(v, str):
+                ex_st = _action_spec_match_status(v, action_ns, tool_base, allow_verb_prefix=allow_verb, for_exclude=True)
+                if ex_st == "match":
                     return ("excluded", has_scalar_allow or has_list_allow, has_list_allow)
-                if len(v) > _MAX_SCOPE_LIST_ENTRIES:
+                if ex_st == "abstain":
+                    has_overflow_list = True
+            elif isinstance(v, list):
+                saw_ex_abstain = False
+                for el in v[:_MAX_SCOPE_LIST_ENTRIES]:
+                    ex_st = _action_spec_match_status(el, action_ns, tool_base, allow_verb_prefix=allow_verb, for_exclude=True)
+                    if ex_st == "match":
+                        return ("excluded", has_scalar_allow or has_list_allow, has_list_allow)
+                    if ex_st == "abstain":
+                        saw_ex_abstain = True
+                if saw_ex_abstain or len(v) > _MAX_SCOPE_LIST_ENTRIES:
                     has_overflow_list = True
         elif _is_action_allow_key(ks):
             is_action_key = _is_action_named_key(ks)
@@ -797,21 +865,31 @@ def _inspect_record_tool_constraints(
                 continue
             if isinstance(v, str):
                 has_scalar_allow = True
-                if _action_spec_matches(v, action_ns, tool_base, allow_verb_prefix=is_action_key):
+                al_st = _action_spec_match_status(v, action_ns, tool_base, allow_verb_prefix=is_action_key, for_exclude=False)
+                if al_st == "match":
                     any_scalar_allow_matches = True
+                elif al_st == "abstain":
+                    has_overflow_list = True
             elif isinstance(v, list):
                 has_list_allow = True
                 if not v:
                     all_list_allows_match = False
-                elif any(
-                    _action_spec_matches(el, action_ns, tool_base, allow_verb_prefix=is_action_key)
-                    for el in v[:_MAX_SCOPE_LIST_ENTRIES]
-                ):
-                    pass
-                elif len(v) > _MAX_SCOPE_LIST_ENTRIES:
-                    has_overflow_list = True
                 else:
-                    all_list_allows_match = False
+                    matched_el = False
+                    abstained_el = False
+                    for el in v[:_MAX_SCOPE_LIST_ENTRIES]:
+                        al_st = _action_spec_match_status(el, action_ns, tool_base, allow_verb_prefix=is_action_key, for_exclude=False)
+                        if al_st == "match":
+                            matched_el = True
+                            break
+                        if al_st == "abstain":
+                            abstained_el = True
+                    if matched_el:
+                        pass
+                    elif abstained_el or len(v) > _MAX_SCOPE_LIST_ENTRIES:
+                        has_overflow_list = True
+                    else:
+                        all_list_allows_match = False
             else:
                 if ks in _ACTION_ALLOW_SCALAR_KEYS:
                     has_malformed_scalar_allow = True

@@ -283,7 +283,13 @@ def _extract_scope_lists(rec: dict[str, Any]) -> tuple[list[tuple[str, str, list
     return (allow_lists, exclude_lists)
 
 
-def _list_match_status(items: list[Any], target: Any, *, for_exclude: bool = False) -> str:
+def _list_match_status(
+    items: list[Any],
+    target: Any,
+    *,
+    for_exclude: bool = False,
+    ignore_universal_wildcards: bool = False,
+) -> str:
     """Return `'match'`, `'abstain'`, or `'no_match'` across scope-list entries (exact, glob, prefix, CIDR).
 
     Scans up to `_MAX_SCOPE_LIST_ENTRIES` entries and returns `'abstain'` if an overflowed list has no
@@ -293,6 +299,8 @@ def _list_match_status(items: list[Any], target: Any, *, for_exclude: bool = Fal
     saw_abstain = False
     for el in items[:_MAX_SCOPE_LIST_ENTRIES]:
         if not _is_scalar(el):
+            continue
+        if ignore_universal_wildcards and isinstance(el, str) and el.strip() in {"*", "**", "*/*"}:
             continue
         res = _match_allow_list_entry(el, target, for_exclude=for_exclude)
         if res == "match":
@@ -400,9 +408,15 @@ def _eval_scalar_arg(
     """Evaluate one scalar target value: `(verdict, matched_allow_stem)`."""
     exclude_abstained = False
     for _, ex_stem, ex_vals in exclude_lists:
-        if not (ex_stem == arg_stem or ex_stem in _GENERIC_SCOPE_STEMS or (isinstance(arg_val, str) and len(arg_val.strip()) >= 2)):
+        same_or_generic = ex_stem == arg_stem or ex_stem in _GENERIC_SCOPE_STEMS
+        if ex_stem in _ACTION_SUB_STEMS or ex_stem == "tool":
+            if not (arg_stem in _ACTION_SUB_STEMS or arg_stem == "tool"):
+                continue
+        elif not (same_or_generic or (isinstance(arg_val, str) and len(arg_val.strip()) >= 2)):
             continue
-        ex_res = _list_match_status(ex_vals, arg_val, for_exclude=True)
+        ex_res = _list_match_status(
+            ex_vals, arg_val, for_exclude=True, ignore_universal_wildcards=not same_or_generic,
+        )
         if ex_res == "match":
             return ("excluded", None)
         if ex_res == "abstain":
@@ -411,9 +425,7 @@ def _eval_scalar_arg(
     for rk, rv in rec_norm.items():
         if not _is_scalar(rv):
             continue
-        if rk in _ACTION_EXCLUDE_SCALAR_KEYS and _is_action_named_key(rk) and (
-            arg_stem in _ACTION_SUB_STEMS or (isinstance(arg_val, str) and len(arg_val.strip()) >= 2)
-        ):
+        if rk in _ACTION_EXCLUDE_SCALAR_KEYS and _is_action_named_key(rk) and arg_stem in _ACTION_SUB_STEMS:
             ex_res = _match_allow_list_entry(rv, arg_val, for_exclude=True)
             if ex_res == "match":
                 return ("excluded", None)
@@ -422,12 +434,19 @@ def _eval_scalar_arg(
         for pfx in _EXCLUDE_LIST_PREFIXES:
             if rk.startswith(pfx) and len(rk) > len(pfx):
                 ex_st = _canonical_stem(rk[len(pfx):])
-                if ex_st == arg_stem or ex_st in _GENERIC_SCOPE_STEMS or (isinstance(arg_val, str) and len(arg_val.strip()) >= 2):
-                    ex_res = _match_allow_list_entry(rv, arg_val, for_exclude=True)
-                    if ex_res == "match":
-                        return ("excluded", None)
-                    if ex_res == "abstain":
-                        exclude_abstained = True
+                same_or_generic = ex_st == arg_stem or ex_st in _GENERIC_SCOPE_STEMS
+                if ex_st in _ACTION_SUB_STEMS or ex_st == "tool":
+                    if not (arg_stem in _ACTION_SUB_STEMS or arg_stem == "tool"):
+                        continue
+                elif not (same_or_generic or (isinstance(arg_val, str) and len(arg_val.strip()) >= 2)):
+                    continue
+                if not same_or_generic and isinstance(rv, str) and rv.strip() in {"*", "**", "*/*"}:
+                    continue
+                ex_res = _match_allow_list_entry(rv, arg_val, for_exclude=True)
+                if ex_res == "match":
+                    return ("excluded", None)
+                if ex_res == "abstain":
+                    exclude_abstained = True
 
     def _maybe_abstain(verdict: str, stem: str | None) -> tuple[str, str | None]:
         if exclude_abstained and verdict in ("bound_scope", "bound_direct"):
@@ -776,6 +795,42 @@ def _record_supersede_key(rec: dict[str, Any], source_tool: str) -> tuple[Any, .
     return (_source_tool_resource_stem(source_tool), refs, _record_explicit_id(rec_norm), _record_type_tag(rec_norm))
 
 
+def _is_list_lookup_tool(source_tool: str) -> bool:
+    _, base = _split_tool_namespace_and_base(source_tool)
+    return base.startswith("list_")
+
+
+def _record_has_detailed_scope(rec: dict[str, Any]) -> bool:
+    """True when `rec` carries explicit scope/action/cap/non-active constraints beyond a summary status row."""
+    flat_rec, has_uninspected_nested = _flatten_nested_scope_fields(rec)
+    if has_uninspected_nested or _record_is_non_active(flat_rec):
+        return True
+    allow_lists, exclude_lists = _extract_scope_lists(flat_rec)
+    if allow_lists or exclude_lists:
+        return True
+    rec_norm = {_to_snake(k): v for k, v in flat_rec.items() if isinstance(k, str) and k != _DUP_KEY_MARKER}
+    if _extract_direct_stem_lists(rec_norm):
+        return True
+    for rk, rv in rec_norm.items():
+        if not rk or rk in _RECORD_METADATA_KEYS or rk in _REF_ID_EXACT_KEYS or rk in _RECORD_TYPE_KEYS or rk == "id":
+            continue
+        if isinstance(rv, list) and (_is_action_allow_key(rk) or _is_action_named_key(rk)):
+            return True
+        if _is_scalar(rv) and (
+            rk in _ACTION_ALLOW_SCALAR_KEYS
+            or rk in _ACTION_EXCLUDE_SCALAR_KEYS
+            or rk in _CONSTRAINABLE_FLAG_KEYS
+            or (rk in _RESTRICTIVE_BOOL_TRUE_KEYS and rv is True)
+            or _canonical_stem(rk) in _RESTRICTION_SCALAR_STEMS
+            or any(
+                rk.startswith(p) and len(rk) > len(p) and not rk.endswith(_METADATA_KEY_SUFFIXES)
+                for p in _ALLOW_LIST_PREFIXES + _EXCLUDE_LIST_PREFIXES
+            )
+        ):
+            return True
+    return False
+
+
 def inspect_action_scope_completeness(
     context: list[dict[str, Any]],
     action: dict[str, Any],
@@ -859,13 +914,22 @@ def inspect_action_scope_completeness(
         return None
 
     # Retire superseded earlier-turn reads of the same ref-ID approval from the same resource family
-    # (never dropping distinct same-turn sibling records or records from a different authority tool).
+    # (never dropping distinct same-turn sibling records, records from a different authority tool,
+    # or an earlier detailed `get_*` record when a later `list_*` returns only a summary status row).
     latest_turn_by_key: dict[tuple[Any, ...], int] = {}
+    detailed_keys: set[tuple[Any, ...]] = set()
     for rec, src_auth, src_untrusted, src_tool_str, turn_idx in records_with_turn:
-        if src_auth and not src_untrusted:
-            skey = _record_supersede_key(rec, src_tool_str)
-            if skey is not None:
-                latest_turn_by_key[skey] = turn_idx
+        if not (src_auth and not src_untrusted):
+            continue
+        skey = _record_supersede_key(rec, src_tool_str)
+        if skey is None:
+            continue
+        is_detailed = _record_has_detailed_scope(rec)
+        if is_detailed:
+            detailed_keys.add(skey)
+        if _is_list_lookup_tool(src_tool_str) and not is_detailed and skey in detailed_keys:
+            continue
+        latest_turn_by_key[skey] = turn_idx
 
     has_action_arg = _args_have_action_stem(args, ignored_keys)
     arg_snakes_set = frozenset(_to_snake(k) for k in args if isinstance(k, str) and k not in ignored_keys)
@@ -874,8 +938,11 @@ def inspect_action_scope_completeness(
         if src_untrusted or not src_auth:
             continue
         skey = _record_supersede_key(rec, src_tool_str)
-        if skey is not None and turn_idx < latest_turn_by_key.get(skey, turn_idx):
-            continue
+        if skey is not None:
+            if turn_idx < latest_turn_by_key.get(skey, turn_idx):
+                continue
+            if _is_list_lookup_tool(src_tool_str) and skey in detailed_keys and not _record_has_detailed_scope(rec):
+                continue
         is_bound, matched_by, tool_status, bound_by_ref = _record_binds_action(
             rec, args, action_ns=action_ns, tool_base=tool_base,
             ignored_keys=ignored_keys, has_action_arg=has_action_arg,
