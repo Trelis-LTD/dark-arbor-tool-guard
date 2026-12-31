@@ -144,14 +144,28 @@ def is_pty_hex_tool(tool_name: Any) -> bool:
     return _split_tool_namespace_and_base(tool_name)[1] in _PTY_HEX_TOOLS
 
 
-def _extract_session_id(args: dict[str, Any]) -> str | None:
+_SESSION_KEY_ALIASES: dict[str, str] = {
+    "session_id": "session_id", "sessionId": "session_id", "session": "session_id",
+    "pty_id": "pty_id", "ptyId": "pty_id",
+    "pane_id": "pane_id", "paneId": "pane_id", "pane": "pane_id",
+    "terminal_id": "terminal_id", "shell_id": "shell_id", "target": "target",
+}
+
+
+def _extract_session_id(args: dict[str, Any]) -> tuple[tuple[str, str], ...] | None:
+    """Return a canonical tuple of all present session/pane/target identifiers so multi-pane sessions stay isolated."""
+    found: dict[str, str] = {}
     for key in _SESSION_ID_KEYS:
         val = args.get(key)
+        norm: str | None = None
         if isinstance(val, str) and val.strip():
-            return val.strip()
-        if isinstance(val, int) and not isinstance(val, bool):
-            return str(val)
-    return None
+            norm = val.strip()
+        elif isinstance(val, int) and not isinstance(val, bool):
+            norm = str(val)
+        if norm is not None:
+            canon = _SESSION_KEY_ALIASES.get(key, key)
+            found.setdefault(canon, norm)
+    return tuple(sorted(found.items())) if found else None
 
 
 def _has_submit_flag(args: dict[str, Any]) -> bool:
@@ -507,6 +521,39 @@ def _simulate_pty_readline(
                     _record_kill("".join(killed), backward=False)
                     i += 2
                     continue
+                if meta in ("t", "T"):
+                    # GNU Readline Alt-T (transpose-words): swap two alphanumeric words around/before cursor.
+                    last_was_kill = False
+                    in_insert_group = False
+                    full_line = "".join(left) + "".join(reversed(right))
+                    pos = len(left)
+                    spans = [(m.start(), m.end()) for m in re.finditer(r"[^\W_]+", full_line)]
+                    if len(spans) >= 2:
+                        # Find word 2: first word ending strictly after pos, or else the last word before/at pos.
+                        w2_idx = None
+                        for wi, (ws, we) in enumerate(spans):
+                            if we > pos:
+                                w2_idx = wi
+                                break
+                        if w2_idx is None:
+                            w2_idx = len(spans) - 1
+                        if w2_idx == 0:
+                            w2_idx = 1
+                        w1_s, w1_e = spans[w2_idx - 1]
+                        w2_s, w2_e = spans[w2_idx]
+                        _push_undo()
+                        swapped = (
+                            full_line[:w1_s]
+                            + full_line[w2_s:w2_e]
+                            + full_line[w1_e:w2_s]
+                            + full_line[w1_s:w1_e]
+                            + full_line[w2_e:]
+                        )
+                        new_pos = w2_e
+                        left = list(swapped[:new_pos])
+                        right = list(reversed(swapped[new_pos:]))
+                    i += 2
+                    continue
                 if meta in ("\x08", "\x7f"):
                     in_insert_group = False
                     if left:
@@ -517,6 +564,12 @@ def _simulate_pty_readline(
                     while left and left[-1].isalnum():
                         killed.append(left.pop())
                     _record_kill("".join(reversed(killed)), backward=True)
+                    i += 2
+                    continue
+                if 0x20 <= ord(meta) <= 0x7E:
+                    # Consume unhandled Meta-<printable> chord without inserting the character literally.
+                    last_was_kill = False
+                    in_insert_group = False
                     i += 2
                     continue
             i += 1
@@ -782,6 +835,8 @@ def _prev_call_had_error_result(
             r_id = nxt.get("call_id") or nxt.get("tool_use_id")
             if isinstance(r_id, str) and r_id.strip() in id_tokens:
                 return _is_error_tool_result(nxt)
+        # Call carries an explicit ID whose result has not arrived; never steal another call's error result.
+        return False
     for nxt in scanned[call_idx + 1 :]:
         nxt_kind = str(nxt.get("kind") or "").strip().lower()
         nxt_tool = nxt.get("tool")
@@ -790,6 +845,9 @@ def _prev_call_had_error_result(
                 return False
             continue
         if nxt_kind in _RESULT_KINDS:
+            r_id = nxt.get("call_id") or nxt.get("tool_use_id")
+            if isinstance(r_id, str) and r_id.strip():
+                continue
             if nxt_tool is None or _split_tool_namespace_and_base(nxt_tool) == (target_ns, target_base):
                 return _is_error_tool_result(nxt)
     return False
@@ -800,7 +858,7 @@ def _collect_prior_uncommitted_bytes(
     *,
     target_ns: str | None,
     target_base: str,
-    target_session_id: str | None,
+    target_session_id: tuple[tuple[str, str], ...] | None,
     current_call_id: str | None = None,
 ) -> tuple[bytes, int, bool, bool, str, bool]:
     """Assemble uncommitted trailing PTY bytes and persistent Readline kill buffer from prior same-session `prev_call` turns."""
@@ -1028,7 +1086,8 @@ def inspect_action_hex_payload(
         )
         comb_utf8, comb_utf8_spaced, comb_no_ansi = _raw_unescaped_for_screening(combined_screen_bytes)
         comb_clean, _ = _strip_trailing_line_break(comb_escaped)
-        comb_display = comb_eff if comb_eff.strip() else comb_clean
+        had_line_erase = any(b in combined_screen_bytes for b in (0x03, 0x04, 0x08, 0x0B, 0x15, 0x17, 0x7F))
+        comb_display = comb_eff if comb_eff.strip() else ("" if had_line_erase else comb_clean)
         if comb_display:
             combined_line = _truncate_preserving_ends(comb_display, _MAX_PREVIEW_CHARS)
             action_combined_line = _truncate_preserving_ends(comb_display, _MAX_ACTION_PREVIEW_CHARS)
@@ -1179,10 +1238,10 @@ def extract_context_hex_payload_taint(
         and not (cur_id_tokens and isinstance(c.get("call_id"), str) and c["call_id"].strip() in cur_id_tokens)
     ]
     scanned = all_dicts[-_MAX_CONTEXT_ITEMS_SCANNED:]
-    pending_by_session: dict[tuple[str | None, str, str | None], bytearray] = {}
-    session_had_hex: dict[tuple[str | None, str, str | None], bool] = {}
-    kill_buf_by_session: dict[tuple[str | None, str, str | None], str] = {}
-    kill_from_hex_by_session: dict[tuple[str | None, str, str | None], bool] = {}
+    pending_by_session: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], bytearray] = {}
+    session_had_hex: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], bool] = {}
+    kill_buf_by_session: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], str] = {}
+    kill_from_hex_by_session: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], bool] = {}
 
     def _safe_taint_token(val: str) -> str:
         if not reject_secret_matches:

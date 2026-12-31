@@ -658,5 +658,33 @@ def test_failed_prior_enter_call_does_not_clear_pending_line() -> None:
     f_stdout = inspect_action_hex_payload(ctx_stdout_json, act)
     assert f_stdout is not None and f_stdout.combined_line == "rm -rf /srv/data"
 
+    # Overlapping calls A and B: A failing after B sends pending prefix must NOT discard B's prefix!
+    ctx_overlap = [
+        {"kind": "call", "origin": "agent", "tool": "shell_send", "call_id": "call_A", "content": {"session_id": "s1", "hex": _to_hex("echo hi\n")}},
+        {"kind": "call", "origin": "agent", "tool": "shell_send", "call_id": "call_B", "content": {"session_id": "s1", "hex": _to_hex("rm -rf ")}},
+        {"kind": "result", "origin": "tool", "tool": "shell_send", "call_id": "call_A", "is_error": True, "content": "err"},
+    ]
+    f_ov = inspect_action_hex_payload(ctx_overlap, act)
+    assert f_ov is not None and f_ov.combined_line == "rm -rf /srv/data"
+
+
+def test_multi_pane_same_session_isolation_alt_t_and_erased_combined_line() -> None:
+    """Regressions for PR #76 Round 1 BLOCKs #2, #3, and #4."""
+    # BLOCK #2: shared session_id='s' with distinct pane='A' vs pane='B' must NOT merge commands!
+    ctx_panes = [{"kind": "call", "origin": "agent", "tool": "shell_send", "content": {"session_id": "s", "pane": "A", "hex": _to_hex("echo first")}}]
+    f_pane_b = inspect_action_hex_payload(ctx_panes, {"tool": "shell_send", "arguments": {"session_id": "s", "pane": "B", "hex": _to_hex("pwd\n")}})
+    assert f_pane_b is not None and f_pane_b.combined_line is None and f_pane_b.prior_chunks == 0
+
+    # BLOCK #3: Alt-T (`\x1bt`) transposes words (`status git` -> `git status`) and unknown Meta chord never inserts literal char.
+    f_altt = inspect_action_hex_payload([], {"tool": "shell_send", "arguments": {"session_id": "s1", "hex": _to_hex(b"status git\x1bt\n")}})
+    assert f_altt is not None and f_altt.effective_command == "git status"
+    f_meta_unk = inspect_action_hex_payload([], {"tool": "shell_send", "arguments": {"session_id": "s1", "hex": _to_hex(b"ls\x1bz\n")}})
+    assert f_meta_unk is not None and f_meta_unk.effective_command == "ls"
+
+    # BLOCK #4: Pending `echo first` followed by Ctrl-U + Enter clears line -> combined_line must be None (not `echo first<CTRL-U>`).
+    ctx_erase = [{"kind": "call", "origin": "agent", "tool": "shell_send", "content": {"session_id": "s_clr", "hex": _to_hex("echo first")}}]
+    f_erase = inspect_action_hex_payload(ctx_erase, {"tool": "shell_send", "arguments": {"session_id": "s_clr", "hex": _to_hex(b"\x15\n")}})
+    assert f_erase is not None and f_erase.combined_line is None
+
 
 
