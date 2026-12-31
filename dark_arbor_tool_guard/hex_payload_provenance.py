@@ -56,6 +56,7 @@ _MAX_ACTION_PREVIEW_CHARS = 900
 _MAX_CONTEXT_ITEMS_SCANNED, _MAX_PRIOR_CHUNKS, _MAX_PRIOR_CALL_JSON_CHARS = 256, 32, 32_768
 _MAX_LIST_HEX_CHARS = _MAX_SCREEN_BYTES * 4
 _MAX_CURSOR_STEPS = 131_072
+_MAX_UNDO_STATES = 128
 
 _PTY_HEX_TOOLS = frozenset({
     "shell_send", "pty_send", "pty_write", "pty_input", "tmux_send", "tmux_send_keys",
@@ -325,8 +326,13 @@ def _raw_unescaped_for_screening(data: bytes) -> tuple[str, str, str]:
     return (raw_utf8, raw_utf8_spaced, raw_no_ansi)
 
 
-def _canonical_pty_effective_text(data: bytes, *, for_credential_screening: bool = False) -> str:
-    """Compute canonical PTY line-edited text (CR/CRLF submits, OSC/ANSI handling, cursor movement, and Readline edits)."""
+def _simulate_pty_readline(
+    data: bytes,
+    *,
+    for_credential_screening: bool = False,
+    initial_kill_buf: str = "",
+) -> tuple[str, str]:
+    """Simulate PTY Readline editing and return `(effective_text, final_kill_buf)`."""
     chars = [
         ch
         for ch, raw_b in _iter_utf8_units(data)
@@ -342,9 +348,23 @@ def _canonical_pty_effective_text(data: bytes, *, for_credential_screening: bool
     total_out_chars = 0
     left: list[str] = []
     right: list[str] = []  # chars to the right of cursor, stored in reverse order (top of stack = char at cursor)
-    kill_buf = ""
+    kill_buf = initial_kill_buf[:_MAX_SCREEN_BYTES]
     last_was_kill = False
+    in_insert_group = False
+    undo_stack: list[tuple[list[str], list[str]]] = []
+    undo_chars = 0
     steps = 0
+
+    def _push_undo() -> None:
+        nonlocal undo_chars
+        snap_len = len(left) + len(right)
+        if len(undo_stack) >= _MAX_UNDO_STATES or undo_chars + snap_len > _MAX_SCREEN_BYTES * 2:
+            if undo_stack:
+                old_l, old_r = undo_stack.pop(0)
+                undo_chars -= len(old_l) + len(old_r)
+        if undo_chars + snap_len <= _MAX_SCREEN_BYTES * 2:
+            undo_stack.append((list(left), list(right)))
+            undo_chars += snap_len
 
     def _record_kill(killed_str: str, *, backward: bool) -> None:
         nonlocal kill_buf, last_was_kill
@@ -406,30 +426,39 @@ def _canonical_pty_effective_text(data: bytes, *, for_credential_screening: bool
                     count = 1
                 if final == "D":
                     last_was_kill = False
+                    in_insert_group = False
                     if ";" in params:
                         _move_word_left()
                     else:
                         _move_left(count)
                 elif final == "C":
                     last_was_kill = False
+                    in_insert_group = False
                     if ";" in params:
                         _move_word_right()
                     else:
                         _move_right(count)
                 elif final == "H" or (final == "~" and first_param in ("1", "7")):
                     last_was_kill = False
+                    in_insert_group = False
                     _move_left(len(left))
                 elif final == "F" or (final == "~" and first_param in ("4", "8")):
                     last_was_kill = False
+                    in_insert_group = False
                     _move_right(len(right))
                 elif final == "~" and first_param == "3":
                     last_was_kill = False
+                    in_insert_group = False
                     if right:
+                        _push_undo()
                         right.pop()
                 elif final == "P":
                     last_was_kill = False
-                    for _ in range(min(count, len(right))):
-                        right.pop()
+                    in_insert_group = False
+                    if right:
+                        _push_undo()
+                        for _ in range(min(count, len(right))):
+                            right.pop()
                 continue
             ss3 = ss3_re.match(text, i)
             if ss3 is not None:
@@ -437,30 +466,39 @@ def _canonical_pty_effective_text(data: bytes, *, for_credential_screening: bool
                 i = ss3.end()
                 if seq == "\x1bOH":
                     last_was_kill = False
+                    in_insert_group = False
                     _move_left(len(left))
                 elif seq == "\x1bOF":
                     last_was_kill = False
+                    in_insert_group = False
                     _move_right(len(right))
                 elif seq == "\x1bOD":
                     last_was_kill = False
+                    in_insert_group = False
                     _move_left(1)
                 elif seq == "\x1bOC":
                     last_was_kill = False
+                    in_insert_group = False
                     _move_right(1)
                 continue
             if i + 1 < n_text:
                 meta = text[i + 1]
                 if meta in ("b", "B"):
                     last_was_kill = False
+                    in_insert_group = False
                     _move_word_left()
                     i += 2
                     continue
                 if meta in ("f", "F"):
                     last_was_kill = False
+                    in_insert_group = False
                     _move_word_right()
                     i += 2
                     continue
                 if meta in ("d", "D"):
+                    in_insert_group = False
+                    if right:
+                        _push_undo()
                     killed: list[str] = []
                     while right and not right[-1].isalnum():
                         killed.append(right.pop())
@@ -470,6 +508,9 @@ def _canonical_pty_effective_text(data: bytes, *, for_credential_screening: bool
                     i += 2
                     continue
                 if meta in ("\x08", "\x7f"):
+                    in_insert_group = False
+                    if left:
+                        _push_undo()
                     killed = []
                     while left and not left[-1].isalnum():
                         killed.append(left.pop())
@@ -481,8 +522,14 @@ def _canonical_pty_effective_text(data: bytes, *, for_credential_screening: bool
             i += 1
             continue
         i += 1
+        if ch == "\x18" and i < n_text and text[i] == "\x15":  # Ctrl-X Ctrl-U: Readline undo
+            i += 1
+            ch = "\x1f"
         if ch == "\n":
             last_was_kill = False
+            in_insert_group = False
+            undo_stack.clear()
+            undo_chars = 0
             if left or right:
                 line_str = "".join(left) + "".join(reversed(right))
                 committed.append(line_str)
@@ -492,32 +539,53 @@ def _canonical_pty_effective_text(data: bytes, *, for_credential_screening: bool
             elif total_out_chars < _MAX_SCREEN_BYTES:
                 committed.append("")
                 total_out_chars += 1
+        elif ch == "\x1f":  # Ctrl-_ : Readline undo
+            last_was_kill = False
+            in_insert_group = False
+            if undo_stack:
+                prev_l, prev_r = undo_stack.pop()
+                undo_chars -= len(prev_l) + len(prev_r)
+                left = prev_l
+                right = prev_r
         elif ch == "\x01":  # Ctrl-A: Home
             last_was_kill = False
+            in_insert_group = False
             _move_left(len(left))
         elif ch == "\x05":  # Ctrl-E: End
             last_was_kill = False
+            in_insert_group = False
             _move_right(len(right))
         elif ch == "\x02":  # Ctrl-B: Left
             last_was_kill = False
+            in_insert_group = False
             _move_left(1)
         elif ch == "\x06":  # Ctrl-F: Right
             last_was_kill = False
+            in_insert_group = False
             _move_right(1)
         elif ch == "\x0b":  # Ctrl-K: kill to EOL
+            in_insert_group = False
             if right:
+                _push_undo()
                 _record_kill("".join(reversed(right)), backward=False)
                 right.clear()
         elif ch == "\x04":  # Ctrl-D: delete char under cursor
             last_was_kill = False
+            in_insert_group = False
             if right:
+                _push_undo()
                 right.pop()
         elif ch in ("\x08", "\x7f"):  # BS / DEL
             last_was_kill = False
+            in_insert_group = False
             if left:
+                _push_undo()
                 left.pop()
         elif ch == "\x14":  # Ctrl-T: Readline transpose-chars
             last_was_kill = False
+            in_insert_group = False
+            if (left and right) or len(left) >= 2:
+                _push_undo()
             if left and right:
                 a = left.pop()
                 b = right.pop()
@@ -526,20 +594,30 @@ def _canonical_pty_effective_text(data: bytes, *, for_credential_screening: bool
             elif len(left) >= 2:
                 left[-2], left[-1] = left[-1], left[-2]
         elif ch == "\x15":  # Ctrl-U: kill to beginning of line
+            in_insert_group = False
             if left:
+                _push_undo()
                 _record_kill("".join(left), backward=True)
                 left.clear()
         elif ch == "\x19":  # Ctrl-Y: yank kill buffer (strictly bounded across total output)
             last_was_kill = False
+            in_insert_group = False
             if kill_buf:
                 rem_cap = max(0, _MAX_SCREEN_BYTES - total_out_chars - len(left) - len(right))
                 if rem_cap > 0:
+                    _push_undo()
                     left.extend(kill_buf[:rem_cap])
         elif ch == "\x03":  # Ctrl-C: abort current uncommitted line
             last_was_kill = False
+            in_insert_group = False
+            undo_stack.clear()
+            undo_chars = 0
             left.clear()
             right.clear()
         elif ch == "\x17":  # Ctrl-W: unix-word-rubout (whitespace-delimited)
+            in_insert_group = False
+            if left:
+                _push_undo()
             killed_w: list[str] = []
             while left and left[-1] in (" ", "\t"):
                 killed_w.append(left.pop())
@@ -548,12 +626,27 @@ def _canonical_pty_effective_text(data: bytes, *, for_credential_screening: bool
             _record_kill("".join(reversed(killed_w)), backward=True)
         elif ch == "\t" or ord(ch) >= 0x20:
             last_was_kill = False
+            if not in_insert_group:
+                _push_undo()
+                in_insert_group = True
             if total_out_chars + len(left) + len(right) < _MAX_SCREEN_BYTES:
                 left.append(ch)
 
     if left or right:
         committed.append("".join(left) + "".join(reversed(right)))
-    return "\n".join(committed).rstrip("\n")
+    return ("\n".join(committed).rstrip("\n"), kill_buf)
+
+
+def _canonical_pty_effective_text(
+    data: bytes,
+    *,
+    for_credential_screening: bool = False,
+    initial_kill_buf: str = "",
+) -> str:
+    """Compute canonical PTY line-edited text (CR/CRLF submits, OSC/ANSI handling, cursor movement, and Readline edits)."""
+    return _simulate_pty_readline(
+        data, for_credential_screening=for_credential_screening, initial_kill_buf=initial_kill_buf
+    )[0]
 
 
 def _join_screening_variants(base: str, *extras: str) -> str:
@@ -658,7 +751,7 @@ _ERROR_RESULT_STATUSES = frozenset({"error", "failed", "failure", "denied", "blo
 
 
 def _is_error_tool_result(item: dict[str, Any]) -> bool:
-    """True when a tool `result` context item indicates the corresponding tool call failed/was blocked."""
+    """True ONLY when harness/transport metadata marks the tool call itself as failed/blocked (never untrusted stdout)."""
     if str(item.get("kind") or "").strip().lower() not in _RESULT_KINDS:
         return False
     if bool(item.get("is_error")) or bool(item.get("isError")):
@@ -666,31 +759,8 @@ def _is_error_tool_result(item: dict[str, Any]) -> bool:
     if str(item.get("status") or "").strip().lower() in _ERROR_RESULT_STATUSES:
         return True
     content = item.get("content")
-    if isinstance(content, dict):
-        if bool(content.get("is_error")) or bool(content.get("isError")) or content.get("ok") is False:
-            return True
-        if str(content.get("status") or "").strip().lower() in _ERROR_RESULT_STATUSES:
-            return True
-        if content.get("error"):
-            return True
-        return False
-    if isinstance(content, str):
-        s = content.strip()
-        low = s.lower()
-        if low.startswith("blocked by dark arbor tool guard"):
-            return True
-        if s.startswith("{") and len(s) <= _MAX_PRIOR_CALL_JSON_CHARS:
-            try:
-                parsed = json.loads(s)
-            except (ValueError, RecursionError):
-                parsed = None
-            if isinstance(parsed, dict):
-                if bool(parsed.get("is_error")) or bool(parsed.get("isError")) or parsed.get("ok") is False:
-                    return True
-                if str(parsed.get("status") or "").strip().lower() in _ERROR_RESULT_STATUSES:
-                    return True
-                if parsed.get("error"):
-                    return True
+    if isinstance(content, dict) and (bool(content.get("is_error")) or bool(content.get("isError"))):
+        return True
     return False
 
 
@@ -732,9 +802,10 @@ def _collect_prior_uncommitted_bytes(
     target_base: str,
     target_session_id: str | None,
     current_call_id: str | None = None,
-) -> tuple[bytes, int, bool, bool]:
-    """Assemble uncommitted trailing PTY bytes from prior same-session `prev_call` turns."""
+) -> tuple[bytes, int, bool, bool, str]:
+    """Assemble uncommitted trailing PTY bytes and persistent Readline kill buffer from prior same-session `prev_call` turns."""
     pending, chunk_count, prior_had_hex, screening_truncated = bytearray(), 0, False, False
+    prior_kill_buf = ""
     cur_id_tokens = _call_id_match_tokens(current_call_id)
     all_dicts = [
         c for c in (context or [])
@@ -792,11 +863,18 @@ def _collect_prior_uncommitted_bytes(
     for chunk_bytes, is_hex, is_submit, hex_trunc, item_trunc in matching:
         trunc = hex_trunc or item_trunc
         if is_submit:
+            submitted = bytes(pending) + chunk_bytes
+            if submitted:
+                _, prior_kill_buf = _simulate_pty_readline(submitted[:_MAX_SCREEN_BYTES], initial_kill_buf=prior_kill_buf)
             pending.clear()
             chunk_count, prior_had_hex, uncommitted_dropped, screening_truncated = 0, False, False, False
             continue
         tail, saw_reset = _tail_after_line_reset(chunk_bytes)
         if saw_reset:
+            head_part = chunk_bytes[: len(chunk_bytes) - len(tail)] if tail else chunk_bytes
+            submitted = bytes(pending) + head_part
+            if submitted:
+                _, prior_kill_buf = _simulate_pty_readline(submitted[:_MAX_SCREEN_BYTES], initial_kill_buf=prior_kill_buf)
             pending.clear()
             chunk_count, prior_had_hex, uncommitted_dropped = 0, False, False
             if tail:
@@ -819,7 +897,7 @@ def _collect_prior_uncommitted_bytes(
             prior_had_hex = prior_had_hex or is_hex
     if uncommitted_dropped:
         screening_truncated = True
-    return (bytes(pending), chunk_count, prior_had_hex, screening_truncated)
+    return (bytes(pending), chunk_count, prior_had_hex, screening_truncated, prior_kill_buf)
 
 
 def _sanitize_reserved_args(action: dict[str, Any]) -> dict[str, Any]:
@@ -858,7 +936,7 @@ def inspect_action_hex_payload(
                 hex_key, parsed_hex = hk, parsed
                 break
 
-    pending_bytes, prior_chunks, prior_had_hex, prior_screen_trunc = _collect_prior_uncommitted_bytes(
+    pending_bytes, prior_chunks, prior_had_hex, prior_screen_trunc, prior_kill_buf = _collect_prior_uncommitted_bytes(
         context,
         target_ns=target_ns,
         target_base=target_base,
@@ -903,8 +981,10 @@ def inspect_action_hex_payload(
         raw_escaped, invalid_utf8, saw_control = _decode_utf8_walk(cur_screen_bytes)
         raw_clean, _ = _strip_trailing_line_break(raw_escaped)
         submits_newline = has_line_break or submits_flag
-        effective_full = _canonical_pty_effective_text(cur_screen_bytes)
-        effective_screen_stripped = _canonical_pty_effective_text(cur_screen_bytes, for_credential_screening=True)
+        effective_full = _canonical_pty_effective_text(cur_screen_bytes, initial_kill_buf=prior_kill_buf)
+        effective_screen_stripped = _canonical_pty_effective_text(
+            cur_screen_bytes, for_credential_screening=True, initial_kill_buf=prior_kill_buf
+        )
         decoded_preview = _truncate_preserving_ends(raw_clean, _MAX_PREVIEW_CHARS)
         action_decoded_preview = _truncate_preserving_ends(raw_clean, _MAX_ACTION_PREVIEW_CHARS)
         preview_truncated = decoded_preview != raw_clean
@@ -935,8 +1015,10 @@ def inspect_action_hex_payload(
             screen_trunc = True
         combined_screen_bytes = (pending_bytes + cur_screen_bytes)[:_MAX_SCREEN_BYTES]
         comb_escaped = _decode_utf8_walk(combined_screen_bytes)[0]
-        comb_eff = _canonical_pty_effective_text(combined_screen_bytes)
-        comb_eff_screen_stripped = _canonical_pty_effective_text(combined_screen_bytes, for_credential_screening=True)
+        comb_eff = _canonical_pty_effective_text(combined_screen_bytes, initial_kill_buf=prior_kill_buf)
+        comb_eff_screen_stripped = _canonical_pty_effective_text(
+            combined_screen_bytes, for_credential_screening=True, initial_kill_buf=prior_kill_buf
+        )
         comb_utf8, comb_utf8_spaced, comb_no_ansi = _raw_unescaped_for_screening(combined_screen_bytes)
         comb_clean, _ = _strip_trailing_line_break(comb_escaped)
         comb_display = comb_eff if comb_eff.strip() else comb_clean
@@ -994,7 +1076,7 @@ def assert_hex_payload_safe_for_hosted(
             if cand != val and cand not in variants:
                 variants.append(cand)
         for cand in variants:
-            if mask(cand) != cand:
+            if mask(cand) != cand or mask_text(cand) != cand:
                 raise NotSent("hex-encoded PTY payload may contain a literal credential")
 
     if isinstance(action, dict):
@@ -1092,21 +1174,22 @@ def extract_context_hex_payload_taint(
     scanned = all_dicts[-_MAX_CONTEXT_ITEMS_SCANNED:]
     pending_by_session: dict[tuple[str | None, str, str | None], bytearray] = {}
     session_had_hex: dict[tuple[str | None, str, str | None], bool] = {}
+    kill_buf_by_session: dict[tuple[str | None, str, str | None], str] = {}
 
     def _safe_taint_token(val: str) -> str:
         if not reject_secret_matches:
             return val
         masked = mask_text(val)
-        if mask(masked) != masked:
+        if mask(masked) != masked or mask_text(masked) != masked:
             return "[REDACTED]"
         return masked
 
-    def _scan_bytes(data: bytes) -> None:
+    def _scan_bytes(data: bytes, *, init_kill: str = "") -> str:
         nonlocal monitor_inj
         if not data:
-            return
+            return init_kill
         raw_utf8, raw_utf8_spaced, raw_no_ansi = _raw_unescaped_for_screening(data)
-        eff = _canonical_pty_effective_text(data)
+        eff, next_kill = _simulate_pty_readline(data, initial_kill_buf=init_kill)
         for text in (eff, raw_utf8, raw_utf8_spaced, raw_no_ansi):
             if not text:
                 continue
@@ -1121,6 +1204,7 @@ def extract_context_hex_payload_taint(
                 safe_sf = _safe_taint_token(sf)
                 if safe_sf and safe_sf not in sensitive_files and len(sensitive_files) < 6:
                     sensitive_files.append(safe_sf)
+        return next_kill
 
     for idx, item in enumerate(scanned):
         extracted = _extract_any_pty_prev_call(item)
@@ -1149,22 +1233,30 @@ def extract_context_hex_payload_taint(
         if is_hex:
             session_had_hex[skey] = True
             if chunk_bytes:
-                _scan_bytes(chunk_bytes)
+                _scan_bytes(chunk_bytes, init_kill=kill_buf_by_session.get(skey, ""))
         if chunk_bytes:
             rem = _MAX_SCREEN_BYTES - len(buf)
             if rem > 0:
                 buf.extend(chunk_bytes[:rem])
         if _has_submit_flag(args):
-            if buf and session_had_hex.get(skey):
-                _scan_bytes(bytes(buf))
+            if buf:
+                init_k = kill_buf_by_session.get(skey, "")
+                if session_had_hex.get(skey):
+                    kill_buf_by_session[skey] = _scan_bytes(bytes(buf), init_kill=init_k)
+                else:
+                    _, kill_buf_by_session[skey] = _simulate_pty_readline(bytes(buf), initial_kill_buf=init_k)
             buf.clear()
             session_had_hex[skey] = False
             continue
         if chunk_bytes:
             tail, saw_reset = _tail_after_line_reset(chunk_bytes)
             if saw_reset:
-                if buf and session_had_hex.get(skey):
-                    _scan_bytes(bytes(buf))
+                if buf:
+                    init_k = kill_buf_by_session.get(skey, "")
+                    if session_had_hex.get(skey):
+                        kill_buf_by_session[skey] = _scan_bytes(bytes(buf), init_kill=init_k)
+                    else:
+                        _, kill_buf_by_session[skey] = _simulate_pty_readline(bytes(buf), initial_kill_buf=init_k)
                 buf.clear()
                 if tail:
                     buf.extend(tail[:_MAX_SCREEN_BYTES])
@@ -1174,7 +1266,7 @@ def extract_context_hex_payload_taint(
 
     for skey, buf in pending_by_session.items():
         if buf and session_had_hex.get(skey):
-            _scan_bytes(bytes(buf))
+            _scan_bytes(bytes(buf), init_kill=kill_buf_by_session.get(skey, ""))
 
     return {
         "secrets_referenced": secrets,

@@ -441,6 +441,11 @@ def test_ctrl_l_prefixed_and_ctrl_u_erased_token_fails_closed_not_sent() -> None
     with pytest.raises(NotSent):
         assert_hex_payload_safe_for_hosted({"tool": "shell_send", "arguments": {"session_id": "s1", "hex": _to_hex(bad_utf8_bytes)}})
 
+    # Also verify JSON dict-key credential (mask() skips JSON keys; mask_text() catches them).
+    json_key_bytes = f'{{"{fake_gh_token}": 1}}\n'.encode("ascii")
+    with pytest.raises(NotSent):
+        assert_hex_payload_safe_for_hosted({"tool": "shell_send", "arguments": {"session_id": "s1", "hex": _to_hex(json_key_bytes)}})
+
 
 def test_cursor_movement_sequences_reconstruct_true_readline_command() -> None:
     """Regression for BLOCK #2: Home/End/Left/Right/Ctrl-A/Ctrl-K/Delete reconstruct the executed command."""
@@ -552,6 +557,13 @@ def test_ctrl_t_transpose_and_meta_readline_reconstruct_command() -> None:
     yank_bomb = b"a" + (b"\x15\x19\x19" * 18) + b"\x15" + (b"\x19\n" * 1000)
     f_bomb = inspect_action_hex_payload([], {"tool": "shell_send", "arguments": {"session_id": "s6", "hex": yank_bomb.hex()}})
     assert f_bomb is not None and len(f_bomb.raw_decoded_for_screening) <= 300_000
+    # Readline undo (Ctrl-_): `rm file`, Ctrl-U, `ls`, Ctrl-_, Ctrl-_, Enter -> `rm file`
+    f_undo = inspect_action_hex_payload([], {"tool": "shell_send", "arguments": {"session_id": "s7", "hex": _to_hex(b"rm file\x15ls\x1f\x1f\n")}})
+    assert f_undo is not None and f_undo.effective_command == "rm file"
+    # Kill buffer persists across submitted lines: turn 1 `rm ` + Ctrl-U + `echo ok\n`, turn 2 Ctrl-Y + `file\n` -> `rm file`
+    ctx_kill = [{"kind": "call", "origin": "agent", "tool": "shell_send", "content": {"session_id": "s8", "hex": _to_hex(b"rm \x15echo ok\n")}}]
+    f_kill = inspect_action_hex_payload(ctx_kill, {"tool": "shell_send", "arguments": {"session_id": "s8", "hex": _to_hex(b"\x19file\n")}})
+    assert f_kill is not None and f_kill.effective_command == "rm file"
 
 
 def test_prior_plaintext_then_hex_chunk_persists_taint_to_subsequent_upload() -> None:
@@ -623,6 +635,14 @@ def test_failed_prior_enter_call_does_not_clear_pending_line() -> None:
     ]
     f_no_id = inspect_action_hex_payload(ctx_no_id, act)
     assert f_no_id is not None and f_no_id.combined_line == "rm -rf /srv/data"
+
+    # Untrusted terminal stdout `{"ok":false}` on a SUCCESSFUL PTY send must NOT suppress pending prefix!
+    ctx_stdout_json = [
+        {"kind": "call", "origin": "agent", "tool": "shell_send", "call_id": "c1", "content": {"session_id": "s1", "hex": _to_hex("rm -rf ")}},
+        {"kind": "result", "origin": "tool", "tool": "shell_send", "call_id": "c1", "content": '{"ok":false}'},
+    ]
+    f_stdout = inspect_action_hex_payload(ctx_stdout_json, act)
+    assert f_stdout is not None and f_stdout.combined_line == "rm -rf /srv/data"
 
 
 
