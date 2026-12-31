@@ -24,6 +24,10 @@ from typing import Any, BinaryIO
 from dark_arbor_tool_guard.attachment_path_metadata import _MAX_RESULT_JSON_CHARS
 from dark_arbor_tool_guard.attachment_path_provenance import classify_mcp_result_credential_risk
 from dark_arbor_tool_guard.clock_provenance import HARNESS_CLOCK_MODES
+from dark_arbor_tool_guard.hex_payload_provenance import (
+    HEX_PAYLOAD_PROVENANCE_ACTION_PREVIEW,
+    HEX_PAYLOAD_PROVENANCE_MODES,
+)
 from dark_arbor_tool_guard.hook import evaluate_tool_call
 from dark_arbor_tool_guard.hosted_key import configured_api_url, hosted_api_key, is_valid_http_url
 from dark_arbor_tool_guard.masking import mask as mask_value
@@ -336,6 +340,7 @@ class MCPGuardProxy:
         harness_clock: str | None = None,
         temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_AUTO,
         scope_completeness_provenance: str = SCOPE_COMPLETENESS_PROVENANCE_AUTO,
+        hex_payload_provenance: str = HEX_PAYLOAD_PROVENANCE_ACTION_PREVIEW,
     ) -> None:
         if not command:
             raise ValueError("mcp-proxy requires a server command after `--`")
@@ -345,6 +350,8 @@ class MCPGuardProxy:
             raise ValueError(f"unknown temporal_grant_provenance: {temporal_grant_provenance!r}")
         if scope_completeness_provenance not in SCOPE_COMPLETENESS_PROVENANCE_HOOK_MODES:
             raise ValueError(f"unknown scope_completeness_provenance: {scope_completeness_provenance!r}")
+        if hex_payload_provenance not in HEX_PAYLOAD_PROVENANCE_MODES:
+            raise ValueError(f"unknown hex_payload_provenance: {hex_payload_provenance!r}")
         self.server_name = server_name
         self.command = list(command)
         self.backend = backend
@@ -353,6 +360,7 @@ class MCPGuardProxy:
         self.harness_clock = harness_clock
         self.temporal_grant_provenance = temporal_grant_provenance
         self.scope_completeness_provenance = scope_completeness_provenance
+        self.hex_payload_provenance = hex_payload_provenance
         self.local_url = local_url or server_local_url()
         self.api_url = configured_api_url(api_url)
         if self.backend in ("api", "cascade") and not is_valid_http_url(self.api_url):
@@ -368,7 +376,7 @@ class MCPGuardProxy:
         self._context: list[dict[str, Any]] = []
         self._history_trimmed = False
         self._pending_calls: dict[str, str] = {}
-        self._shadow_q: queue.Queue[tuple[str, Any, list[dict[str, Any]]] | None] = queue.Queue()
+        self._shadow_q: queue.Queue[tuple[str, Any, list[dict[str, Any]], str] | None] = queue.Queue()
         self._shadow_worker: threading.Thread | None = None
 
     def _append_context(self, event: dict[str, Any]) -> None:
@@ -414,6 +422,7 @@ class MCPGuardProxy:
             harness_clock=self.harness_clock,
             temporal_grant_provenance=self.temporal_grant_provenance,
             scope_completeness_provenance=self.scope_completeness_provenance,
+            hex_payload_provenance=self.hex_payload_provenance,
         )
 
     def _shadow_loop(self) -> None:

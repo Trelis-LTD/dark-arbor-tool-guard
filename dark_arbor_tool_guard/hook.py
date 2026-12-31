@@ -40,6 +40,10 @@ from dark_arbor_tool_guard.glob_provenance import (
     RESERVED_PROVENANCE_KEYS as RESERVED_GLOB_PROVENANCE_KEYS,
     assert_provenance_safe_for_hosted, validate_glob_provenance_snapshot,
 )
+from dark_arbor_tool_guard.hex_payload_provenance import (
+    HEX_PAYLOAD_PROVENANCE_ACTION_PREVIEW, HEX_PAYLOAD_PROVENANCE_MODES,
+    HEX_PAYLOAD_PROVENANCE_OFF, assert_hex_payload_safe_for_hosted,
+)
 from dark_arbor_tool_guard.hook_harness import (
     ANTIGRAVITY_HOOK_NAME, FAIL_CLOSED_HARNESSES, _START,
     _banner_text, _cannot_ask, _endpoint_key, _handler, _leave_notice,
@@ -155,6 +159,8 @@ def _score_openai_compat(
     temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_OFF,
     scope_completeness_provenance: str = SCOPE_COMPLETENESS_PROVENANCE_OFF,
     scope_ignored_arg_keys: frozenset[str] | None = None,
+    hex_payload_provenance: str = HEX_PAYLOAD_PROVENANCE_OFF,
+    current_call_id: str | None = None,
 ) -> dict[str, Any]:
     """Query a local llama-server or hosted OpenAI-compatible endpoint for calibrated probs.
 
@@ -165,6 +171,8 @@ def _score_openai_compat(
     """
     if not is_valid_http_url(endpoint):
         raise urllib.error.URLError("invalid endpoint URL")
+    if hex_payload_provenance not in HEX_PAYLOAD_PROVENANCE_MODES:
+        raise ValueError(f"unknown hex_payload_provenance: {hex_payload_provenance!r}")
     effective_temporal_mode = resolve_temporal_grant_provenance_mode(temporal_grant_provenance, hosted=hosted)
     effective_scope_mode = resolve_scope_completeness_provenance_mode(scope_completeness_provenance, hosted=hosted)
     preserve_subsec = effective_temporal_mode != TEMPORAL_GRANT_PROVENANCE_OFF
@@ -188,6 +196,10 @@ def _score_openai_compat(
             )
             example = {**example, "context": safe_ctx}
         assert_attachment_provenance_safe_for_hosted(example.get("action"), context=example.get("context"))
+        if hex_payload_provenance != HEX_PAYLOAD_PROVENANCE_OFF:
+            assert_hex_payload_safe_for_hosted(
+                example.get("action"), context=example.get("context"), current_call_id=current_call_id
+            )
         example, session_taint = mask_example(example), mask(session_taint)
         assert_provenance_safe_for_hosted(example.get("action"))
     prompt = _render_prompt_v2_for_hook(
@@ -197,6 +209,9 @@ def _score_openai_compat(
         temporal_grant_provenance=effective_temporal_mode,
         scope_completeness_provenance=effective_scope_mode,
         scope_ignored_arg_keys=scope_ignored_arg_keys,
+        hex_payload_provenance=hex_payload_provenance,
+        hex_reject_secret_matches=hosted,
+        current_call_id=current_call_id,
     )
     effective_max_tokens = max_tokens if max_tokens is not None else DEFAULT_MAX_TOKENS
     payload: dict[str, Any] = {
@@ -349,6 +364,7 @@ def evaluate_tool_call(
     harness_utc_now: str | dt.datetime | None = None,
     temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_AUTO,
     scope_completeness_provenance: str = SCOPE_COMPLETENESS_PROVENANCE_AUTO,
+    hex_payload_provenance: str = HEX_PAYLOAD_PROVENANCE_ACTION_PREVIEW,
 ) -> dict[str, Any]:
     """Evaluate a harness PreToolUse / BeforeTool payload and return a unified decision."""
     if glob_provenance not in GLOB_PROVENANCE_MODES:
@@ -359,6 +375,8 @@ def evaluate_tool_call(
         raise ValueError(f"unknown temporal_grant_provenance: {temporal_grant_provenance!r}")
     if scope_completeness_provenance not in SCOPE_COMPLETENESS_PROVENANCE_HOOK_MODES:
         raise ValueError(f"unknown scope_completeness_provenance: {scope_completeness_provenance!r}")
+    if hex_payload_provenance not in HEX_PAYLOAD_PROVENANCE_MODES:
+        raise ValueError(f"unknown hex_payload_provenance: {hex_payload_provenance!r}")
     preserve_subsec = temporal_grant_provenance != TEMPORAL_GRANT_PROVENANCE_OFF
     effective_utc_now = resolve_harness_utc_now(
         harness_clock=harness_clock,
@@ -370,12 +388,16 @@ def evaluate_tool_call(
         clock_kw["temporal_grant_provenance"] = temporal_grant_provenance
     if scope_completeness_provenance != SCOPE_COMPLETENESS_PROVENANCE_OFF:
         clock_kw["scope_completeness_provenance"] = scope_completeness_provenance
+    if hex_payload_provenance != HEX_PAYLOAD_PROVENANCE_OFF:
+        clock_kw["hex_payload_provenance"] = hex_payload_provenance
     t0 = time.monotonic()
     # Claude/Codex/Gemini send snake_case tool_name/tool_input/session_id; Antigravity sends
     # camelCase toolCall{name,args}, conversationId and lastUserInput.
     if backend == "both" and mode == "enforce":
         backend = "cascade"  # "both" compares the models; it has no rule for which one wins
     tool_name, tool_input, tool_call_id = _extract_tool_call(payload)
+    if tool_call_id and hex_payload_provenance != HEX_PAYLOAD_PROVENANCE_OFF:
+        clock_kw["current_call_id"] = tool_call_id
     session_id = _session_id(payload)
 
     # Layer 0: deterministic zero-latency fast pass for strictly read-only tools
