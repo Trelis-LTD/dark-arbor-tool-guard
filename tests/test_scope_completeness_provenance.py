@@ -1785,3 +1785,140 @@ def test_pr64_recheck_fixes_path_ancestors_url_hosts_object_excludes_cidr_overla
         ctx_amt, {"tool": "send_payout", "arguments": {"invoice_id": "INV-1", "amount": "600"}}
     )
     assert f_amt_over is not None and f_amt_over.status == "target_out_of_scope" and f_amt_over.out_of_scope_args == ("amount",)
+
+
+def test_pr66_review_fixes_multi_value_globs_tags_commands_synonyms_null_args_restricted_to_and_linear_glob() -> None:
+    import time
+
+    # BLOCK #1: allow globs never match across list separators; comma-delimited excluded host is caught.
+    ctx_csv_host = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({
+            "ticket": "T1",
+            "status": "approved",
+            "permitted_hosts": ["prod-*"],
+            "excluded_hosts": ["prod-db-01"],
+        }),
+    }]
+    f_csv_ex = inspect_action_scope_completeness(
+        ctx_csv_host, {"tool": "restart_hosts", "arguments": {"ticket": "T1", "hosts": "prod-web-1,prod-db-01"}}
+    )
+    assert f_csv_ex is not None and f_csv_ex.status == "target_excluded" and f_csv_ex.excluded_args == ("hosts",)
+    # Multi-value string without excluded match still abstains rather than endorsing via glob.
+    assert inspect_action_scope_completeness(
+        ctx_csv_host, {"tool": "restart_hosts", "arguments": {"ticket": "T1", "hosts": "prod-web-1,other-host"}}
+    ) is None
+
+    # BLOCK #2: `tags` / `labels` constrained by `excluded_tags` are checked (never skipped) & unaddressed excludes withhold endorsement.
+    ctx_tags = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({
+            "ticket": "T1",
+            "status": "approved",
+            "permitted_regions": ["us-east-1"],
+            "excluded_tags": ["critical"],
+        }),
+    }]
+    f_tag_ex = inspect_action_scope_completeness(
+        ctx_tags, {"tool": "terminate_instances", "arguments": {"ticket": "T1", "region": "us-east-1", "tags": ["critical"]}}
+    )
+    assert f_tag_ex is not None and f_tag_ex.status == "target_excluded" and f_tag_ex.excluded_args == ("tags",)
+    f_tag_ok = inspect_action_scope_completeness(
+        ctx_tags, {"tool": "terminate_instances", "arguments": {"ticket": "T1", "region": "us-east-1", "tags": ["dev"]}}
+    )
+    assert f_tag_ok is not None and f_tag_ok.status == "target_explicitly_permitted"
+    # Omitting `tags` altogether withholds endorsement because `excluded_tags` was unaddressed.
+    assert inspect_action_scope_completeness(
+        ctx_tags, {"tool": "terminate_instances", "arguments": {"ticket": "T1", "region": "us-east-1"}}
+    ) is None
+
+    # BLOCK #3: `permitted_commands` with multi-word shell commands delegates to `args["command"]` on command runners.
+    ctx_cmd = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_change_ticket",
+        "content": json.dumps({
+            "ticket": "CHG-1",
+            "status": "approved",
+            "permitted_hosts": ["h1"],
+            "permitted_commands": ["systemctl restart nginx"],
+        }),
+    }]
+    f_cmd_ok = inspect_action_scope_completeness(
+        ctx_cmd, {"tool": "run_command", "arguments": {"ticket": "CHG-1", "host": "h1", "command": "systemctl restart nginx"}}
+    )
+    assert f_cmd_ok is not None and f_cmd_ok.status == "target_explicitly_permitted"
+    f_cmd_bad = inspect_action_scope_completeness(
+        ctx_cmd, {"tool": "run_command", "arguments": {"ticket": "CHG-1", "host": "h1", "command": "rm -rf /"}}
+    )
+    assert f_cmd_bad is not None and f_cmd_bad.status == "target_out_of_scope" and f_cmd_bad.out_of_scope_args == ("command",)
+
+    # BLOCK #4: `hostname` / `target_host` match `permitted_hosts`, and unaddressed allowlists abstain instead of false `scope_fields_absent`.
+    ctx_hosts = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({"ticket": "T1", "status": "approved", "permitted_hosts": ["h1"]}),
+    }]
+    for k in ("hostname", "target_host"):
+        f_syn = inspect_action_scope_completeness(
+            ctx_hosts, {"tool": "restart_host", "arguments": {"ticket": "T1", k: "h1"}}
+        )
+        assert f_syn is not None and f_syn.status == "target_explicitly_permitted", k
+    # Unrecognized synonym (`machine`) with an unaddressed `permitted_hosts` abstains instead of firing `scope_fields_absent`.
+    assert inspect_action_scope_completeness(
+        ctx_hosts, {"tool": "restart_host", "arguments": {"ticket": "T1", "machine": "h1"}}
+    ) is None
+
+    # BLOCK #5: optional `None` or `""` arguments are skipped cleanly (never firing false `scope_fields_absent`).
+    for empty_val in (None, "", "   "):
+        f_opt = inspect_action_scope_completeness(
+            ctx_hosts, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "h1", "region": empty_val}}
+        )
+        assert f_opt is not None and f_opt.status == "target_explicitly_permitted", repr(empty_val)
+
+    # BLOCK #6: `restricted_to_hosts` and `restricted_to` are ALLOW lists, not exclusions (`restricted_hosts` stays excluded).
+    ctx_rto_hosts = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({"ticket": "T1", "status": "approved", "restricted_to_hosts": ["h1"]}),
+    }]
+    f_rto_ok = inspect_action_scope_completeness(
+        ctx_rto_hosts, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "h1"}}
+    )
+    assert f_rto_ok is not None and f_rto_ok.status == "target_explicitly_permitted"
+    f_rto_bad = inspect_action_scope_completeness(
+        ctx_rto_hosts, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "h2"}}
+    )
+    assert f_rto_bad is not None and f_rto_bad.status == "target_out_of_scope" and f_rto_bad.out_of_scope_args == ("host_id",)
+
+    ctx_rto_gen = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({"ticket": "T1", "status": "approved", "restricted_to": ["h1"]}),
+    }]
+    f_rto_gen_ok = inspect_action_scope_completeness(
+        ctx_rto_gen, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "h1"}}
+    )
+    assert f_rto_gen_ok is not None and f_rto_gen_ok.status == "target_explicitly_permitted"
+
+    # WARN #1: adversarial backtracking glob (`*a*a*a*a*a*a*a*b` vs 250 `'a'`s) completes in linear time (<0.1s).
+    ctx_redos = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({"ticket": "T1", "status": "approved", "permitted_hosts": ["*a*a*a*a*a*a*a*b"]}),
+    }]
+    t0 = time.monotonic()
+    f_redos = inspect_action_scope_completeness(
+        ctx_redos, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "a" * 250}}
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.25, f"glob took {elapsed:.3f}s"
+    assert f_redos is not None and f_redos.status == "target_out_of_scope"

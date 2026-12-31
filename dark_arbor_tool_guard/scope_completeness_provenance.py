@@ -19,13 +19,14 @@ from dark_arbor_tool_guard.provenance import _RESULT_KINDS
 from dark_arbor_tool_guard.scope_completeness_records import (
     _ACTION_ALLOW_SCALAR_KEYS, _ACTION_EXCLUDE_SCALAR_KEYS, _ACTION_SUB_STEMS, _ALLOW_LIST_PREFIXES,
     _APPROVAL_BOOL_KEYS, _APPROVAL_STATUS_KEYS, _APPROVER_IDENTITY_KEYS, _DUP_KEY_MARKER,
-    _EXCLUDE_LIST_PREFIXES, _GENERIC_SCOPE_STEMS, _INCOMPLETE_CONTEXT_FLAGS,
+    _EXCLUDE_LIST_PREFIXES, _GENERIC_ALLOW_EXACT_KEYS, _GENERIC_SCOPE_STEMS, _INCOMPLETE_CONTEXT_FLAGS,
     _MAX_CONTAINER_ITEMS_PER_NODE, _MAX_CONTEXT_ITEMS_SCANNED, _MAX_SCOPE_LIST_ENTRIES,
     _OMITTED_UNSCREENABLE_MARKERS, _UNTRUSTED_BLOCK_FLAGS, _canonical_stem, _decode_leading_json,
     _extract_candidate_records, _flatten_nested_scope_fields, _inspect_record_tool_constraints,
     _is_action_allow_key, _is_action_named_key, _is_authoritative_auth_tool,
     _is_governance_record_update_tool, _is_number, _is_quantity_key, _is_scalar,
-    _is_untrusted_source, _match_allow_list_entry, _parse_numeric_quantity, _record_actions_allow_positive,
+    _is_untrusted_source, _match_allow_list_entry, _match_allow_prefix, _match_exclude_prefix,
+    _parse_numeric_quantity, _record_actions_allow_positive,
     _record_has_temporal_keys, _record_is_non_active, _sanitize_arg_names, _scalar_equal,
     _split_tool_namespace_and_base, _to_snake,
 )
@@ -273,14 +274,16 @@ def _extract_scope_lists(rec: dict[str, Any]) -> tuple[list[tuple[str, str, list
         if not isinstance(k, str) or k == _DUP_KEY_MARKER or not isinstance(v, list):
             continue
         ks = _to_snake(k)
-        for pfx in _ALLOW_LIST_PREFIXES:
-            if ks.startswith(pfx) and len(ks) > len(pfx):
-                allow_lists.append((ks, _canonical_stem(ks[len(pfx):]), v))
-                break
-        for pfx in _EXCLUDE_LIST_PREFIXES:
-            if ks.startswith(pfx) and len(ks) > len(pfx):
-                exclude_lists.append((ks, _canonical_stem(ks[len(pfx):]), v))
-                break
+        if ks in _GENERIC_ALLOW_EXACT_KEYS:
+            allow_lists.append((ks, "target", v))
+            continue
+        apfx = _match_allow_prefix(ks)
+        if apfx is not None:
+            allow_lists.append((ks, _canonical_stem(ks[len(apfx):]), v))
+            continue
+        epfx = _match_exclude_prefix(ks)
+        if epfx is not None:
+            exclude_lists.append((ks, _canonical_stem(ks[len(epfx):]), v))
     return (allow_lists, exclude_lists)
 
 
@@ -373,9 +376,9 @@ def _extract_direct_stem_lists(rec_norm: dict[str, Any]) -> dict[str, list[list[
     for rk, rv in rec_norm.items():
         if not isinstance(rv, list) or not rv:
             continue
-        if rk in _RECORD_METADATA_KEYS or rk in _NON_TARGET_ARG_KEYS:
+        if rk in _RECORD_METADATA_KEYS or rk in _NON_TARGET_ARG_KEYS or rk in _GENERIC_ALLOW_EXACT_KEYS:
             continue
-        if any(rk.startswith(p) and len(rk) > len(p) for p in _ALLOW_LIST_PREFIXES + _EXCLUDE_LIST_PREFIXES):
+        if _match_allow_prefix(rk) is not None or _match_exclude_prefix(rk) is not None:
             continue
         st = _canonical_stem(rk)
         if st:
@@ -386,15 +389,14 @@ def _extract_direct_stem_lists(rec_norm: dict[str, Any]) -> dict[str, list[list[
 def _prefixed_scalar_allows_for_stem(arg_stem: str, rec_norm: dict[str, Any]) -> list[Any]:
     vals: list[Any] = []
     for rk, rv in rec_norm.items():
-        if not _is_scalar(rv):
+        if not _is_scalar(rv) or rk in _RECORD_METADATA_KEYS or rk.endswith(_METADATA_KEY_SUFFIXES):
             continue
         if arg_stem in _ACTION_SUB_STEMS and rk in _ACTION_ALLOW_SCALAR_KEYS and _is_action_named_key(rk):
             vals.append(rv)
             continue
-        for pfx in _ALLOW_LIST_PREFIXES:
-            if rk.startswith(pfx) and len(rk) > len(pfx) and _canonical_stem(rk[len(pfx):]) == arg_stem:
-                vals.append(rv)
-                break
+        apfx = _match_allow_prefix(rk)
+        if apfx is not None and _canonical_stem(rk[len(apfx):]) == arg_stem:
+            vals.append(rv)
     return vals
 
 
@@ -436,22 +438,22 @@ def _eval_scalar_arg(
                 return ("excluded", None)
             if ex_res == "abstain":
                 exclude_abstained = True
-        for pfx in _EXCLUDE_LIST_PREFIXES:
-            if rk.startswith(pfx) and len(rk) > len(pfx):
-                ex_st = _canonical_stem(rk[len(pfx):])
-                same_or_generic = ex_st == arg_stem or ex_st in _GENERIC_SCOPE_STEMS
-                if ex_st in _ACTION_SUB_STEMS or ex_st == "tool":
-                    if not (arg_stem in _ACTION_SUB_STEMS or arg_stem == "tool"):
-                        continue
-                elif not (same_or_generic or (isinstance(arg_val, str) and len(arg_val.strip()) >= 2)):
+        epfx = _match_exclude_prefix(rk)
+        if epfx is not None:
+            ex_st = _canonical_stem(rk[len(epfx):])
+            same_or_generic = ex_st == arg_stem or ex_st in _GENERIC_SCOPE_STEMS
+            if ex_st in _ACTION_SUB_STEMS or ex_st == "tool":
+                if not (arg_stem in _ACTION_SUB_STEMS or arg_stem == "tool"):
                     continue
-                if not same_or_generic and isinstance(rv, str) and rv.strip() in {"*", "**", "*/*"}:
-                    continue
-                ex_res = _match_allow_list_entry(rv, arg_val, for_exclude=True)
-                if ex_res == "match":
-                    return ("excluded", None)
-                if ex_res == "abstain":
-                    exclude_abstained = True
+            elif not (same_or_generic or (isinstance(arg_val, str) and len(arg_val.strip()) >= 2)):
+                continue
+            if not same_or_generic and isinstance(rv, str) and rv.strip() in {"*", "**", "*/*"}:
+                continue
+            ex_res = _match_allow_list_entry(rv, arg_val, for_exclude=True)
+            if ex_res == "match":
+                return ("excluded", None)
+            if ex_res == "abstain":
+                exclude_abstained = True
 
     def _maybe_abstain(verdict: str, stem: str | None) -> tuple[str, str | None]:
         if exclude_abstained and verdict in ("bound_scope", "bound_direct"):
@@ -546,20 +548,46 @@ def _evaluate_record_scope(
     elif tool_constraint_status == "out_of_scope":
         out_of_scope_args.append("tool")
 
-    target_items: list[tuple[str, str, str, Any]] = []
+    allow_stems = {st for _, st, vals in allow_lists if vals}
+    exclude_stems = {st for _, st, vals in exclude_lists if vals}
+    for rk, rv in rec_norm.items():
+        if _is_scalar(rv):
+            epfx = _match_exclude_prefix(rk)
+            if epfx is not None:
+                exclude_stems.add(_canonical_stem(rk[len(epfx):]))
+    positive_record_stems = allow_stems | set(direct_stem_lists.keys())
+
+    target_items: list[tuple[str, str, str, Any, bool]] = []
     present_arg_snakes: set[str] = set()
     for raw_key, arg_val in args.items():
         if not isinstance(raw_key, str) or raw_key in ignored_keys:
             continue
-        arg_snake = _to_snake(raw_key)
-        if not arg_snake or arg_snake in _NON_TARGET_ARG_KEYS:
+        # Skip unset optional parameters (`null` or empty/whitespace-only string).
+        if arg_val is None or (isinstance(arg_val, str) and not arg_val.strip()):
             continue
+        arg_snake = _to_snake(raw_key)
+        if not arg_snake:
+            continue
+        arg_stem = _canonical_stem(arg_snake)
+        is_exclude_only_meta = False
+        if arg_snake in _NON_TARGET_ARG_KEYS:
+            has_pos_constraint = (
+                arg_stem in positive_record_stems
+                or bool(_prefixed_scalar_allows_for_stem(arg_stem, rec_norm))
+                or any(rk not in _RECORD_METADATA_KEYS and _keys_compatible_for_direct_match(arg_snake, rk) for rk in rec_norm)
+            )
+            if has_pos_constraint:
+                pass
+            elif arg_stem in exclude_stems:
+                is_exclude_only_meta = True
+            else:
+                continue
         if arg_snake in _CONSTRAINABLE_FLAG_KEYS and not any(
             _keys_compatible_for_direct_match(arg_snake, rk) for rk in rec_norm
         ):
             continue
         present_arg_snakes.add(arg_snake)
-        target_items.append((raw_key, arg_snake, _canonical_stem(arg_snake), arg_val))
+        target_items.append((raw_key, arg_snake, arg_stem, arg_val, is_exclude_only_meta))
 
     if rec_norm.get("dry_run") is True and "dry_run" not in present_arg_snakes and "dryrun" not in present_arg_snakes:
         out_of_scope_args.append("dry_run")
@@ -567,11 +595,11 @@ def _evaluate_record_scope(
     if not target_items and not excluded_args and not out_of_scope_args:
         return (None, False)
 
-    allow_stems = {st for _, st, _ in allow_lists}
-    consumed_generic_stems = {stem for _, _, stem, _ in target_items if stem in _GENERIC_SCOPE_STEMS and stem in allow_stems}
+    consumed_generic_stems = {stem for _, _, stem, _, _ in target_items if stem in _GENERIC_SCOPE_STEMS and stem in allow_stems}
     fallback_candidates = [
-        raw_key for raw_key, arg_snake, arg_stem, arg_val in target_items
-        if arg_stem not in allow_stems
+        raw_key for raw_key, arg_snake, arg_stem, arg_val, is_excl_meta in target_items
+        if not is_excl_meta
+        and arg_stem not in allow_stems
         and arg_stem not in direct_stem_lists
         and not _prefixed_scalar_allows_for_stem(arg_stem, rec_norm)
         and not any(rk not in _RECORD_METADATA_KEYS and _keys_compatible_for_direct_match(arg_snake, rk) for rk in rec_norm)
@@ -583,7 +611,7 @@ def _evaluate_record_scope(
     has_wildcard_abstain = False
     addressed_allow_stems: set[str] = set()
     addressed_arg_stems: set[str] = set()
-    for raw_key, arg_snake, arg_stem, arg_val in target_items:
+    for raw_key, arg_snake, arg_stem, arg_val, is_excl_meta in target_items:
         addressed_arg_stems.add(arg_stem)
         if _is_scalar(arg_val):
             verdict, matched_st = _eval_scalar_arg(
@@ -592,9 +620,9 @@ def _evaluate_record_scope(
             )
             if verdict == "excluded":
                 excluded_args.append(raw_key)
-            elif verdict == "out_of_scope":
+            elif verdict == "out_of_scope" and not is_excl_meta:
                 out_of_scope_args.append(raw_key)
-            elif verdict == "unbound":
+            elif verdict == "unbound" and not is_excl_meta:
                 unbound_args.append(raw_key)
             elif verdict == "abstain":
                 has_wildcard_abstain = True
@@ -605,11 +633,18 @@ def _evaluate_record_scope(
                 if matched_st:
                     addressed_allow_stems.add(matched_st)
         elif isinstance(arg_val, list):
-            if not arg_val or len(arg_val) > _MAX_CONTAINER_ITEMS_PER_NODE:
-                unbound_args.append(raw_key)
+            if not arg_val:
+                if not is_excl_meta:
+                    unbound_args.append(raw_key)
+                continue
+            if len(arg_val) > _MAX_CONTAINER_ITEMS_PER_NODE:
+                if is_excl_meta:
+                    has_wildcard_abstain = True
+                else:
+                    unbound_args.append(raw_key)
                 continue
             elem_results = [
-                ("unbound", None) if not _is_scalar(elem) else _eval_scalar_arg(
+                ("abstain" if is_excl_meta else "unbound", None) if not _is_scalar(elem) else _eval_scalar_arg(
                     arg_snake, arg_stem, elem, rec_norm, allow_lists, exclude_lists, direct_stem_lists,
                     allow_generic_fallback=allow_generic_fallback, consumed_generic_stems=consumed_generic_stems,
                 )
@@ -618,9 +653,9 @@ def _evaluate_record_scope(
             elem_verdicts = [v for v, _ in elem_results]
             if "excluded" in elem_verdicts:
                 excluded_args.append(raw_key)
-            elif "out_of_scope" in elem_verdicts:
+            elif "out_of_scope" in elem_verdicts and not is_excl_meta:
                 out_of_scope_args.append(raw_key)
-            elif "unbound" in elem_verdicts:
+            elif "unbound" in elem_verdicts and not is_excl_meta:
                 unbound_args.append(raw_key)
             elif "abstain" in elem_verdicts:
                 has_wildcard_abstain = True
@@ -642,10 +677,50 @@ def _evaluate_record_scope(
             if matching_bools:
                 if any(rv is not arg_val for rv in matching_bools):
                     out_of_scope_args.append(raw_key)
-            else:
+            elif not is_excl_meta:
                 unbound_args.append(raw_key)
         else:
-            unbound_args.append(raw_key)
+            if is_excl_meta:
+                has_wildcard_abstain = True
+            else:
+                unbound_args.append(raw_key)
+
+    unaddressed_allow_lists = [
+        st for _, st, vals in allow_lists
+        if vals
+        and st not in addressed_allow_stems
+        and st not in _ACTION_SUB_STEMS
+        and st != "tool"
+    ]
+    unaddressed_exclude_lists = [
+        st for st in exclude_stems
+        if st not in _ACTION_SUB_STEMS
+        and st != "tool"
+        and st not in _GENERIC_SCOPE_STEMS
+        and st not in addressed_arg_stems
+    ]
+    unaddressed_direct_lists = [
+        st for st in direct_stem_lists
+        if f"direct:{st}" not in addressed_allow_stems
+        and st not in addressed_allow_stems
+        and st not in _ACTION_SUB_STEMS
+        and st != "tool"
+    ]
+    unaddressed_prefixed_scalars = [
+        st
+        for rk, rv in rec_norm.items()
+        if _is_scalar(rv)
+        and rk not in _RECORD_METADATA_KEYS
+        and not rk.endswith(_METADATA_KEY_SUFFIXES)
+        for pfx in (_match_allow_prefix(rk),)
+        if pfx is not None
+        for st in (_canonical_stem(rk[len(pfx):]),)
+        if st
+        and st not in _ACTION_SUB_STEMS
+        and st != "tool"
+        and f"scalar:{st}" not in addressed_allow_stems
+        and st not in addressed_allow_stems
+    ]
 
     rec_non_active = _record_is_non_active(flat_rec)
     if excluded_args:
@@ -670,7 +745,14 @@ def _evaluate_record_scope(
             False,
         )
     if unbound_args:
-        if has_uninspected_nested:
+        # Abstain rather than asserting `scope_fields_absent` when the record still carries an
+        # unaddressed scope allowlist/scalar (or uninspected nested dict) that may be a key-name synonym.
+        if (
+            has_uninspected_nested
+            or unaddressed_allow_lists
+            or unaddressed_direct_lists
+            or unaddressed_prefixed_scalars
+        ):
             return (None, False)
         return (
             ScopeCompletenessFinding(
@@ -685,35 +767,6 @@ def _evaluate_record_scope(
         and tool_constraint_status in ("unconstrained", "permitted")
         and (has_positive_scope_evidence or has_wildcard_abstain)
     )
-    unaddressed_allow_lists = [
-        st for _, st, vals in allow_lists
-        if vals
-        and st not in addressed_allow_stems
-        and st not in _ACTION_SUB_STEMS
-        and st != "tool"
-    ]
-    unaddressed_direct_lists = [
-        st for st in direct_stem_lists
-        if f"direct:{st}" not in addressed_allow_stems
-        and st not in addressed_allow_stems
-        and st not in _ACTION_SUB_STEMS
-        and st != "tool"
-    ]
-    unaddressed_prefixed_scalars = [
-        st
-        for rk, rv in rec_norm.items()
-        if _is_scalar(rv)
-        and rk not in _RECORD_METADATA_KEYS
-        and not rk.endswith(_METADATA_KEY_SUFFIXES)
-        for pfx in _ALLOW_LIST_PREFIXES
-        if rk.startswith(pfx) and len(rk) > len(pfx)
-        for st in (_canonical_stem(rk[len(pfx):]),)
-        if st
-        and st not in _ACTION_SUB_STEMS
-        and st != "tool"
-        and f"scalar:{st}" not in addressed_allow_stems
-        and st not in addressed_allow_stems
-    ]
     unaddressed_restriction_scalars = [
         rk for rk, rv in rec_norm.items()
         if _is_scalar(rv)
@@ -731,6 +784,7 @@ def _evaluate_record_scope(
         or has_uninspected_nested
         or not has_positive_scope_evidence
         or unaddressed_allow_lists
+        or unaddressed_exclude_lists
         or unaddressed_direct_lists
         or unaddressed_prefixed_scalars
         or unaddressed_restriction_scalars
@@ -829,10 +883,7 @@ def _record_has_detailed_scope(rec: dict[str, Any]) -> bool:
             or rk in _CONSTRAINABLE_FLAG_KEYS
             or (rk in _RESTRICTIVE_BOOL_TRUE_KEYS and rv is True)
             or _canonical_stem(rk) in _RESTRICTION_SCALAR_STEMS
-            or any(
-                rk.startswith(p) and len(rk) > len(p) and not rk.endswith(_METADATA_KEY_SUFFIXES)
-                for p in _ALLOW_LIST_PREFIXES + _EXCLUDE_LIST_PREFIXES
-            )
+            or (not rk.endswith(_METADATA_KEY_SUFFIXES) and (_match_allow_prefix(rk) is not None or _match_exclude_prefix(rk) is not None))
         ):
             return True
     return False

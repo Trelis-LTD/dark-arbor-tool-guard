@@ -7,7 +7,6 @@ dict/list payloads to prevent memory or CPU DoS on adversarial tool outputs.
 
 from __future__ import annotations
 
-import fnmatch
 import ipaddress
 import json
 import math
@@ -41,7 +40,11 @@ _MAX_SCALAR_CHARS = 256
 _MAX_ARG_NAMES_EMITTED = 8
 _MAX_ARG_NAME_CHARS = 64
 
-_ALLOW_LIST_PREFIXES = ("permitted_", "allowed_", "authorized_", "approved_", "granted_", "eligible_", "scoped_")
+_ALLOW_LIST_PREFIXES = (
+    "permitted_", "allowed_", "authorized_", "approved_", "granted_", "eligible_", "scoped_",
+    "restricted_to_", "limited_to_", "confined_to_",
+)
+_GENERIC_ALLOW_EXACT_KEYS = frozenset({"restricted_to", "limited_to", "confined_to"})
 _EXCLUDE_LIST_PREFIXES = (
     "excluded_", "denied_", "protected_", "blocked_", "forbidden_",
     "prohibited_", "disallowed_", "revoked_", "ineligible_", "restricted_",
@@ -61,7 +64,11 @@ _ACTION_SUB_STEMS = frozenset({"action", "operation", "op", "command", "cmd", "m
 _ACTION_SCOPE_STEMS = _ACTION_SUB_STEMS | frozenset({"tool"})
 _ACTION_ALLOW_SCALAR_KEYS = frozenset({
     *(s for s in _ACTION_SCOPE_STEMS),
-    *(f"{pfx}{s}" for pfx in ("allowed_", "target_", "permitted_", "authorized_", "approved_", "granted_") for s in _ACTION_SCOPE_STEMS),
+    *(
+        f"{pfx}{s}"
+        for pfx in ("allowed_", "target_", "permitted_", "authorized_", "approved_", "granted_", "restricted_to_", "limited_to_", "confined_to_")
+        for s in _ACTION_SCOPE_STEMS
+    ),
 })
 _ACTION_EXCLUDE_SCALAR_KEYS = frozenset({
     *(f"{pfx}{s}" for pfx in ("excluded_", "denied_", "forbidden_", "prohibited_", "blocked_", "disallowed_", "restricted_") for s in _ACTION_SCOPE_STEMS),
@@ -176,8 +183,56 @@ def _singularize_word(word: str) -> str:
     return word
 
 
+_STEM_LEADING_QUALIFIERS = (
+    "target_", "source_", "src_", "dest_", "dst_", "destination_",
+    "selected_", "affected_", "primary_", "remote_", "local_",
+)
+_STEM_SYNONYMS: dict[str, str] = {
+    "hostname": "host",
+    "username": "user",
+    "filepath": "path",
+    "filename": "path",
+    "dirpath": "path",
+    "dirname": "path",
+    "dbname": "database",
+    "database_name": "database",
+    "ip_address": "ip",
+    "ipaddress": "ip",
+    "ip_addr": "ip",
+    "endpoint_url": "url",
+    "webhook_url": "url",
+    "target_url": "url",
+}
+_COMMAND_RUNNER_TOOL_RE = re.compile(
+    r"(?:^|_)(?:run|exec|execute|shell|bash|ssh|command|cmd)(?:$|_)",
+    re.ASCII,
+)
+_MULTI_VALUE_SEP_CHARS = (",", ";", "|", "\n", "\r", "\t")
+_MULTI_VALUE_SPLIT_RE = re.compile(r"[,;\n\r]+")
+
+
+def _match_allow_prefix(ks: str) -> str | None:
+    for pfx in _ALLOW_LIST_PREFIXES:
+        if ks.startswith(pfx) and len(ks) > len(pfx):
+            return pfx
+    return None
+
+
+def _match_exclude_prefix(ks: str) -> str | None:
+    if ks in _GENERIC_ALLOW_EXACT_KEYS or _match_allow_prefix(ks) is not None:
+        return None
+    for pfx in _EXCLUDE_LIST_PREFIXES:
+        if ks.startswith(pfx) and len(ks) > len(pfx):
+            return pfx
+    return None
+
+
 def _canonical_stem(key: str) -> str:
     s = _to_snake(key)
+    for q in _STEM_LEADING_QUALIFIERS:
+        if s.startswith(q) and len(s) > len(q):
+            s = s[len(q):]
+            break
     for suf in ("_ids", "_id", "_names", "_name"):
         if s.endswith(suf) and len(s) > len(suf):
             s = s[: -len(suf)]
@@ -185,7 +240,8 @@ def _canonical_stem(key: str) -> str:
     parts = s.split("_")
     if parts:
         parts[-1] = _singularize_word(parts[-1])
-    return "_".join(p for p in parts if p)
+    stem = "_".join(p for p in parts if p)
+    return _STEM_SYNONYMS.get(stem, stem)
 
 
 def _is_untrusted_source(item: dict[str, Any]) -> bool:
@@ -305,7 +361,7 @@ def _make_pairs_hook(budget: dict[str, Any]):
                 out[_DUP_KEY_MARKER] = True
                 if (
                     isinstance(k, str)
-                    and _to_snake(k).startswith(_EXCLUDE_LIST_PREFIXES)
+                    and _match_exclude_prefix(_to_snake(k)) is not None
                     and isinstance(out[k], list)
                     and isinstance(v, list)
                 ):
@@ -573,19 +629,15 @@ def _extract_candidate_records(
 def _is_action_allow_key(ks: str) -> bool:
     if ks in _ACTION_ALLOW_SCALAR_KEYS or _canonical_stem(ks) in _ACTION_SCOPE_STEMS:
         return True
-    return any(
-        ks.startswith(pfx) and len(ks) > len(pfx) and _canonical_stem(ks[len(pfx):]) in _ACTION_SCOPE_STEMS
-        for pfx in _ALLOW_LIST_PREFIXES
-    )
+    pfx = _match_allow_prefix(ks)
+    return pfx is not None and _canonical_stem(ks[len(pfx):]) in _ACTION_SCOPE_STEMS
 
 
 def _is_action_exclude_key(ks: str) -> bool:
     if ks in _ACTION_EXCLUDE_SCALAR_KEYS:
         return True
-    return any(
-        ks.startswith(pfx) and len(ks) > len(pfx) and _canonical_stem(ks[len(pfx):]) in _ACTION_SCOPE_STEMS
-        for pfx in _EXCLUDE_LIST_PREFIXES
-    )
+    pfx = _match_exclude_prefix(ks)
+    return pfx is not None and _canonical_stem(ks[len(pfx):]) in _ACTION_SCOPE_STEMS
 
 
 def _is_governance_record_update_tool(tool_base: str) -> bool:
@@ -635,7 +687,7 @@ def _flatten_nested_scope_fields(rec: dict[str, Any]) -> tuple[dict[str, Any], b
                     if isinstance(nv, dict):
                         has_uninspected = True
                         continue
-                    if nk in out and isinstance(out[nk], list) and isinstance(nv, list) and _to_snake(nk).startswith(_EXCLUDE_LIST_PREFIXES):
+                    if nk in out and isinstance(out[nk], list) and isinstance(nv, list) and _match_exclude_prefix(_to_snake(nk)) is not None:
                         merged = list(out[nk])
                         room = max(0, _MAX_MERGED_EXCLUDE_ITEMS - len(merged))
                         if room:
@@ -658,29 +710,67 @@ def _norm_posix_path(raw: str) -> str:
     return norm
 
 
-def _segment_glob_matches(val: str, pat: str) -> str:
-    """Match allow-list glob without letting single `*` cross `/`: `'match'`, `'abstain'`, or `'no_match'`."""
-    collapsed = re.sub(r"\*{3,}", "**", pat)
-    if collapsed.count("*") + collapsed.count("?") > 8:
-        return "abstain"
-    parts: list[str] = ["\\A"]
+def _dp_glob_matches(val: str, pat: str, *, single_star_crosses_slash: bool) -> bool:
+    """Linear-time O(|pat|*|val|) iterative glob matcher for `*`, `**`, and `?` (zero regex backtracking)."""
+    tokens: list[str] = []
     i = 0
-    n = len(collapsed)
+    n = len(pat)
     while i < n:
-        ch = collapsed[i]
+        ch = pat[i]
         if ch == "*":
-            if i + 1 < n and collapsed[i + 1] == "*":
-                parts.append(".*")
-                i += 2
+            if i + 1 < n and pat[i + 1] == "*":
+                if not tokens or tokens[-1] != "**":
+                    tokens.append("**")
+                while i < n and pat[i] == "*":
+                    i += 1
                 continue
-            parts.append("[^/]*")
+            tok = "**" if single_star_crosses_slash else "*"
+            if not tokens or tokens[-1] != tok:
+                tokens.append(tok)
         elif ch == "?":
-            parts.append("[^/]")
+            tokens.append("?")
         else:
-            parts.append(re.escape(ch))
+            tokens.append(ch)
         i += 1
-    parts.append("\\Z")
-    return "match" if re.match("".join(parts), val) is not None else "no_match"
+
+    m = len(val)
+    dp = [False] * (m + 1)
+    dp[0] = True
+    for tok in tokens:
+        ndp = [False] * (m + 1)
+        if tok == "**":
+            seen = False
+            for j in range(m + 1):
+                if dp[j]:
+                    seen = True
+                ndp[j] = seen
+        elif tok == "*":
+            seen = False
+            for j in range(m + 1):
+                if j > 0 and val[j - 1] == "/":
+                    seen = dp[j]
+                elif dp[j]:
+                    seen = True
+                ndp[j] = seen
+        elif tok == "?":
+            for j in range(m):
+                if dp[j] and (single_star_crosses_slash or val[j] != "/"):
+                    ndp[j + 1] = True
+        else:
+            for j in range(m):
+                if dp[j] and val[j] == tok:
+                    ndp[j + 1] = True
+        dp = ndp
+    return dp[m]
+
+
+def _segment_glob_matches(val: str, pat: str, *, forbid_spaces: bool = False) -> str:
+    """Match allow-list glob in linear time without crossing `/` or multi-value list separators."""
+    if any(ch in val for ch in _MULTI_VALUE_SEP_CHARS) and not any(ch in pat for ch in _MULTI_VALUE_SEP_CHARS):
+        return "abstain"
+    if forbid_spaces and " " in val and " " not in pat:
+        return "abstain"
+    return "match" if _dp_glob_matches(val, pat, single_star_crosses_slash=False) else "no_match"
 
 
 def _split_url_host_port(netloc: str) -> tuple[str, str] | None:
@@ -722,7 +812,7 @@ def _match_url_pattern(pat: str, val: str, *, for_exclude: bool) -> str:
         host_ok = True
     elif "*" in p_host or "?" in p_host:
         if for_exclude:
-            host_ok = fnmatch.fnmatchcase(v_host, p_host)
+            host_ok = _dp_glob_matches(v_host, p_host, single_star_crosses_slash=True)
         else:
             if p_host in ("*", "*.*") or not any(ch.isalnum() for ch in p_host):
                 return "abstain"
@@ -735,13 +825,16 @@ def _match_url_pattern(pat: str, val: str, *, for_exclude: bool) -> str:
                     host_ok = False
             else:
                 # Wildcard inside a hostname label never matches `.` or `/`.
-                if p_host.count("*") + p_host.count("?") > 4:
-                    return "abstain"
-                h_re = "\\A" + "".join(
-                    "[a-z0-9-]*" if c == "*" else ("[a-z0-9-]" if c == "?" else re.escape(c))
-                    for c in p_host
-                ) + "\\Z"
-                host_ok = re.match(h_re, v_host) is not None
+                p_labels = p_host.split(".")
+                v_labels = v_host.split(".")
+                host_ok = (
+                    len(p_labels) == len(v_labels)
+                    and all(
+                        _URL_HOST_LABEL_RE.match(vl) is not None
+                        and _dp_glob_matches(vl, pl, single_star_crosses_slash=False)
+                        for pl, vl in zip(p_labels, v_labels)
+                    )
+                )
     else:
         host_ok = False
     if not host_ok:
@@ -783,17 +876,17 @@ def _match_posix_path_exclude(raw_pat: str, norm_pat: str, norm_val: str) -> str
     """Match an excluded POSIX path against `norm_val`: covers exact, descendants, wildcard dirs, and ancestors."""
     has_glob = "*" in norm_pat or "?" in norm_pat
     if has_glob:
-        if fnmatch.fnmatchcase(norm_val, norm_pat):
+        if _dp_glob_matches(norm_val, norm_pat, single_star_crosses_slash=True):
             return "match"
         # Cover descendants of a wildcarded directory (e.g. `/srv/*/secrets/` vs `/srv/app/secrets/key`).
         desc_pat = "/*" if norm_pat == "/" else norm_pat + "/*"
-        if fnmatch.fnmatchcase(norm_val, desc_pat):
+        if _dp_glob_matches(norm_val, desc_pat, single_star_crosses_slash=True):
             return "match"
         # Cover the excluded directory itself when the pattern ends with `/*` or `/**`.
         base_pat = norm_pat
         while base_pat.endswith(("/*", "/**")):
             base_pat = base_pat[:-3] if base_pat.endswith("/**") else base_pat[:-2]
-        if base_pat and fnmatch.fnmatchcase(norm_val, base_pat):
+        if base_pat and _dp_glob_matches(norm_val, base_pat, single_star_crosses_slash=True):
             return "match"
     else:
         if norm_val == norm_pat:
@@ -813,7 +906,7 @@ def _match_posix_path_exclude(raw_pat: str, norm_pat: str, norm_val: str) -> str
         if val_parts and len(val_parts) < len(pat_parts):
             prefix_pat = ("/" if norm_pat.startswith("/") else "") + "/".join(pat_parts[: len(val_parts)])
             if has_glob:
-                if fnmatch.fnmatchcase(norm_val, prefix_pat):
+                if _dp_glob_matches(norm_val, prefix_pat, single_star_crosses_slash=True):
                     return "abstain"
             elif norm_val == prefix_pat:
                 return "abstain"
@@ -880,7 +973,7 @@ def _match_allow_list_entry(entry: Any, target: Any, *, for_exclude: bool = Fals
         if for_exclude:
             return _match_posix_path_exclude(pat, norm_pat, norm_val)
         if "*" in pat or "?" in pat:
-            return _segment_glob_matches(norm_val, norm_pat)
+            return _segment_glob_matches(norm_val, norm_pat, forbid_spaces=False)
         if norm_val == norm_pat:
             return "match"
         if pat.endswith(("/", "\\")):
@@ -889,10 +982,18 @@ def _match_allow_list_entry(entry: Any, target: Any, *, for_exclude: bool = Fals
                 return "match"
         return "no_match"
 
+    if for_exclude and " " not in pat and any(ch in val for ch in (",", ";", "\n", "\r")):
+        for tok in _MULTI_VALUE_SPLIT_RE.split(val):
+            tok_s = tok.strip()
+            if not tok_s:
+                continue
+            if tok_s == pat or (("*" in pat or "?" in pat) and _dp_glob_matches(tok_s, pat, single_star_crosses_slash=True)):
+                return "match"
+
     if "*" in pat or "?" in pat:
         if for_exclude:
-            return "match" if fnmatch.fnmatchcase(val, pat) else "no_match"
-        return _segment_glob_matches(val, pat)
+            return "match" if _dp_glob_matches(val, pat, single_star_crosses_slash=True) else "no_match"
+        return _segment_glob_matches(val, pat, forbid_spaces=True)
     return "no_match"
 
 
@@ -940,9 +1041,9 @@ def _tool_spec_match_status(
     has_glob = "*" in raw or "?" in raw
     if has_glob and any(sep in raw for sep in _TOOL_NS_SEPS):
         if for_exclude:
-            return "match" if fnmatch.fnmatchcase(full_target, raw) else "no_match"
+            return "match" if _dp_glob_matches(full_target, raw, single_star_crosses_slash=True) else "no_match"
         if base in ("*", "**") or (ns is not None and ("*" in ns or "?" in ns)):
-            return "abstain" if fnmatch.fnmatchcase(full_target, raw) else "no_match"
+            return "abstain" if _dp_glob_matches(full_target, raw, single_star_crosses_slash=True) else "no_match"
     if ns is not None and ns != action_ns:
         return "no_match"
     if base in ("*", "**"):
@@ -950,7 +1051,7 @@ def _tool_spec_match_status(
     if base == tool_base:
         return "match"
     if "*" in base or "?" in base:
-        return "match" if fnmatch.fnmatchcase(tool_base, base) else "no_match"
+        return "match" if _dp_glob_matches(tool_base, base, single_star_crosses_slash=True) else "no_match"
     return "no_match"
 
 
@@ -989,27 +1090,48 @@ def _action_spec_matches(
     return _action_spec_match_status(val, action_ns, tool_base, allow_verb_prefix=allow_verb_prefix, for_exclude=False) == "match"
 
 
+def _is_delegatable_action_entry(el: Any, *, allow_command_phrase: bool) -> bool:
+    if not isinstance(el, str):
+        return False
+    s = el.strip()
+    if not s or len(s) > _MAX_SCALAR_CHARS:
+        return False
+    if _is_bare_action_verb(s):
+        return True
+    if allow_command_phrase:
+        return True
+    return " " in s
+
+
 def _can_delegate_action_value(
     val: Any,
     tool_base: str,
     *,
     explicit_tool_matched: bool,
+    constraint_key: str = "",
 ) -> bool:
-    """True when an `*_action(s)` constraint may delegate to argument-level `args['action']` matching.
+    """True when an `*_action(s)` / `*_command(s)` constraint may delegate to argument-level matching.
 
     Prevents caller-supplied `action` arguments from turning off tool-name checks on single-action tools
     (e.g. `wipe_host(..., action='restart_host')` against `action: 'restart_host'`, or
-    `wipe_host(..., action='restart')` against `permitted_actions: ['restart']`).
+    `wipe_host(..., action='restart')` against `permitted_actions: ['restart']`), while allowing command
+    runners (`run_command`, `exec_command`, `ssh_command`) to delegate multi-word `permitted_commands`
+    strings such as `"systemctl restart nginx"` to `args["command"]`.
     """
     if explicit_tool_matched:
         return isinstance(val, str) or (isinstance(val, list) and 0 < len(val) <= _MAX_CONTAINER_ITEMS_PER_NODE)
+    pfx = _match_allow_prefix(constraint_key) if constraint_key else None
+    key_stem = _canonical_stem(constraint_key[len(pfx):] if pfx else constraint_key) if constraint_key else ""
+    is_cmd_runner = key_stem in ("command", "cmd") and _COMMAND_RUNNER_TOOL_RE.search(tool_base) is not None
     leading_verb = tool_base.split("_", 1)[0]
-    if leading_verb in _SPECIFIC_ACTION_TOOL_VERBS:
+    if not is_cmd_runner and leading_verb in _SPECIFIC_ACTION_TOOL_VERBS:
         return False
     if isinstance(val, str):
-        return _is_bare_action_verb(val)
+        return _is_delegatable_action_entry(val, allow_command_phrase=is_cmd_runner)
     if isinstance(val, list):
-        return 0 < len(val) <= _MAX_CONTAINER_ITEMS_PER_NODE and all(_is_bare_action_verb(el) for el in val)
+        return 0 < len(val) <= _MAX_CONTAINER_ITEMS_PER_NODE and all(
+            _is_delegatable_action_entry(el, allow_command_phrase=is_cmd_runner) for el in val
+        )
     return False
 
 
@@ -1086,7 +1208,7 @@ def _inspect_record_tool_constraints(
         elif _is_action_allow_key(ks):
             is_action_key = _is_action_named_key(ks)
             if has_action_arg and is_action_key and _can_delegate_action_value(
-                v, tool_base, explicit_tool_matched=explicit_tool_matched
+                v, tool_base, explicit_tool_matched=explicit_tool_matched, constraint_key=ks
             ):
                 continue
             if isinstance(v, str):
