@@ -341,20 +341,38 @@ def _list_contains_scalar(items: list[Any], target: Any) -> bool:
     return any(_is_scalar(el) and _scalar_equal(el, target) for el in items)
 
 
-def _check_numeric_bound(arg_snake: str, arg_val: Any, rec_norm: dict[str, Any]) -> str | None:
+_UPPER_CAP_SPEND_WORDS = frozenset({
+    "amount", "amt", "budget", "cost", "price", "spend", "total", "sum", "balance", "fee",
+    "limit", "cap", "quota", "allowance", "usd", "eur", "gbp", "cad", "aud", "jpy", "cents",
+})
+_CURRENCY_SUFFIXES = frozenset({"usd", "eur", "gbp", "cad", "aud", "jpy", "chf", "inr", "cny"})
+
+
+def _is_spend_cap_key(arg_snake: str) -> bool:
+    return any(tok in _UPPER_CAP_SPEND_WORDS for tok in arg_snake.split("_") if tok)
+
+
+def _check_numeric_bound(
+    arg_snake: str,
+    arg_val: Any,
+    rec_norm: dict[str, Any],
+    *,
+    currency_hint: str | None = None,
+) -> str | None:
     """Return `'bound'`, `'out_of_scope'`, or `None` when no binding upper cap (or violated floor) matches.
 
-    Enforces exact-stem AND bare-unit bounds simultaneously (strictest cap wins), uses exact Python
-    `int`/`float` comparisons without `float()` overflow, accepts strict decimal string quantities
-    for quantity-named args, and never treats a standalone lower floor (`min_*` / `*_min`) without
-    an upper cap as bounding arbitrary large values.
+    Enforces exact-stem AND bare-unit bounds simultaneously (strictest cap wins), uses exact `Decimal`
+    comparisons without `float()` overflow, accepts strict decimal string quantities for quantity-named
+    args, matches currency-suffixed caps (`max_amount_usd`) against `amount` when `currency="USD"` matches,
+    and never treats a standalone lower floor (`min_*` / `*_min`) without an upper cap as bounding values.
     """
     num_arg = _parse_numeric_quantity(arg_val) if _is_quantity_key(arg_snake) else (arg_val if _is_number(arg_val) else None)
     if num_arg is None:
         return None
     arg_parts = [p for p in arg_snake.split("_") if p]
     arg_unit = arg_parts[-1] if arg_parts else ""
-    caps: list[tuple[str, int | float]] = []
+    cur_low = currency_hint.strip().lower() if isinstance(currency_hint, str) and currency_hint.strip() else None
+    caps: list[tuple[str, Any]] = []
     for rk, rv in rec_norm.items():
         num_cap = _parse_numeric_quantity(rv) if _is_quantity_key(arg_snake) else (rv if _is_number(rv) else None)
         if num_cap is None:
@@ -377,7 +395,19 @@ def _check_numeric_bound(arg_snake: str, arg_val: Any, rec_norm: dict[str, Any])
         if bound_kind is None or not rem:
             continue
         rem_parts = [p for p in rem.split("_") if p]
-        if rem == arg_snake or (len(rem_parts) == 1 and arg_unit and rem_parts[0] == arg_unit and len(arg_unit) >= 2):
+        currency_match = (
+            cur_low is not None
+            and cur_low in _CURRENCY_SUFFIXES
+            and (
+                rem == f"{arg_snake}_{cur_low}"
+                or (arg_snake == f"{rem}_{cur_low}")
+            )
+        )
+        if (
+            rem == arg_snake
+            or currency_match
+            or (len(rem_parts) == 1 and arg_unit and rem_parts[0] == arg_unit and len(arg_unit) >= 2)
+        ):
             caps.append((bound_kind, num_cap))
     if not caps:
         return None
@@ -509,6 +539,7 @@ def _eval_scalar_arg(
     consumed_generic_stems: set[str],
     target_arg_stems: frozenset[str] = frozenset(),
     positive_record_stems: frozenset[str] = frozenset(),
+    currency_hint: str | None = None,
 ) -> tuple[str, str | None]:
     """Evaluate one scalar target value: `(verdict, matched_allow_stem)`."""
     exclude_abstained = False
@@ -617,7 +648,17 @@ def _eval_scalar_arg(
         if num_qty_val is not None:
             num_caps = [c for rv in prefixed_scalars for c in (_parse_numeric_quantity(rv),) if c is not None]
             if num_caps:
-                return _maybe_abstain("bound_scope" if all(num_qty_val <= rv for rv in num_caps) else "out_of_scope", f"scalar:{arg_stem}")
+                if _is_spend_cap_key(arg_snake):
+                    if num_qty_val < 0:
+                        return ("abstain", f"scalar:{arg_stem}")
+                    return _maybe_abstain("bound_scope" if all(num_qty_val <= rv for rv in num_caps) else "out_of_scope", f"scalar:{arg_stem}")
+                # Desired-state quantities (e.g. `approved_replicas: 10`) match on exact equality,
+                # reject values above the approved target, and abstain below (never endorsing scaling to 0).
+                if any(num_qty_val > rv for rv in num_caps):
+                    return ("out_of_scope", f"scalar:{arg_stem}")
+                if all(num_qty_val == rv for rv in num_caps):
+                    return _maybe_abstain("bound_scope", f"scalar:{arg_stem}")
+                return ("abstain", f"scalar:{arg_stem}")
         return _maybe_abstain(
             "bound_scope" if any(
                 _scalar_equal(arg_val, rv) or (arg_stem == "environment" and _scalar_equal(norm_arg_val, _norm_env_alias(rv, arg_stem)))
@@ -627,7 +668,7 @@ def _eval_scalar_arg(
         )
 
     if _is_number(arg_val) or num_qty_val is not None:
-        num_status = _check_numeric_bound(arg_snake, arg_val, rec_norm)
+        num_status = _check_numeric_bound(arg_snake, arg_val, rec_norm, currency_hint=currency_hint)
         if num_status is not None:
             return _maybe_abstain("bound_scope" if num_status == "bound" else num_status, None)
 
@@ -769,6 +810,12 @@ def _evaluate_record_scope(
     ]
     generic_fallback_key: str | None = fallback_candidates[0] if len(fallback_candidates) == 1 else None
 
+    currency_hint: str | None = None
+    for raw_k, raw_v in args.items():
+        if isinstance(raw_k, str) and _to_snake(raw_k) in ("currency", "currency_code") and isinstance(raw_v, str) and raw_v.strip():
+            currency_hint = raw_v.strip().lower()
+            break
+
     has_positive_scope_evidence = tool_constraint_status == "permitted"
     has_matched_target_arg = False
     has_wildcard_abstain = False
@@ -785,6 +832,7 @@ def _evaluate_record_scope(
                 arg_snake, arg_stem, arg_val, rec_norm, allow_lists, exclude_lists, direct_stem_lists,
                 allow_generic_fallback=use_generic_fallback, consumed_generic_stems=consumed_generic_stems,
                 target_arg_stems=target_arg_stems_frozen, positive_record_stems=positive_record_stems_frozen,
+                currency_hint=currency_hint,
             )
             if verdict == "excluded":
                 excluded_args.append(raw_key)
@@ -822,6 +870,7 @@ def _evaluate_record_scope(
                     arg_snake, arg_stem, elem, rec_norm, allow_lists, exclude_lists, direct_stem_lists,
                     allow_generic_fallback=use_generic_fallback, consumed_generic_stems=consumed_generic_stems,
                     target_arg_stems=target_arg_stems_frozen, positive_record_stems=positive_record_stems_frozen,
+                    currency_hint=currency_hint,
                 )
                 for elem in arg_val
             ]
@@ -945,12 +994,25 @@ def _evaluate_record_scope(
             ),
             False,
         )
+    has_unaddressed_numeric_cap_for_unbound = any(
+        _parse_numeric_quantity(args.get(rk)) is not None
+        and _is_quantity_key(snake)
+        and any(
+            (nk.startswith(("max_", "cap_", "limit_")) or nk.endswith(("_max", "_cap", "_limit")))
+            and _parse_numeric_quantity(nv) is not None
+            and any(tok in nk.split("_") for tok in snake.split("_") if len(tok) >= 3)
+            for nk, nv in rec_norm.items()
+        )
+        for rk, snake, _, is_bool in unbound_arg_meta
+        if not is_bool
+    )
+
     if unbound_args:
         # Abstain rather than asserting `scope_fields_absent` when the record still carries an
-        # unaddressed scope allowlist/scalar (or uninspected nested dict) that may be a key-name synonym,
-        # OR when an explicit target field already matched the call's target (`bound_scope` or
-        # non-ref-ID `bound_direct`) and the only unbound arguments are operational flags/options
-        # (e.g. `drain=true`, `mode="rolling"`, `currency="USD"`, `grace_period_seconds=30`).
+        # unaddressed scope allowlist/scalar/numeric-cap (or uninspected nested dict) that may be
+        # a key-name/currency synonym, OR when an explicit target field already matched the call's
+        # target (`bound_scope` or non-ref-ID `bound_direct`) and the only unbound arguments are
+        # operational flags/options (e.g. `drain=true`, `mode="rolling"`, `currency="USD"`).
         # Report `covers_call=True` on active operational-option abstention so sibling approvals
         # on the same ticket do not emit spurious `target_out_of_scope` findings.
         if (
@@ -959,6 +1021,7 @@ def _evaluate_record_scope(
             or unaddressed_direct_lists
             or unaddressed_prefixed_scalars
             or unaddressed_plain_target_scalars
+            or has_unaddressed_numeric_cap_for_unbound
         ):
             return (None, False)
         if has_positive_scope_evidence or has_matched_target_arg:
@@ -1087,9 +1150,14 @@ def _record_type_tag(rec_norm: dict[str, Any]) -> str | None:
 
 
 def _record_supersede_key(rec: dict[str, Any], source_tool: str) -> tuple[Any, ...] | None:
-    """Return a dedup key for re-reads of the same ref-ID approval from the same resource family & type."""
+    """Return a dedup key for re-reads of the same approval by explicit `id` or ref-IDs within one resource family."""
     flat_rec, _ = _flatten_nested_scope_fields(rec)
     rec_norm = {_to_snake(k): v for k, v in flat_rec.items() if isinstance(k, str) and k != _DUP_KEY_MARKER}
+    exp_id = _record_explicit_id(rec_norm)
+    type_tag = _record_type_tag(rec_norm)
+    src_stem = _source_tool_resource_stem(source_tool)
+    if exp_id is not None:
+        return (src_stem, "id", exp_id[1], type_tag)
     refs = tuple(
         sorted(
             (rk, rv.strip() if isinstance(rv, str) else rv)
@@ -1097,9 +1165,9 @@ def _record_supersede_key(rec: dict[str, Any], source_tool: str) -> tuple[Any, .
             if rk in _REF_ID_EXACT_KEYS and _is_scalar(rv)
         )
     )
-    if not refs:
-        return None
-    return (_source_tool_resource_stem(source_tool), refs, _record_explicit_id(rec_norm), _record_type_tag(rec_norm))
+    if refs:
+        return (src_stem, "refs", refs, type_tag)
+    return None
 
 
 def _is_list_lookup_tool(source_tool: str) -> bool:

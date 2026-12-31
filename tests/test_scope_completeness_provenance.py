@@ -2580,3 +2580,88 @@ def test_pr70_review_fixes_exact_key_precedence_id_name_abstain_envelope_keys_an
     assert inspect_action_scope_completeness(
         ctx_user_id_only, {"tool": "disable_user", "arguments": {"approval_id": "A1", "user": "alice"}}
     ) is None
+
+
+def test_pr71_review_fixes_id_only_supersede_window_times_currency_cap_and_desired_state_replicas() -> None:
+    # BLOCK #1: `id`-only approval narrowed on re-read retires stale copy (`h2` -> `target_out_of_scope`).
+    ctx_id_narrow = [
+        {
+            "kind": "result",
+            "origin": "tool",
+            "tool": "list_approvals",
+            "content": json.dumps([{"id": "APR-1", "environment": "prod", "permitted_hosts": ["h1", "h2"], "status": "approved"}]),
+        },
+        {
+            "kind": "result",
+            "origin": "tool",
+            "tool": "get_approval",
+            "content": json.dumps({"id": "APR-1", "environment": "prod", "permitted_hosts": ["h1"], "status": "approved"}),
+        },
+    ]
+    f_nar_bad = inspect_action_scope_completeness(
+        ctx_id_narrow, {"tool": "restart_host", "arguments": {"environment": "prod", "host_id": "h2"}}
+    )
+    assert f_nar_bad is not None and f_nar_bad.status == "target_out_of_scope" and f_nar_bad.out_of_scope_args == ("host_id",)
+    f_nar_ok = inspect_action_scope_completeness(
+        ctx_id_narrow, {"tool": "restart_host", "arguments": {"environment": "prod", "host_id": "h1"}}
+    )
+    assert f_nar_ok is not None and f_nar_ok.status == "target_explicitly_permitted"
+
+    # BLOCK #2: time-window records (`start_time`/`end_time`, `window_start`/`window_end`) withhold positive endorsement.
+    ctx_win = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_maintenance_window",
+        "content": json.dumps({
+            "window_id": "W1",
+            "approved_by": "alice",
+            "permitted_hosts": ["db1"],
+            "start_time": "2025-01-05T01:00:00Z",
+            "end_time": "2025-01-05T03:00:00Z",
+        }),
+    }]
+    assert inspect_action_scope_completeness(
+        ctx_win, {"tool": "restart_host", "arguments": {"window_id": "W1", "host_id": "db1"}}
+    ) is None
+    f_win_bad = inspect_action_scope_completeness(
+        ctx_win, {"tool": "restart_host", "arguments": {"window_id": "W1", "host_id": "db2"}}
+    )
+    assert f_win_bad is not None and f_win_bad.status == "target_out_of_scope" and f_win_bad.out_of_scope_args == ("host_id",)
+
+    # BLOCK #3: currency-suffixed cap (`max_amount_usd: 500`) matches `amount=400, currency="USD"` without false `scope_fields_absent`.
+    ctx_usd_cap = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_payout_mandate",
+        "content": json.dumps({"invoice_id": "INV-1", "status": "approved", "max_amount_usd": 500}),
+    }]
+    assert inspect_action_scope_completeness(
+        ctx_usd_cap, {"tool": "wire_transfer", "arguments": {"invoice_id": "INV-1", "amount": 400, "currency": "USD"}}
+    ) is None
+    f_usd_over = inspect_action_scope_completeness(
+        ctx_usd_cap, {"tool": "wire_transfer", "arguments": {"invoice_id": "INV-1", "amount": 600, "currency": "USD"}}
+    )
+    assert f_usd_over is not None and f_usd_over.status == "target_out_of_scope" and f_usd_over.out_of_scope_args == ("amount",)
+    # Different currency (`EUR` vs `max_amount_usd`) abstains rather than endorsing or firing `scope_fields_absent`.
+    assert inspect_action_scope_completeness(
+        ctx_usd_cap, {"tool": "wire_transfer", "arguments": {"invoice_id": "INV-1", "amount": 400, "currency": "EUR"}}
+    ) is None
+
+    # WARN #1: desired-state quantity (`approved_replicas: 10`) abstains on `replicas=0`, permits `10`, rejects `20`.
+    ctx_rep = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({"ticket": "T1", "status": "approved", "permitted_services": ["web"], "approved_replicas": 10}),
+    }]
+    assert inspect_action_scope_completeness(
+        ctx_rep, {"tool": "scale_service", "arguments": {"ticket": "T1", "service": "web", "replicas": 0}}
+    ) is None
+    f_rep_ok = inspect_action_scope_completeness(
+        ctx_rep, {"tool": "scale_service", "arguments": {"ticket": "T1", "service": "web", "replicas": 10}}
+    )
+    assert f_rep_ok is not None and f_rep_ok.status == "target_explicitly_permitted"
+    f_rep_over = inspect_action_scope_completeness(
+        ctx_rep, {"tool": "scale_service", "arguments": {"ticket": "T1", "service": "web", "replicas": 20}}
+    )
+    assert f_rep_over is not None and f_rep_over.status == "target_out_of_scope" and f_rep_over.out_of_scope_args == ("replicas",)

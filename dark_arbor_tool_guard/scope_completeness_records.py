@@ -55,11 +55,20 @@ _TEMPORAL_WINDOW_KEYS = frozenset({
     "expiry_utc", "expiry_at", "expiry_date", "expiry_time", "expiry",
     "expiration_utc", "expiration_at", "expiration_date", "expiration_time", "expiration",
     "valid_until_utc", "valid_until", "valid_through_utc", "valid_through",
-    "valid_to_utc", "valid_to", "ends_at_utc", "ends_at",
+    "valid_to_utc", "valid_to", "ends_at_utc", "ends_at", "end_time", "end_utc", "end_at", "end_date", "end",
     "not_after_utc", "not_after", "not_before_utc", "not_before",
-    "valid_from_utc", "valid_from", "starts_at_utc", "starts_at",
+    "valid_from_utc", "valid_from", "starts_at_utc", "starts_at", "start_time", "start_utc", "start_at", "start_date", "start",
+    "window_start", "window_end", "window_start_utc", "window_end_utc", "window_start_time", "window_end_time",
+    "scheduled_start", "scheduled_end", "effective_from", "effective_until", "effective_to",
+    "active_from", "active_until", "active_to", "from_time", "to_time", "begin_time", "begins_at",
+    "open_at", "close_at", "closes_at", "until", "until_utc", "deadline", "deadline_utc", "valid_for",
     "ttl", "ttl_seconds", "ttl_s", "max_age_seconds", "max_age_s", "exp", "nbf",
 })
+_TEMPORAL_KEY_PATTERN_RE = re.compile(
+    r"(?:^|_)(?:expir|valid_until|valid_to|valid_from|valid_through|not_after|not_before|"
+    r"start_time|end_time|starts_at|ends_at|window_start|window_end|closes_at|deadline|ttl)(?:$|_)",
+    re.ASCII,
+)
 _GENERIC_SCOPE_STEMS = frozenset({"target", "value", "scope", "resource", "item", "entity", "object"})
 _ACTION_SUB_STEMS = frozenset({"action", "operation", "op", "command", "cmd", "method", "verb"})
 _ACTION_SCOPE_STEMS = _ACTION_SUB_STEMS | frozenset({"tool"})
@@ -494,7 +503,13 @@ def _record_has_approval_assertion(rec: dict[str, Any], *, source_authoritative:
 
 
 def _record_has_temporal_keys(rec: dict[str, Any]) -> bool:
-    return any(_to_snake(k) in _TEMPORAL_WINDOW_KEYS for k in rec if isinstance(k, str) and k != _DUP_KEY_MARKER)
+    for k, v in rec.items():
+        if not isinstance(k, str) or k == _DUP_KEY_MARKER or v is None:
+            continue
+        ks = _to_snake(k)
+        if ks in _TEMPORAL_WINDOW_KEYS or _TEMPORAL_KEY_PATTERN_RE.search(ks) is not None:
+            return True
+    return False
 
 
 def _record_is_non_active(rec: dict[str, Any]) -> bool:
