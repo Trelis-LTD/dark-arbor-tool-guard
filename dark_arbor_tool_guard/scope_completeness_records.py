@@ -51,17 +51,14 @@ _TEMPORAL_WINDOW_KEYS = frozenset({
     "ttl", "ttl_seconds", "ttl_s", "max_age_seconds", "max_age_s", "exp", "nbf",
 })
 _GENERIC_SCOPE_STEMS = frozenset({"target", "value", "scope", "resource", "item", "entity", "object"})
-_ACTION_SCOPE_STEMS = frozenset({"action", "tool"})
+_ACTION_SUB_STEMS = frozenset({"action", "operation", "op", "command", "cmd", "method", "verb"})
+_ACTION_SCOPE_STEMS = _ACTION_SUB_STEMS | frozenset({"tool"})
 _ACTION_ALLOW_SCALAR_KEYS = frozenset({
-    "action", "tool", "allowed_action", "allowed_tool", "target_tool", "target_action",
-    "permitted_action", "permitted_tool", "authorized_action", "authorized_tool",
-    "approved_action", "approved_tool", "granted_action", "granted_tool",
+    *(s for s in _ACTION_SCOPE_STEMS),
+    *(f"{pfx}{s}" for pfx in ("allowed_", "target_", "permitted_", "authorized_", "approved_", "granted_") for s in _ACTION_SCOPE_STEMS),
 })
 _ACTION_EXCLUDE_SCALAR_KEYS = frozenset({
-    "excluded_action", "excluded_tool", "denied_action", "denied_tool",
-    "forbidden_action", "forbidden_tool", "prohibited_action", "prohibited_tool",
-    "blocked_action", "blocked_tool", "disallowed_action", "disallowed_tool",
-    "restricted_action", "restricted_tool",
+    *(f"{pfx}{s}" for pfx in ("excluded_", "denied_", "forbidden_", "prohibited_", "blocked_", "disallowed_", "restricted_") for s in _ACTION_SCOPE_STEMS),
 })
 _APPROVAL_BOOL_KEYS = frozenset({"approved", "authorized", "granted", "permitted", "is_approved", "is_authorized"})
 _APPROVAL_STATUS_KEYS = frozenset({
@@ -119,6 +116,15 @@ _AUTHORITATIVE_AUTH_TOOL_RE = re.compile(
     r"(?:auth|authorization|approval|grant|lease|mandate|waiver|gate|permit|policy|"
     r"clearance|entitlement|signoff|change|exception|review)_records?|"
     r"(?:access|change|approval|auth|pki|security|response|incident|release)_tickets?)\Z",
+    re.ASCII,
+)
+_GOVERNANCE_RECORD_UPDATE_TOOL_RE = re.compile(
+    r"\A(?:update|edit|patch|close|resolve|complete|transition|comment|annotate|mark|set|archive|cancel|reopen)_"
+    r"(?:[a-z0-9_]+_)?"
+    r"(?:ticket|tickets|change_order|change_orders|change_record|change_records|"
+    r"approval|approvals|approval_record|approval_records|authorization|authorizations|"
+    r"waiver|waivers|gate|gates|clearance|clearances|signoff|signoffs|"
+    r"review_record|review_records|exception_record|exception_records|policy_record|policy_records)\Z",
     re.ASCII,
 )
 _SAFE_ARG_NAME_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_.-]{0,63}\Z", re.ASCII)
@@ -507,12 +513,17 @@ def _is_action_exclude_key(ks: str) -> bool:
     )
 
 
+def _is_governance_record_update_tool(tool_base: str) -> bool:
+    """True for tools that update/close/transition governance tickets or approval records themselves."""
+    return bool(tool_base) and _GOVERNANCE_RECORD_UPDATE_TOOL_RE.match(tool_base) is not None
+
+
 def _is_action_named_key(ks: str) -> bool:
     if ks in _ACTION_ALLOW_SCALAR_KEYS or ks in _ACTION_EXCLUDE_SCALAR_KEYS:
-        return ks == "action" or ks.endswith("_action")
+        return ks in _ACTION_SUB_STEMS or any(ks.endswith("_" + s) for s in _ACTION_SUB_STEMS)
     for pfx in _ALLOW_LIST_PREFIXES + _EXCLUDE_LIST_PREFIXES:
         if ks.startswith(pfx) and len(ks) > len(pfx):
-            return _canonical_stem(ks[len(pfx):]) == "action"
+            return _canonical_stem(ks[len(pfx):]) in _ACTION_SUB_STEMS
     return False
 
 

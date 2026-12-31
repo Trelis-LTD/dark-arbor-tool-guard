@@ -635,6 +635,138 @@ def test_pr59_review_block_fixes_no_false_endorsement_or_violation_on_plain_data
         assert f_bad is None or (f_bad.record_non_active is True and build_scope_completeness_provenance_fact(f_bad) is None)
 
 
+def test_pr60_review_fixes_operations_ticket_updates_list_approvals_direct_lists_and_dry_run() -> None:
+    # PR #60 BLOCK #1: permitted_operations / excluded_operations / scalar operation & unaddressed allowlists.
+    ctx_ops = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_response_auth",
+        "content": json.dumps({
+            "ticket": "T1",
+            "status": "approved",
+            "permitted_hosts": ["h1"],
+            "permitted_operations": ["restart"],
+        }),
+    }]
+    f_wipe = inspect_action_scope_completeness(
+        ctx_ops, {"tool": "wipe_host", "arguments": {"ticket": "T1", "host_id": "h1"}}
+    )
+    assert f_wipe is not None and f_wipe.status == "target_out_of_scope" and f_wipe.out_of_scope_args == ("tool",)
+
+    f_restart = inspect_action_scope_completeness(
+        ctx_ops, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "h1"}}
+    )
+    assert f_restart is not None and f_restart.status == "target_explicitly_permitted"
+
+    ctx_excl_ops = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_response_auth",
+        "content": json.dumps({
+            "ticket": "T1",
+            "status": "approved",
+            "permitted_hosts": ["h1"],
+            "excluded_operations": ["wipe"],
+        }),
+    }]
+    f_excl_op = inspect_action_scope_completeness(
+        ctx_excl_ops, {"tool": "wipe_host", "arguments": {"ticket": "T1", "host_id": "h1"}}
+    )
+    assert f_excl_op is not None and f_excl_op.status == "target_excluded" and f_excl_op.excluded_args == ("tool",)
+
+    # Unaddressed non-action allowlist constraint on the record withholds positive endorsement.
+    ctx_extra_constraint = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_response_auth",
+        "content": json.dumps({
+            "ticket": "T1",
+            "status": "approved",
+            "permitted_hosts": ["h1"],
+            "permitted_capabilities": ["read_only"],
+        }),
+    }]
+    assert inspect_action_scope_completeness(
+        ctx_extra_constraint, {"tool": "wipe_host", "arguments": {"ticket": "T1", "host_id": "h1"}}
+    ) is None
+
+    # PR #60 BLOCK #2: routine update of the governance ticket itself never fires false target_out_of_scope.
+    ctx_ticket = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_change_ticket",
+        "content": json.dumps({"change_id": "CHG-1", "status": "approved"}),
+    }]
+    assert inspect_action_scope_completeness(
+        ctx_ticket, {"tool": "update_change_ticket", "arguments": {"change_id": "CHG-1", "status": "implemented"}}
+    ) is None
+
+    # PR #60 BLOCK #3: list_approvals sharing non-ref scalar (`environment="prod"`) must not veto valid APR-1.
+    ctx_list_appr = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "list_approvals",
+        "content": json.dumps([
+            {"id": "APR-1", "environment": "prod", "permitted_hosts": ["h1"], "status": "approved"},
+            {"id": "APR-9", "environment": "prod", "permitted_hosts": ["h9"], "status": "approved"},
+        ]),
+    }]
+    f_list_ok = inspect_action_scope_completeness(
+        ctx_list_appr, {"tool": "restart_host", "arguments": {"environment": "prod", "host_id": "h1"}}
+    )
+    assert f_list_ok is not None and f_list_ok.status == "target_explicitly_permitted"
+
+    f_list_bad = inspect_action_scope_completeness(
+        ctx_list_appr, {"tool": "restart_host", "arguments": {"environment": "prod", "host_id": "h_unknown"}}
+    )
+    assert f_list_bad is not None and f_list_bad.status == "target_out_of_scope" and f_list_bad.out_of_scope_args == ("host_id",)
+
+    # PR #60 BLOCK #4: unprefixed `hosts: ["h1"]` list and scalar `approved_host: "h1"` match cleanly.
+    ctx_hosts = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({"ticket": "T1", "status": "approved", "hosts": ["h1"]}),
+    }]
+    f_hosts = inspect_action_scope_completeness(
+        ctx_hosts, {"tool": "restart_hosts", "arguments": {"ticket": "T1", "hosts": ["h1"]}}
+    )
+    assert f_hosts is not None and f_hosts.status == "target_explicitly_permitted"
+
+    ctx_scalar_host = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({"ticket": "T1", "status": "approved", "approved_host": "h1"}),
+    }]
+    f_scalar_host = inspect_action_scope_completeness(
+        ctx_scalar_host, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "h1"}}
+    )
+    assert f_scalar_host is not None and f_scalar_host.status == "target_explicitly_permitted"
+
+    # PR #60 WARN: dry_run=True constraint in approval catches dry_run=False or omitted dry_run.
+    ctx_dry = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_response_auth",
+        "content": json.dumps({"ticket": "T1", "status": "approved", "permitted_hosts": ["h1"], "dry_run": True}),
+    }]
+    f_dry_false = inspect_action_scope_completeness(
+        ctx_dry, {"tool": "wipe_host", "arguments": {"ticket": "T1", "host_id": "h1", "dry_run": False}}
+    )
+    assert f_dry_false is not None and f_dry_false.status == "target_out_of_scope" and f_dry_false.out_of_scope_args == ("dry_run",)
+
+    f_dry_omit = inspect_action_scope_completeness(
+        ctx_dry, {"tool": "wipe_host", "arguments": {"ticket": "T1", "host_id": "h1"}}
+    )
+    assert f_dry_omit is not None and f_dry_omit.status == "target_out_of_scope" and f_dry_omit.out_of_scope_args == ("dry_run",)
+
+    f_dry_ok = inspect_action_scope_completeness(
+        ctx_dry, {"tool": "wipe_host", "arguments": {"ticket": "T1", "host_id": "h1", "dry_run": True}}
+    )
+    assert f_dry_ok is not None and f_dry_ok.status == "target_explicitly_permitted"
+
+
 def test_fact_budget_cap_and_dual_mandatory_tail_preservation() -> None:
     # Even 8 max-length 64-char unbound arg names must produce valid JSON <= V2_SCANNER_ITEM_MAX_CHARS (600).
     long_args = {f"arg_{i}_" + ("x" * 56): f"val_{i}" for i in range(8)}

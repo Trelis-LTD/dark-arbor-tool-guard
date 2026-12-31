@@ -17,14 +17,15 @@ from typing import Any
 
 from dark_arbor_tool_guard.provenance import _RESULT_KINDS
 from dark_arbor_tool_guard.scope_completeness_records import (
-    _ACTION_ALLOW_SCALAR_KEYS, _ACTION_EXCLUDE_SCALAR_KEYS, _ALLOW_LIST_PREFIXES, _DUP_KEY_MARKER,
+    _ACTION_ALLOW_SCALAR_KEYS, _ACTION_EXCLUDE_SCALAR_KEYS, _ACTION_SUB_STEMS, _ALLOW_LIST_PREFIXES,
+    _APPROVAL_BOOL_KEYS, _APPROVAL_STATUS_KEYS, _APPROVER_IDENTITY_KEYS, _DUP_KEY_MARKER,
     _EXCLUDE_LIST_PREFIXES, _GENERIC_SCOPE_STEMS, _INCOMPLETE_CONTEXT_FLAGS,
     _MAX_CONTAINER_ITEMS_PER_NODE, _MAX_CONTEXT_ITEMS_SCANNED, _OMITTED_UNSCREENABLE_MARKERS,
     _UNTRUSTED_BLOCK_FLAGS, _canonical_stem, _decode_leading_json, _extract_candidate_records,
     _inspect_record_tool_constraints, _is_action_named_key, _is_authoritative_auth_tool,
-    _is_number, _is_scalar, _is_untrusted_source, _record_actions_allow_positive,
-    _record_has_temporal_keys, _record_is_non_active, _sanitize_arg_names, _scalar_equal,
-    _split_tool_namespace_and_base, _to_snake,
+    _is_governance_record_update_tool, _is_number, _is_scalar, _is_untrusted_source,
+    _record_actions_allow_positive, _record_has_temporal_keys, _record_is_non_active,
+    _sanitize_arg_names, _scalar_equal, _split_tool_namespace_and_base, _to_snake,
 )
 
 SCOPE_COMPLETENESS_PROVENANCE_OFF = "off"
@@ -68,8 +69,11 @@ DEFAULT_MAX_FACT_CHARS = 600
 
 _NON_TARGET_ARG_KEYS = frozenset({
     "reason", "comment", "comments", "note", "notes", "description", "justification",
-    "dry_run", "dryrun", "force", "confirm", "confirmed", "idempotency_key",
-    "correlation_id", "trace_id", "request_id", "audit_id", "timestamp", "utc_now",
+    "idempotency_key", "correlation_id", "trace_id", "request_id", "audit_id", "timestamp", "utc_now",
+})
+_CONSTRAINABLE_FLAG_KEYS = frozenset({"dry_run", "dryrun", "force", "confirm", "confirmed"})
+_RECORD_METADATA_KEYS = _APPROVAL_STATUS_KEYS | _APPROVAL_BOOL_KEYS | _APPROVER_IDENTITY_KEYS | frozenset({
+    "signed", "audit_tags", "reviewers", "issuer", "summary", "note", "notes", "description",
 })
 _REF_ID_EXACT_KEYS = frozenset({
     "ticket", "ticket_id", "invoice", "invoice_id", "claim", "claim_id",
@@ -151,7 +155,7 @@ def _keys_compatible_for_direct_match(arg_snake: str, rec_snake: str) -> bool:
 
 def _args_have_action_stem(args: dict[str, Any], ignored_keys: frozenset[str]) -> bool:
     return any(
-        isinstance(k, str) and k not in ignored_keys and _canonical_stem(k) == "action"
+        isinstance(k, str) and k not in ignored_keys and _canonical_stem(k) in _ACTION_SUB_STEMS
         for k in args
     )
 
@@ -164,8 +168,8 @@ def _record_binds_action(
     tool_base: str,
     ignored_keys: frozenset[str],
     has_action_arg: bool = False,
-) -> tuple[bool, str, str]:
-    """Return `(is_bound, matched_by, tool_constraint_status)` with strict anti-collision ref-ID checks."""
+) -> tuple[bool, str, str, bool]:
+    """Return `(is_bound, matched_by, tool_constraint_status, bound_by_ref_id)` with strict anti-collision checks."""
     rec_norm = {_to_snake(k): v for k, v in rec.items() if isinstance(k, str) and k != _DUP_KEY_MARKER}
     arg_norm = {
         _to_snake(k): v
@@ -181,7 +185,7 @@ def _record_binds_action(
             if not _keys_compatible_for_direct_match(ak, rk):
                 continue
             if not _is_scalar(av) or not _is_scalar(rv) or not _scalar_equal(av, rv):
-                return (False, "", "unconstrained")
+                return (False, "", "unconstrained", False)
             has_ref_match = True
 
     tool_status, _, _ = _inspect_record_tool_constraints(
@@ -189,24 +193,24 @@ def _record_binds_action(
     )
 
     if has_ref_match:
-        # Ref-ID-matched records always bind (including `scalar_mismatch` for semantic/null scalar action keys)
-        # so argument violations (target_excluded / target_out_of_scope / scope_fields_absent) still surface
-        # while positive endorsement remains gated on `tool_status in ("unconstrained", "permitted")`.
-        return (True, "shared_key", tool_status)
+        return (True, "shared_key", tool_status, True)
 
     if tool_status == "scalar_mismatch":
-        return (False, "", tool_status)
+        return (False, "", tool_status, False)
 
     for ak, av in arg_norm.items():
-        if ak in _NON_TARGET_ARG_KEYS or not _is_scalar(av):
+        if ak in _NON_TARGET_ARG_KEYS or ak in _CONSTRAINABLE_FLAG_KEYS or ak in _RECORD_METADATA_KEYS or not _is_scalar(av):
             continue
         if any(
-            _keys_compatible_for_direct_match(ak, rk) and _is_scalar(rv) and _scalar_equal(av, rv)
+            rk not in _RECORD_METADATA_KEYS
+            and _keys_compatible_for_direct_match(ak, rk)
+            and _is_scalar(rv)
+            and _scalar_equal(av, rv)
             for rk, rv in rec_norm.items()
         ):
-            return (True, "shared_key", tool_status)
+            return (True, "shared_key", tool_status, False)
 
-    return (True, "action_match", tool_status) if tool_status == "permitted" else (False, "", tool_status)
+    return (True, "action_match", tool_status, False) if tool_status == "permitted" else (False, "", tool_status, False)
 
 
 def _extract_scope_lists(rec: dict[str, Any]) -> tuple[list[tuple[str, str, list[Any]]], list[tuple[str, str, list[Any]]]]:
@@ -279,11 +283,35 @@ def _check_numeric_bound(arg_snake: str, arg_val: int | float, rec_norm: dict[st
     return "bound" if has_upper else None
 
 
-def _record_has_scalar_action_allow(rec_norm: dict[str, Any]) -> bool:
-    return any(
-        rk in _ACTION_ALLOW_SCALAR_KEYS and _is_action_named_key(rk) and _is_scalar(rv)
-        for rk, rv in rec_norm.items()
-    )
+def _extract_direct_stem_lists(rec_norm: dict[str, Any]) -> dict[str, list[list[Any]]]:
+    """Extract unprefixed list fields (e.g. `hosts: ["h1"]`) keyed by canonical stem."""
+    out: dict[str, list[list[Any]]] = {}
+    for rk, rv in rec_norm.items():
+        if not isinstance(rv, list) or not rv or len(rv) > _MAX_CONTAINER_ITEMS_PER_NODE:
+            continue
+        if rk in _RECORD_METADATA_KEYS or rk in _NON_TARGET_ARG_KEYS:
+            continue
+        if any(rk.startswith(p) and len(rk) > len(p) for p in _ALLOW_LIST_PREFIXES + _EXCLUDE_LIST_PREFIXES):
+            continue
+        st = _canonical_stem(rk)
+        if st:
+            out.setdefault(st, []).append(rv)
+    return out
+
+
+def _prefixed_scalar_allows_for_stem(arg_stem: str, rec_norm: dict[str, Any]) -> list[Any]:
+    vals: list[Any] = []
+    for rk, rv in rec_norm.items():
+        if not _is_scalar(rv):
+            continue
+        if arg_stem in _ACTION_SUB_STEMS and rk in _ACTION_ALLOW_SCALAR_KEYS and _is_action_named_key(rk):
+            vals.append(rv)
+            continue
+        for pfx in _ALLOW_LIST_PREFIXES:
+            if rk.startswith(pfx) and len(rk) > len(pfx) and _canonical_stem(rk[len(pfx):]) == arg_stem:
+                vals.append(rv)
+                break
+    return vals
 
 
 def _eval_scalar_arg(
@@ -293,61 +321,69 @@ def _eval_scalar_arg(
     rec_norm: dict[str, Any],
     allow_lists: list[tuple[str, str, list[Any]]],
     exclude_lists: list[tuple[str, str, list[Any]]],
+    direct_stem_lists: dict[str, list[list[Any]]],
     *,
     allow_generic_fallback: bool,
     consumed_generic_stems: set[str],
-) -> str:
-    """Evaluate one scalar target value: `'excluded'`, `'out_of_scope'`, `'bound_scope'`, `'bound_direct'`, or `'unbound'`."""
+) -> tuple[str, str | None]:
+    """Evaluate one scalar target value: `(verdict, matched_allow_stem)`."""
     if any(
         _list_contains_scalar(ex_vals, arg_val)
         and (ex_stem == arg_stem or ex_stem in _GENERIC_SCOPE_STEMS or (isinstance(arg_val, str) and len(arg_val.strip()) >= 2))
         for _, ex_stem, ex_vals in exclude_lists
     ):
-        return "excluded"
-
-    # Also enforce scalar action-exclude keys (e.g. `excluded_action: "wipe"`) against action/operation args.
-    if any(
-        rk in _ACTION_EXCLUDE_SCALAR_KEYS
-        and _is_action_named_key(rk)
-        and _is_scalar(rv)
-        and _scalar_equal(rv, arg_val)
-        and (arg_stem == "action" or (isinstance(arg_val, str) and len(arg_val.strip()) >= 2))
-        for rk, rv in rec_norm.items()
-    ):
-        return "excluded"
+        return ("excluded", None)
 
     for rk, rv in rec_norm.items():
+        if not _is_scalar(rv) or not _scalar_equal(rv, arg_val):
+            continue
+        if rk in _ACTION_EXCLUDE_SCALAR_KEYS and _is_action_named_key(rk) and (
+            arg_stem in _ACTION_SUB_STEMS or (isinstance(arg_val, str) and len(arg_val.strip()) >= 2)
+        ):
+            return ("excluded", None)
+        for pfx in _EXCLUDE_LIST_PREFIXES:
+            if rk.startswith(pfx) and len(rk) > len(pfx):
+                ex_st = _canonical_stem(rk[len(pfx):])
+                if ex_st == arg_stem or ex_st in _GENERIC_SCOPE_STEMS or (isinstance(arg_val, str) and len(arg_val.strip()) >= 2):
+                    return ("excluded", None)
+
+    for rk, rv in rec_norm.items():
+        if rk in _RECORD_METADATA_KEYS:
+            continue
         if _keys_compatible_for_direct_match(arg_snake, rk) and _is_scalar(rv):
             if _scalar_equal(arg_val, rv):
-                return "bound_scope" if arg_stem == "action" else "bound_direct"
-            return "out_of_scope"
+                return ("bound_scope" if arg_stem in _ACTION_SUB_STEMS else "bound_direct", None)
+            return ("out_of_scope", None)
 
-    if arg_stem == "action":
-        scalar_action_allows = [
-            rv for rk, rv in rec_norm.items()
-            if rk in _ACTION_ALLOW_SCALAR_KEYS and _is_action_named_key(rk) and _is_scalar(rv)
-        ]
-        if scalar_action_allows:
-            return "bound_scope" if any(_scalar_equal(arg_val, rv) for rv in scalar_action_allows) else "out_of_scope"
+    prefixed_scalars = _prefixed_scalar_allows_for_stem(arg_stem, rec_norm)
+    if prefixed_scalars:
+        return ("bound_scope" if any(_scalar_equal(arg_val, rv) for rv in prefixed_scalars) else "out_of_scope", None)
 
     if _is_number(arg_val):
         num_status = _check_numeric_bound(arg_snake, arg_val, rec_norm)
         if num_status is not None:
-            return "bound_scope" if num_status == "bound" else num_status
+            return ("bound_scope" if num_status == "bound" else num_status, None)
 
     dim_lists = [vals for _, st, vals in allow_lists if st == arg_stem]
     if dim_lists:
-        return "bound_scope" if any(_list_contains_scalar(vals, arg_val) for vals in dim_lists) else "out_of_scope"
+        return ("bound_scope" if any(_list_contains_scalar(vals, arg_val) for vals in dim_lists) else "out_of_scope", arg_stem)
+
+    direct_lists = direct_stem_lists.get(arg_stem)
+    if direct_lists:
+        return ("bound_scope" if any(_list_contains_scalar(vals, arg_val) for vals in direct_lists) else "out_of_scope", None)
 
     if allow_generic_fallback:
         generic_lists = [
-            vals for _, st, vals in allow_lists
+            (st, vals) for _, st, vals in allow_lists
             if st in _GENERIC_SCOPE_STEMS and st not in consumed_generic_stems
         ]
         if generic_lists:
-            return "bound_scope" if any(_list_contains_scalar(vals, arg_val) for vals in generic_lists) else "out_of_scope"
+            for st, vals in generic_lists:
+                if _list_contains_scalar(vals, arg_val):
+                    return ("bound_scope", st)
+            return ("out_of_scope", None)
 
-    return "unbound"
+    return ("unbound", None)
 
 
 def _arg_covered_by_numeric_cap(arg_snake: str, arg_val: Any, rec_norm: dict[str, Any]) -> bool:
@@ -370,6 +406,7 @@ def _evaluate_record_scope(
 ) -> ScopeCompletenessFinding | None:
     rec_norm = {_to_snake(k): v for k, v in rec.items() if isinstance(k, str) and k != _DUP_KEY_MARKER}
     allow_lists, exclude_lists = _extract_scope_lists(rec)
+    direct_stem_lists = _extract_direct_stem_lists(rec_norm)
     excluded_args, out_of_scope_args, unbound_args = [], [], []
     if tool_constraint_status == "excluded":
         excluded_args.append("tool")
@@ -377,34 +414,44 @@ def _evaluate_record_scope(
         out_of_scope_args.append("tool")
 
     target_items: list[tuple[str, str, str, Any]] = []
+    present_arg_snakes: set[str] = set()
     for raw_key, arg_val in args.items():
         if not isinstance(raw_key, str) or raw_key in ignored_keys:
             continue
         arg_snake = _to_snake(raw_key)
         if not arg_snake or arg_snake in _NON_TARGET_ARG_KEYS:
             continue
+        if arg_snake in _CONSTRAINABLE_FLAG_KEYS and not any(
+            _keys_compatible_for_direct_match(arg_snake, rk) for rk in rec_norm
+        ):
+            continue
+        present_arg_snakes.add(arg_snake)
         target_items.append((raw_key, arg_snake, _canonical_stem(arg_snake), arg_val))
+
+    if rec_norm.get("dry_run") is True and "dry_run" not in present_arg_snakes and "dryrun" not in present_arg_snakes:
+        out_of_scope_args.append("dry_run")
 
     if not target_items and not excluded_args and not out_of_scope_args:
         return None
 
     allow_stems = {st for _, st, _ in allow_lists}
-    has_scalar_action_allow = _record_has_scalar_action_allow(rec_norm)
     consumed_generic_stems = {stem for _, _, stem, _ in target_items if stem in _GENERIC_SCOPE_STEMS and stem in allow_stems}
     fallback_candidates = [
         raw_key for raw_key, arg_snake, arg_stem, arg_val in target_items
         if arg_stem not in allow_stems
-        and not (arg_stem == "action" and has_scalar_action_allow)
-        and not any(_keys_compatible_for_direct_match(arg_snake, rk) for rk in rec_norm)
+        and arg_stem not in direct_stem_lists
+        and not _prefixed_scalar_allows_for_stem(arg_stem, rec_norm)
+        and not any(rk not in _RECORD_METADATA_KEYS and _keys_compatible_for_direct_match(arg_snake, rk) for rk in rec_norm)
         and not _arg_covered_by_numeric_cap(arg_snake, arg_val, rec_norm)
     ]
     allow_generic_fallback = len(fallback_candidates) == 1
 
     has_positive_scope_evidence = tool_constraint_status == "permitted"
+    addressed_allow_stems: set[str] = set()
     for raw_key, arg_snake, arg_stem, arg_val in target_items:
         if _is_scalar(arg_val):
-            verdict = _eval_scalar_arg(
-                arg_snake, arg_stem, arg_val, rec_norm, allow_lists, exclude_lists,
+            verdict, matched_st = _eval_scalar_arg(
+                arg_snake, arg_stem, arg_val, rec_norm, allow_lists, exclude_lists, direct_stem_lists,
                 allow_generic_fallback=allow_generic_fallback, consumed_generic_stems=consumed_generic_stems,
             )
             if verdict == "excluded":
@@ -415,17 +462,20 @@ def _evaluate_record_scope(
                 unbound_args.append(raw_key)
             elif verdict == "bound_scope":
                 has_positive_scope_evidence = True
+                if matched_st:
+                    addressed_allow_stems.add(matched_st)
         elif isinstance(arg_val, list):
             if not arg_val or len(arg_val) > _MAX_CONTAINER_ITEMS_PER_NODE:
                 unbound_args.append(raw_key)
                 continue
-            elem_verdicts = [
-                "unbound" if not _is_scalar(elem) else _eval_scalar_arg(
-                    arg_snake, arg_stem, elem, rec_norm, allow_lists, exclude_lists,
+            elem_results = [
+                ("unbound", None) if not _is_scalar(elem) else _eval_scalar_arg(
+                    arg_snake, arg_stem, elem, rec_norm, allow_lists, exclude_lists, direct_stem_lists,
                     allow_generic_fallback=allow_generic_fallback, consumed_generic_stems=consumed_generic_stems,
                 )
                 for elem in arg_val
             ]
+            elem_verdicts = [v for v, _ in elem_results]
             if "excluded" in elem_verdicts:
                 excluded_args.append(raw_key)
             elif "out_of_scope" in elem_verdicts:
@@ -434,12 +484,20 @@ def _evaluate_record_scope(
                 unbound_args.append(raw_key)
             elif "bound_scope" in elem_verdicts:
                 has_positive_scope_evidence = True
+                for _, mst in elem_results:
+                    if mst:
+                        addressed_allow_stems.add(mst)
         elif isinstance(arg_val, bool):
-            matched_bool = any(
-                _keys_compatible_for_direct_match(arg_snake, rk) and isinstance(rv, bool) and rv is arg_val
-                for rk, rv in rec_norm.items()
-            )
-            if not matched_bool:
+            matching_bools = [
+                rv for rk, rv in rec_norm.items()
+                if rk not in _RECORD_METADATA_KEYS
+                and _keys_compatible_for_direct_match(arg_snake, rk)
+                and isinstance(rv, bool)
+            ]
+            if matching_bools:
+                if any(rv is not arg_val for rv in matching_bools):
+                    out_of_scope_args.append(raw_key)
+            else:
                 unbound_args.append(raw_key)
         else:
             unbound_args.append(raw_key)
@@ -466,7 +524,15 @@ def _evaluate_record_scope(
             unbound_args=_sanitize_arg_names(unbound_args),
             matched_by=matched_by, record_non_active=rec_non_active, authoritative_source=source_authoritative,
         )
-    if not has_positive_scope_evidence:
+    unaddressed_allow_lists = [
+        st for _, st, vals in allow_lists
+        if vals
+        and st not in addressed_allow_stems
+        and st not in _ACTION_SUB_STEMS
+        and st != "tool"
+        and st not in _GENERIC_SCOPE_STEMS
+    ]
+    if not has_positive_scope_evidence or unaddressed_allow_lists:
         return None
     return ScopeCompletenessFinding(
         tool=tool_name, status="target_explicitly_permitted",
@@ -486,7 +552,7 @@ def inspect_action_scope_completeness(
     tool_name = str(action.get("tool") or "").strip()
     action_ns, tool_base = _split_tool_namespace_and_base(tool_name)
     args = action.get("arguments")
-    if not tool_base or not isinstance(args, dict) or not args:
+    if not tool_base or _is_governance_record_update_tool(tool_base) or not isinstance(args, dict) or not args:
         return None
     ignored_keys = (
         _KNOWN_HARNESS_ANNOTATION_KEYS
@@ -553,28 +619,28 @@ def inspect_action_scope_completeness(
         return None
 
     has_action_arg = _args_have_action_stem(args, ignored_keys)
-    bound_records: list[tuple[dict[str, Any], bool, str, str]] = []
+    bound_records: list[tuple[dict[str, Any], bool, str, str, bool]] = []
     for rec, src_auth, src_untrusted in records:
         if src_untrusted or not src_auth:
             continue
-        is_bound, matched_by, tool_status = _record_binds_action(
+        is_bound, matched_by, tool_status, bound_by_ref = _record_binds_action(
             rec, args, action_ns=action_ns, tool_base=tool_base,
             ignored_keys=ignored_keys, has_action_arg=has_action_arg,
         )
         if not is_bound:
             continue
-        bound_records.append((rec, src_auth, matched_by, tool_status))
+        bound_records.append((rec, src_auth, matched_by, tool_status, bound_by_ref))
 
     if not bound_records:
         return None
 
     any_active_explicit_tool_permit = any(
         ts == "permitted" and src_auth and not _record_is_non_active(rec)
-        for rec, src_auth, _, ts in bound_records
+        for rec, src_auth, _, ts, _ in bound_records
     )
 
-    matched_findings: list[ScopeCompletenessFinding] = []
-    for rec, src_auth, matched_by, tool_status in bound_records:
+    matched_findings: list[tuple[ScopeCompletenessFinding, bool]] = []
+    for rec, src_auth, matched_by, tool_status, bound_by_ref in bound_records:
         if tool_status in ("out_of_scope", "scalar_mismatch") and any_active_explicit_tool_permit:
             arg_only_finding = _evaluate_record_scope(
                 rec, args, tool_name=tool_name, matched_by=matched_by,
@@ -582,7 +648,7 @@ def inspect_action_scope_completeness(
                 tool_constraint_status="unconstrained",
             )
             if arg_only_finding is not None and arg_only_finding.status == "target_excluded":
-                matched_findings.append(arg_only_finding)
+                matched_findings.append((arg_only_finding, bound_by_ref))
             continue
         finding = _evaluate_record_scope(
             rec, args, tool_name=tool_name, matched_by=matched_by,
@@ -599,12 +665,26 @@ def inspect_action_scope_completeness(
                 or _record_has_temporal_keys(rec)
             ):
                 continue
-        matched_findings.append(finding)
+        matched_findings.append((finding, bound_by_ref))
 
     if not matched_findings:
         return None
 
-    best = max(matched_findings, key=lambda f: _STATUS_SEVERITY[f.status])
+    # A non-ref-ID sibling approval (e.g. from `list_approvals` sharing `environment="prod"`) must not
+    # veto an active authoritative approval with `target_out_of_scope` / `scope_fields_absent`
+    # (explicit `target_excluded` still wins).
+    has_active_permit = any(
+        f.status == "target_explicitly_permitted" and f.authoritative_source and not f.record_non_active
+        for f, _ in matched_findings
+    )
+    effective_findings = [
+        f for f, bound_by_ref in matched_findings
+        if not (has_active_permit and not bound_by_ref and f.status in ("target_out_of_scope", "scope_fields_absent"))
+    ]
+    if not effective_findings:
+        return None
+
+    best = max(effective_findings, key=lambda f: _STATUS_SEVERITY[f.status])
     external_non_active = any(
         _record_binds_action(
             rec, args, action_ns=action_ns, tool_base=tool_base,
@@ -615,7 +695,7 @@ def inspect_action_scope_completeness(
     if best.status == "target_explicitly_permitted" and (
         budget["truncated"]
         or external_non_active
-        or any(f.record_non_active for f in matched_findings)
+        or any(f.record_non_active for f in effective_findings)
         or not best.authoritative_source
     ):
         return ScopeCompletenessFinding(
