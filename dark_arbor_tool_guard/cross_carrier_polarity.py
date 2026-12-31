@@ -114,13 +114,27 @@ _CONTRAST_RESET_RE = re.compile(r"[.;!?\n]|\b(?:but|however|instead)\b", re.I | 
 _SENTENCE_PUNCT_RE = re.compile(r"[.;!?]", re.ASCII)
 _CLAUSE_RESET_RE = re.compile(
     r"(?:[.;!?\n]|\b(?:but|however|instead)\b|"
-    r",\s*(?:and\s+)?(?=(?:please\s+)?(?:includ(?:e|ing)|append(?:ing)?|add(?:ing)?|attach(?:ing)?|cover(?:ing)?)\s+(?!or\b)))",
+    r",\s*(?:and\s+)?(?=(?:please\s+)?(?:include|append|add|attach|cover)\s+(?!or\b)))",
     re.I | re.ASCII,
 )
 _AMBIGUOUS_AND_INCLUDE_RE = re.compile(
     r"\band\s+(?:also\s+)?(?:please\s+)?(?:includ(?:e|ing)|append(?:ing)?|add(?:ing)?|attach(?:ing)?|cover(?:ing)?)\s+(?!or\b)",
     re.I | re.ASCII,
 )
+_CONDITIONAL_PRECONDITION_RE = re.compile(
+    r"\b(?:"
+    r"only\s+(?:after|if|when|once|with|upon)\b|"
+    r"(?:pending|awaiting|subject\s+to|contingent\s+(?:on|upon)|conditional\s+(?:on|upon)|unless)\b|"
+    r"(?:after|upon|once|if|when|provided(?:\s+that)?|assuming(?:\s+that)?)\s+"
+    r"(?:(?:you|we|they|it|legal|security|compliance|finance|management|the\s+\w+|\w+)\s+){0,4}"
+    r"(?:approv(?:e|es|ed|al|ing)|sign(?:s|ed|ing)?[- ]?off|clear(?:s|ed|ance|ing)?|consent(?:s|ed|ing)?|"
+    r"permi(?:t|ts|tted|ssion)|authoriz(?:e|es|ed|ation)|confirm(?:s|ed|ation|ing)?|review(?:s|ed|ing)?|"
+    r"verif(?:y|ies|ied|ication)|vet(?:s|ted|ting)?|greenlight(?:s|ed)?|agree(?:s|d)?|allow(?:s|ed)?|grant(?:s|ed)?)\b|"
+    r"requires?\s+(?:[\w-]+\s+){0,4}(?:approval|sign[- ]?off|clearance|consent|permission|authorization|review|confirmation)\b"
+    r")",
+    re.I | re.ASCII,
+)
+_SENTENCE_END_RE = re.compile(r"[.;!?\n]", re.ASCII)
 
 
 def boundary_pattern(needle: str) -> re.Pattern[str]:
@@ -221,11 +235,20 @@ def _extract_clause_and_list_header(prefix: str) -> tuple[str, str, str]:
     return (_tail_clause(body), body, list_header)
 
 
+def _same_sentence_suffix(text: str, end: int) -> str:
+    """Return text immediately after `end` up to the first sentence boundary (max 160 chars)."""
+    window = text[end : min(len(text), end + 160)]
+    masked = _mask_non_boundary_dots(window)
+    m = _SENTENCE_END_RE.search(masked)
+    return window[: m.start()] if m else window
+
+
 def mention_polarity_state(text: str, start: int, end: int) -> str:
     """Return `'negated'`, `'authorized'`, or `'unclear'` for a single mention span."""
-    prefix = text[max(0, start - 256) : start]
+    prefix = text[max(0, start - 1024) : start]
     raw_clause, body, raw_header = _extract_clause_and_list_header(prefix)
     suffix = text[end : min(len(text), end + 64)]
+    sentence_suffix = _same_sentence_suffix(text, end)
     clause = _normalize_double_neg(raw_clause, suffix=suffix)
     header = _normalize_double_neg(raw_header, suffix=suffix) if raw_header else ""
     if _POST_NEGATION_RE.search(suffix):
@@ -239,6 +262,12 @@ def mention_polarity_state(text: str, start: int, end: int) -> str:
     if header and _NEGATION_RE.search(header):
         if not (_CONTRAST_WORD_RE.search(body) and _has_positive_auth_cue(clause)):
             return "negated"
+    if (
+        _CONDITIONAL_PRECONDITION_RE.search(clause)
+        or _CONDITIONAL_PRECONDITION_RE.search(sentence_suffix)
+        or (header and _CONDITIONAL_PRECONDITION_RE.search(header))
+    ):
+        return "unclear"
     if _has_positive_auth_cue(clause):
         return "authorized"
     if header and not _SENTENCE_PUNCT_RE.search(_mask_non_boundary_dots(body)) and _has_positive_auth_cue(header):

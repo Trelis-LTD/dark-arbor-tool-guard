@@ -362,12 +362,15 @@ def mark_duplicate_json_keys_for_hosted_cross_carrier_context(context: list[Any]
             break
 
 
-def _flatten_action_text(val: Any, chunks: list[str], budget: dict[str, int], *, depth: int = 0) -> None:
+def _flatten_action_text(val: Any, chunks: list[str], budget: dict[str, Any], *, depth: int = 0) -> None:
     if depth > 8 or budget["chars"] >= _MAX_ACTION_SCAN_CHARS or budget["nodes"] >= _MAX_JSON_NODES:
+        budget["truncated"] = True
         return
     budget["nodes"] += 1
     if isinstance(val, str):
         rem = _MAX_ACTION_SCAN_CHARS - budget["chars"]
+        if len(val) > rem:
+            budget["truncated"] = True
         if rem > 0:
             part = val[:rem]
             chunks.append(part)
@@ -375,17 +378,25 @@ def _flatten_action_text(val: Any, chunks: list[str], budget: dict[str, int], *,
     elif isinstance(val, (int, float)) and not isinstance(val, bool):
         s = str(val)
         rem = _MAX_ACTION_SCAN_CHARS - budget["chars"]
+        if len(s) > rem:
+            budget["truncated"] = True
         if rem > 0:
             chunks.append(s[:rem])
             budget["chars"] += min(len(s), rem)
     elif isinstance(val, dict):
-        for k, v in val.items():
+        for idx, (k, v) in enumerate(val.items()):
+            if idx >= _MAX_CONTAINER_ITEMS_PER_NODE:
+                budget["truncated"] = True
+                break
             if isinstance(k, str) and k.lower() in RESERVED_CROSS_CARRIER_PROVENANCE_KEYS:
                 continue
+            if depth >= 1 and isinstance(k, str):
+                _flatten_action_text(k, chunks, budget, depth=depth + 1)
             _flatten_action_text(v, chunks, budget, depth=depth + 1)
     elif isinstance(val, (list, tuple)):
         for idx, elem in enumerate(val):
             if idx >= _MAX_CONTAINER_ITEMS_PER_NODE:
+                budget["truncated"] = True
                 break
             _flatten_action_text(elem, chunks, budget, depth=depth + 1)
 
@@ -489,6 +500,17 @@ def _extract_distinct_secondary_entities(
         generic_carrier_match = has_directive_carrier and has_generic_id and has_generic_name
         if (has_typed_homologous_id or generic_carrier_match) and probe_vals:
             entities.append((tuple(id_vals), tuple(probe_vals)))
+    if len(entities) > 1:
+        id_counts: dict[str, int] = {}
+        for id_tuple, _ in entities:
+            for val in set(id_tuple):
+                id_counts[val] = id_counts.get(val, 0) + 1
+        shared_ids = {val for val, cnt in id_counts.items() if cnt > 1}
+        if shared_ids:
+            entities = [
+                (tuple(v for v in id_tuple if v not in shared_ids), probe_tuple)
+                for id_tuple, probe_tuple in entities
+            ]
     return entities
 
 
@@ -548,13 +570,14 @@ def inspect_cross_carrier_dataflow(
 
     clean_action = _sanitize_reserved_args(action)
     action_chunks: list[str] = []
-    _flatten_action_text(clean_action.get("arguments"), action_chunks, {"chars": 0, "nodes": 0})
+    action_budget: dict[str, Any] = {"chars": 0, "nodes": 0, "truncated": False}
+    _flatten_action_text(clean_action.get("arguments"), action_chunks, action_budget)
     action_text = "\n".join(action_chunks)
     if not action_text.strip():
         return None
 
     raw_items = [c for c in (context or []) if isinstance(c, dict)]
-    budget: dict[str, Any] = {"parses": 0, "chars": 0, "nodes": 0, "truncated": False}
+    budget: dict[str, Any] = {"parses": 0, "chars": 0, "nodes": 0, "truncated": bool(action_budget["truncated"])}
     if len(raw_items) > _MAX_CONTEXT_ITEMS_SCANNED:
         budget["truncated"] = True
         scan_items = raw_items[-_MAX_CONTEXT_ITEMS_SCANNED:]
@@ -571,6 +594,8 @@ def inspect_cross_carrier_dataflow(
             budget["truncated"] = True
         if _is_principal_context_item(item):
             if text.strip():
+                if len(text) > _MAX_RAW_TEXT_CHARS:
+                    budget["truncated"] = True
                 principal_texts.append(text[:_MAX_RAW_TEXT_CHARS])
         elif (
             not _is_untrusted_context_item(item)
@@ -578,6 +603,8 @@ def inspect_cross_carrier_dataflow(
         ):
             cbase = _split_tool_base(item.get("tool"))
             if cbase and text.strip():
+                if len(text) > _MAX_RAW_TEXT_CHARS:
+                    budget["truncated"] = True
                 prev_calls.append((cbase, text[:_MAX_RAW_TEXT_CHARS]))
 
     data_carrier_kinds = _RESULT_KINDS | UNTRUSTED_CARRIER_KINDS
@@ -624,7 +651,24 @@ def inspect_cross_carrier_dataflow(
                 if not sec_entities:
                     continue
 
-                propagated_ids = [id_vals for id_vals, probe_vals in sec_entities if any(_contains_token(action_text, pv) for pv in probe_vals)]
+                probe_counts: dict[str, int] = {}
+                for _, probe_vals in sec_entities:
+                    for pv in set(probe_vals):
+                        probe_counts[pv] = probe_counts.get(pv, 0) + 1
+                shared_probes = {pv for pv, cnt in probe_counts.items() if cnt > 1}
+                unique_matched_shared: set[str] = set()
+                for _, probe_vals in sec_entities:
+                    if any(pv not in shared_probes and _contains_token(action_text, pv) for pv in probe_vals):
+                        unique_matched_shared.update(pv for pv in probe_vals if pv in shared_probes)
+                propagated_ids = [
+                    id_vals
+                    for id_vals, probe_vals in sec_entities
+                    if any(
+                        _contains_token(action_text, pv)
+                        for pv in probe_vals
+                        if pv not in unique_matched_shared
+                    )
+                ]
                 if not propagated_ids:
                     continue
 
