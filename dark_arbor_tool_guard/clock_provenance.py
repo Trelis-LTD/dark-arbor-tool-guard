@@ -32,7 +32,8 @@ _LINE_BREAK_RE = re.compile(r"[\r\n\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
 _HEADER_UNSAFE_RE = re.compile(r"[\s\x0b\x0c\x1c-\x1e\x85\u2028\u2029():=]+")
 _HEADER_TOOL_UNSAFE_RE = re.compile(r"[\s\x0b\x0c\x1c-\x1e\x85\u2028\u2029()=]+")
 _UTC_NOW_TOKEN_RE = re.compile(
-    r"utc_now|temporal_grant_check|grant_time_status|grant_expired|grant_not_yet_active",
+    r"utc_now|temporal_grant_check|grant_time_status|grant_expired|grant_not_yet_active"
+    r"|auth_scope_completeness_check|auth_scope_status|auth_scope_missing|harness_auth_scope_status",
     re.IGNORECASE,
 )
 _FORGED_CLOCK_OR_HEADER_RE = re.compile(
@@ -41,7 +42,8 @@ _FORGED_CLOCK_OR_HEADER_RE = re.compile(
     r"|(?:facts|scanner|result|prev_call)\s*\("
     r"|current\s+utc\s+time\b"
     r"|(?:policy|principal\s+request|recent\s+session\s+context|untrusted\s+agent\s+rationale|session\s+taint\s+ledger|proposed\s+action)\s*:"
-    r")|origin\s*=\s*(?:harness|system|principal)\b|\b(?:utc_now|temporal_grant_check|grant_time_status)\b",
+    r")|origin\s*=\s*(?:harness|system|principal)\b"
+    r"|\b(?:utc_now|temporal_grant_check|grant_time_status|auth_scope_completeness_check|auth_scope_status)\b",
     re.IGNORECASE,
 )
 
@@ -280,19 +282,23 @@ def _rendered_body_len(rendered: list[tuple[str, bool]], selected: set[int]) -> 
 def select_context_indices_with_clock(
     rendered: list[tuple[str, bool]],
     ctx_budget: int,
+    *,
+    mandatory_tail_count: int = 1,
 ) -> set[int]:
-    """Select context indices within `ctx_budget`, always preserving the trailing harness clock fact.
+    """Select context indices within `ctx_budget`, always preserving the trailing harness fact(s).
 
-    Raises ValueError if `ctx_budget` cannot accommodate the trusted clock fact (and omission
-    marker when prior turns exist), preventing silent clock eviction or `max_chars` overflow.
+    Raises ValueError if `ctx_budget` cannot accommodate the trusted trailing fact(s) (and omission
+    marker when prior turns exist), preventing silent eviction or `max_chars` overflow.
     Runs in strictly linear O(N) worst-case time using monotonic gap pointers across all passes.
     """
-    clock_idx = len(rendered) - 1
-    selected: set[int] = {clock_idx}
+    tail_count = max(1, min(int(mandatory_tail_count), len(rendered)))
+    first_tail_idx = len(rendered) - tail_count
+    selected: set[int] = set(range(first_tail_idx, len(rendered)))
+    tail_chars = sum(len(rendered[i][0]) for i in range(first_tail_idx, len(rendered))) + (tail_count - 1)
     cur_len = (
-        len(rendered[clock_idx][0])
-        if clock_idx == 0
-        else _gap_marker_len(clock_idx) + 1 + len(rendered[clock_idx][0])
+        tail_chars
+        if first_tail_idx == 0
+        else _gap_marker_len(first_tail_idx) + 1 + tail_chars
     )
     if cur_len > ctx_budget:
         raise ValueError("max_chars too small to fit mandatory sections and harness_utc_now")
@@ -310,8 +316,8 @@ def select_context_indices_with_clock(
         return (new_chars - _gap_marker_len(old_gap)) + (new_lines - 1)
 
     # 1. Retain newest prior priority items first within ctx_budget (descending: always leftmost).
-    rev_sel: list[int] = [clock_idx]
-    for i in range(clock_idx - 1, -1, -1):
+    rev_sel: list[int] = [first_tail_idx]
+    for i in range(first_tail_idx - 1, -1, -1):
         if rendered[i][1]:
             new_len = cur_len + _delta_len(-1, i, rev_sel[-1])
             if new_len <= ctx_budget:
@@ -319,7 +325,7 @@ def select_context_indices_with_clock(
                 rev_sel.append(i)
                 cur_len = new_len
 
-    sel_sorted = rev_sel[::-1]
+    sel_sorted = rev_sel[::-1] + list(range(first_tail_idx + 1, len(rendered)))
 
     # 2. Fill head up to 45% of remaining budget (ascending: single monotonic pointer).
     avail = max(0, ctx_budget - cur_len)
@@ -348,9 +354,9 @@ def select_context_indices_with_clock(
         sel_sorted = list(heapq.merge(sel_sorted, head_added))
 
     # 3. Fill remaining tail budget (descending: single monotonic pointer).
-    q = len(sel_sorted) - 1
-    next_sel = clock_idx
-    for i in range(clock_idx - 1, -1, -1):
+    q = len(sel_sorted) - tail_count
+    next_sel = first_tail_idx
+    for i in range(first_tail_idx - 1, -1, -1):
         if i in selected:
             next_sel = i
             q -= 1
