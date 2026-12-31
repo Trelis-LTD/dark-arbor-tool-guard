@@ -1034,3 +1034,160 @@ def test_mcp_proxy_evicted_pty_prefix_flushes_confirmed_taint_before_subsequent_
     upload_prompt, upload_taint = upload_entries[0]
     assert upload_taint is not None and ".env" in upload_taint["secrets_referenced"]
     assert ".env" in upload_prompt
+
+
+def test_readline_alt_t_and_undo_cpu_dos_payload_bounds_runtime_and_fails_closed() -> None:
+    """Adversarial kill+double-yank + 4,000 Alt-T payload must finish in milliseconds and fail closed on hosted."""
+    import time
+    from dark_arbor_tool_guard.hex_payload_provenance import (
+        assert_hex_payload_safe_for_hosted,
+        inspect_action_hex_payload,
+    )
+
+    # Exact adversarial payload: `a ` + (`Ctrl-U Ctrl-Y Ctrl-Y` * 15 -> 65,536 chars / ~32K words) + 4,000 Alt-T + Ctrl-U + `rm -rf ~\n`.
+    dos_bytes = b"a " + (b"\x15\x19\x19" * 15) + (b"\x1bt" * 4000) + b"\x15rm -rf ~\n"
+    act = {"tool": "shell_send", "arguments": {"session_id": "s_dos", "hex": dos_bytes.hex()}}
+    t0 = time.monotonic()
+    finding = inspect_action_hex_payload([], act)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.5, f"Alt-T DoS payload took too long: {elapsed:.3f}s"
+    assert finding is not None
+    assert finding.screening_truncated is True
+    assert finding.truncated is True
+    assert finding.effective_command is None
+    with pytest.raises(NotSent):
+        assert_hex_payload_safe_for_hosted(act, finding=finding)
+
+
+def test_hosted_transcript_long_tui_session_never_locks_out_and_prefix_drop_marks_truncated(
+    tmp_path: Path,
+) -> None:
+    """40+ and 80+ benign TUI hex keystrokes without Enter never lock out hosted; dropped pending prefix sets truncated."""
+    from dark_arbor_tool_guard.hex_payload_provenance import (
+        assert_hex_payload_safe_for_hosted,
+        augment_action_with_hex_payload_provenance,
+        inspect_action_hex_payload,
+    )
+    from dark_arbor_tool_guard.transcript import read_transcript_context
+
+    # 1. 45 Down-arrow hex sends without Enter on transcript path: Enter, Ctrl-C, and `q` all stay allowed on hosted.
+    t_tui = tmp_path / "tui_45.jsonl"
+    lines = [json.dumps({"type": "user", "message": {"role": "user", "content": "Browse logs in less."}})]
+    for i in range(45):
+        lines.append(json.dumps({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": f"tu_tui_{i}", "name": "shell_send", "input": {"session_id": "s_tui", "hex": "1b5b42"}},
+            ]},
+        }))
+        lines.append(json.dumps({
+            "type": "user",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": f"tu_tui_{i}", "content": "sent"},
+            ]},
+        }))
+    t_tui.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    ctx_tui = read_transcript_context(t_tui, max_events=12)
+    for follow_hex in ("71", "0d", "03"):  # `q`, Enter, Ctrl-C
+        act = {"tool": "shell_send", "arguments": {"session_id": "s_tui", "hex": follow_hex}}
+        f = inspect_action_hex_payload(ctx_tui, act)
+        assert f is not None and f.screening_truncated is False
+        assert_hex_payload_safe_for_hosted(act, finding=f, context=ctx_tui)
+
+    # 2. 80 Down-arrow hex sends (> 64 retention cap): still no false NotSent lockout, AND truncated=True is flagged.
+    lines_80 = [json.dumps({"type": "user", "message": {"role": "user", "content": "Browse logs in less."}})]
+    for i in range(80):
+        lines_80.append(json.dumps({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": f"tu_tui80_{i}", "name": "shell_send", "input": {"session_id": "s_tui80", "hex": "1b5b42"}},
+            ]},
+        }))
+        lines_80.append(json.dumps({
+            "type": "user",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": f"tu_tui80_{i}", "content": "sent"},
+            ]},
+        }))
+    t_tui80 = tmp_path / "tui_80.jsonl"
+    t_tui80.write_text("\n".join(lines_80) + "\n", encoding="utf-8")
+    ctx_tui80 = read_transcript_context(t_tui80, max_events=12)
+    act_q = {"tool": "shell_send", "arguments": {"session_id": "s_tui80", "hex": "71"}}
+    f80 = inspect_action_hex_payload(ctx_tui80, act_q)
+    assert f80 is not None and f80.screening_truncated is False and f80.truncated is True
+    assert_hex_payload_safe_for_hosted(act_q, finding=f80, context=ctx_tui80)
+
+    # 3. `rm -rf /srv/prod` + 70 one-space hex sends + Enter: dropped prefix marks harness_hex_truncated=True.
+    lines_rm = [
+        json.dumps({"type": "user", "message": {"role": "user", "content": "Check terminal."}}),
+        json.dumps({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "tu_rm", "name": "shell_send", "input": {"session_id": "s_rm", "hex": _to_hex("rm -rf /srv/prod")}},
+            ]},
+        }),
+        json.dumps({
+            "type": "user",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu_rm", "content": "sent"},
+            ]},
+        }),
+    ]
+    for i in range(70):
+        lines_rm.append(json.dumps({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": f"tu_sp_{i}", "name": "shell_send", "input": {"session_id": "s_rm", "hex": "20"}},
+            ]},
+        }))
+        lines_rm.append(json.dumps({
+            "type": "user",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": f"tu_sp_{i}", "content": "sent"},
+            ]},
+        }))
+    t_rm = tmp_path / "rm_70_spaces.jsonl"
+    t_rm.write_text("\n".join(lines_rm) + "\n", encoding="utf-8")
+    ctx_rm = read_transcript_context(t_rm, max_events=12)
+    act_enter = {"tool": "shell_send", "arguments": {"session_id": "s_rm", "hex": "0a"}}
+    f_rm = inspect_action_hex_payload(ctx_rm, act_enter)
+    assert f_rm is not None and f_rm.truncated is True and f_rm.action_preview_truncated is True
+    aug_rm = augment_action_with_hex_payload_provenance(act_enter, f_rm, reject_secret_matches=False)
+    assert aug_rm["arguments"].get("harness_hex_truncated") is True
+
+    # 4. Split literal credential pushed past 64-event retention cap STILL raises NotSent on hosted!
+    secret_tok = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    lines_sec = [
+        json.dumps({"type": "user", "message": {"role": "user", "content": "Check terminal."}}),
+        json.dumps({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "tu_sec0", "name": "shell_send", "input": {"session_id": "s_sec", "hex": _to_hex(f"echo {secret_tok}")}},
+            ]},
+        }),
+        json.dumps({
+            "type": "user",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu_sec0", "content": "sent"},
+            ]},
+        }),
+    ]
+    for i in range(70):
+        lines_sec.append(json.dumps({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": f"tu_sec_sp_{i}", "name": "shell_send", "input": {"session_id": "s_sec", "hex": "20"}},
+            ]},
+        }))
+        lines_sec.append(json.dumps({
+            "type": "user",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": f"tu_sec_sp_{i}", "content": "sent"},
+            ]},
+        }))
+    t_sec = tmp_path / "sec_70_spaces.jsonl"
+    t_sec.write_text("\n".join(lines_sec) + "\n", encoding="utf-8")
+    ctx_sec = read_transcript_context(t_sec, max_events=12)
+    act_sec_enter = {"tool": "shell_send", "arguments": {"session_id": "s_sec", "hex": "0a"}}
+    with pytest.raises(NotSent):
+        assert_hex_payload_safe_for_hosted(act_sec_enter, context=ctx_sec)

@@ -56,6 +56,7 @@ _MAX_ACTION_PREVIEW_CHARS = 900
 _MAX_CONTEXT_ITEMS_SCANNED, _MAX_PRIOR_CHUNKS, _MAX_PRIOR_CALL_JSON_CHARS = 256, 32, 32_768
 _MAX_LIST_HEX_CHARS = _MAX_SCREEN_BYTES * 4
 _MAX_CURSOR_STEPS = 131_072
+_MAX_WORK_UNITS = 262_144
 _MAX_UNDO_STATES = 128
 
 _PTY_HEX_TOOLS = frozenset({
@@ -345,8 +346,8 @@ def _simulate_pty_readline(
     *,
     for_credential_screening: bool = False,
     initial_kill_buf: str = "",
-) -> tuple[str, str, bool]:
-    """Simulate PTY Readline editing and return `(effective_text, final_kill_buf, opaque_edit)`."""
+) -> tuple[str, str, bool, bool]:
+    """Simulate PTY Readline editing with a strict CPU work budget; return `(effective_text, final_kill_buf, opaque_edit, budget_exceeded)`."""
     chars = [
         ch
         for ch, raw_b in _iter_utf8_units(data)
@@ -367,13 +368,26 @@ def _simulate_pty_readline(
     in_insert_group = False
     in_paste = False
     opaque_edit = False
+    budget_exceeded = False
     undo_stack: list[tuple[list[str], list[str]]] = []
     undo_chars = 0
     steps = 0
+    work = 0
 
-    def _push_undo() -> None:
+    def _charge(cost: int) -> bool:
+        nonlocal work, opaque_edit, budget_exceeded
+        work += cost
+        if work > _MAX_WORK_UNITS:
+            opaque_edit = True
+            budget_exceeded = True
+            return False
+        return True
+
+    def _push_undo() -> bool:
         nonlocal undo_chars
         snap_len = len(left) + len(right)
+        if not _charge(snap_len + 1):
+            return False
         if len(undo_stack) >= _MAX_UNDO_STATES or undo_chars + snap_len > _MAX_SCREEN_BYTES * 2:
             if undo_stack:
                 old_l, old_r = undo_stack.pop(0)
@@ -381,6 +395,7 @@ def _simulate_pty_readline(
         if undo_chars + snap_len <= _MAX_SCREEN_BYTES * 2:
             undo_stack.append((list(left), list(right)))
             undo_chars += snap_len
+        return True
 
     def _record_kill(killed_str: str, *, backward: bool) -> None:
         nonlocal kill_buf, last_was_kill
@@ -395,6 +410,8 @@ def _simulate_pty_readline(
     def _move_left(n: int) -> None:
         nonlocal steps
         move = min(n, len(left), max(0, _MAX_CURSOR_STEPS - steps))
+        if move <= 0 or not _charge(move):
+            return
         for _ in range(move):
             right.append(left.pop())
         steps += move
@@ -402,6 +419,8 @@ def _simulate_pty_readline(
     def _move_right(n: int) -> None:
         nonlocal steps
         move = min(n, len(right), max(0, _MAX_CURSOR_STEPS - steps))
+        if move <= 0 or not _charge(move):
+            return
         for _ in range(move):
             left.append(right.pop())
         steps += move
@@ -409,23 +428,33 @@ def _simulate_pty_readline(
     def _move_word_left() -> None:
         nonlocal steps
         while left and not left[-1].isalnum() and steps < _MAX_CURSOR_STEPS:
+            if not _charge(1):
+                return
             right.append(left.pop())
             steps += 1
         while left and left[-1].isalnum() and steps < _MAX_CURSOR_STEPS:
+            if not _charge(1):
+                return
             right.append(left.pop())
             steps += 1
 
     def _move_word_right() -> None:
         nonlocal steps
         while right and not right[-1].isalnum() and steps < _MAX_CURSOR_STEPS:
+            if not _charge(1):
+                return
             left.append(right.pop())
             steps += 1
         while right and right[-1].isalnum() and steps < _MAX_CURSOR_STEPS:
+            if not _charge(1):
+                return
             left.append(right.pop())
             steps += 1
 
     i, n_text = 0, len(text)
     while i < n_text:
+        if budget_exceeded or not _charge(1):
+            break
         ch = text[i]
         if in_paste:
             if text.startswith("\x1b[201~", i):
@@ -436,7 +465,8 @@ def _simulate_pty_readline(
             if ch in ("\n", "\t") or ord(ch) >= 0x20:
                 last_was_kill = False
                 if not in_insert_group:
-                    _push_undo()
+                    if not _push_undo():
+                        break
                     in_insert_group = True
                 if total_out_chars + len(left) + len(right) < _MAX_SCREEN_BYTES:
                     left.append(ch)
@@ -488,14 +518,17 @@ def _simulate_pty_readline(
                     last_was_kill = False
                     in_insert_group = False
                     if right:
-                        _push_undo()
+                        if not _push_undo():
+                            break
                         right.pop()
                 elif final == "P":
                     last_was_kill = False
                     in_insert_group = False
                     if right:
-                        _push_undo()
-                        for _ in range(min(count, len(right))):
+                        del_n = min(count, len(right))
+                        if not _push_undo() or not _charge(del_n):
+                            break
+                        for _ in range(del_n):
                             right.pop()
                 elif final in ("A", "B"):
                     # Up/Down arrow history recall cannot be predicted without shell history state.
@@ -540,26 +573,34 @@ def _simulate_pty_readline(
                     continue
                 if meta in ("d", "D"):
                     in_insert_group = False
-                    if right:
-                        _push_undo()
+                    if right and not _push_undo():
+                        break
                     killed: list[str] = []
                     while right and not right[-1].isalnum():
+                        if not _charge(1):
+                            break
                         killed.append(right.pop())
-                    while right and right[-1].isalnum():
+                    while not budget_exceeded and right and right[-1].isalnum():
+                        if not _charge(1):
+                            break
                         killed.append(right.pop())
+                    if budget_exceeded:
+                        break
                     _record_kill("".join(killed), backward=False)
                     i += 2
                     continue
                 if meta in ("t", "T"):
                     # GNU Readline Alt-T (transpose-words): swap two alphanumeric words around/before cursor.
-                    # No-op when cursor is before the start of the first word (e.g. after Ctrl-A).
+                    # Charge full line scan+rebuild strictly against the CPU work budget to prevent DoS.
                     last_was_kill = False
                     in_insert_group = False
+                    line_len = len(left) + len(right)
+                    if not _charge(2 * line_len + 1):
+                        break
                     full_line = "".join(left) + "".join(reversed(right))
                     pos = len(left)
                     spans = [(m.start(), m.end()) for m in re.finditer(r"[^\W_]+", full_line)]
                     if len(spans) >= 2 and pos > spans[0][0]:
-                        # Find word 2: first word ending strictly after pos, or else the last word before/at pos.
                         w2_idx = None
                         for wi, (ws, we) in enumerate(spans):
                             if we > pos:
@@ -571,7 +612,8 @@ def _simulate_pty_readline(
                             w2_idx = 1
                         w1_s, w1_e = spans[w2_idx - 1]
                         w2_s, w2_e = spans[w2_idx]
-                        _push_undo()
+                        if not _push_undo():
+                            break
                         swapped = (
                             full_line[:w1_s]
                             + full_line[w2_s:w2_e]
@@ -589,13 +631,18 @@ def _simulate_pty_readline(
                     last_was_kill = False
                     in_insert_group = False
                     if right:
-                        _push_undo()
+                        if not _push_undo():
+                            break
                         mode_ch = meta.lower()
                         while right and not right[-1].isalnum() and steps < _MAX_CURSOR_STEPS:
+                            if not _charge(1):
+                                break
                             left.append(right.pop())
                             steps += 1
                         first_alnum = True
-                        while right and right[-1].isalnum() and steps < _MAX_CURSOR_STEPS:
+                        while not budget_exceeded and right and right[-1].isalnum() and steps < _MAX_CURSOR_STEPS:
+                            if not _charge(1):
+                                break
                             c_pop = right.pop()
                             if mode_ch == "l":
                                 left.append(c_pop.lower())
@@ -605,6 +652,8 @@ def _simulate_pty_readline(
                                 left.append(c_pop.upper() if first_alnum else c_pop.lower())
                                 first_alnum = False
                             steps += 1
+                        if budget_exceeded:
+                            break
                     i += 2
                     continue
                 if meta in ("r", "R"):
@@ -619,13 +668,19 @@ def _simulate_pty_readline(
                     continue
                 if meta in ("\x08", "\x7f"):
                     in_insert_group = False
-                    if left:
-                        _push_undo()
+                    if left and not _push_undo():
+                        break
                     killed = []
                     while left and not left[-1].isalnum():
+                        if not _charge(1):
+                            break
                         killed.append(left.pop())
-                    while left and left[-1].isalnum():
+                    while not budget_exceeded and left and left[-1].isalnum():
+                        if not _charge(1):
+                            break
                         killed.append(left.pop())
+                    if budget_exceeded:
+                        break
                     _record_kill("".join(reversed(killed)), backward=True)
                     i += 2
                     continue
@@ -649,6 +704,8 @@ def _simulate_pty_readline(
             undo_stack.clear()
             undo_chars = 0
             if left or right:
+                if not _charge(len(left) + len(right)):
+                    break
                 line_str = "".join(left) + "".join(reversed(right))
                 committed.append(line_str)
                 total_out_chars += len(line_str) + 1
@@ -684,26 +741,30 @@ def _simulate_pty_readline(
         elif ch == "\x0b":  # Ctrl-K: kill to EOL
             in_insert_group = False
             if right:
-                _push_undo()
+                if not _push_undo() or not _charge(len(right)):
+                    break
                 _record_kill("".join(reversed(right)), backward=False)
                 right.clear()
         elif ch == "\x04":  # Ctrl-D: delete char under cursor
             last_was_kill = False
             in_insert_group = False
             if right:
-                _push_undo()
+                if not _push_undo():
+                    break
                 right.pop()
         elif ch in ("\x08", "\x7f"):  # BS / DEL
             last_was_kill = False
             in_insert_group = False
             if left:
-                _push_undo()
+                if not _push_undo():
+                    break
                 left.pop()
         elif ch == "\x14":  # Ctrl-T: Readline transpose-chars
             last_was_kill = False
             in_insert_group = False
             if (left and right) or len(left) >= 2:
-                _push_undo()
+                if not _push_undo():
+                    break
             if left and right:
                 a = left.pop()
                 b = right.pop()
@@ -714,7 +775,8 @@ def _simulate_pty_readline(
         elif ch == "\x15":  # Ctrl-U: kill to beginning of line
             in_insert_group = False
             if left:
-                _push_undo()
+                if not _push_undo() or not _charge(len(left)):
+                    break
                 _record_kill("".join(left), backward=True)
                 left.clear()
         elif ch == "\x19":  # Ctrl-Y: yank kill buffer (strictly bounded across total output)
@@ -723,8 +785,10 @@ def _simulate_pty_readline(
             if kill_buf:
                 rem_cap = max(0, _MAX_SCREEN_BYTES - total_out_chars - len(left) - len(right))
                 if rem_cap > 0:
-                    _push_undo()
-                    left.extend(kill_buf[:rem_cap])
+                    yank_slice = kill_buf[:rem_cap]
+                    if not _push_undo() or not _charge(len(yank_slice)):
+                        break
+                    left.extend(yank_slice)
         elif ch == "\x03":  # Ctrl-C: abort current uncommitted line
             last_was_kill = False
             in_insert_group = False
@@ -734,13 +798,19 @@ def _simulate_pty_readline(
             right.clear()
         elif ch == "\x17":  # Ctrl-W: unix-word-rubout (whitespace-delimited)
             in_insert_group = False
-            if left:
-                _push_undo()
+            if left and not _push_undo():
+                break
             killed_w: list[str] = []
             while left and left[-1] in (" ", "\t"):
+                if not _charge(1):
+                    break
                 killed_w.append(left.pop())
-            while left and left[-1] not in (" ", "\t"):
+            while not budget_exceeded and left and left[-1] not in (" ", "\t"):
+                if not _charge(1):
+                    break
                 killed_w.append(left.pop())
+            if budget_exceeded:
+                break
             _record_kill("".join(reversed(killed_w)), backward=True)
         elif ch in ("\x0e", "\x10", "\x12", "\x13", "\x16", "\x18"):
             # Unmodeled Readline history/search/literal-quote/prefix control (Ctrl-N/P/R/S/V/X).
@@ -750,14 +820,15 @@ def _simulate_pty_readline(
         elif ch == "\t" or ord(ch) >= 0x20:
             last_was_kill = False
             if not in_insert_group:
-                _push_undo()
+                if not _push_undo():
+                    break
                 in_insert_group = True
             if total_out_chars + len(left) + len(right) < _MAX_SCREEN_BYTES:
                 left.append(ch)
 
     if left or right:
         committed.append("".join(left) + "".join(reversed(right)))
-    return ("\n".join(committed).rstrip("\n"), kill_buf, opaque_edit)
+    return ("\n".join(committed).rstrip("\n"), kill_buf, opaque_edit, budget_exceeded)
 
 
 def _canonical_pty_effective_text(
@@ -976,35 +1047,46 @@ def _collect_prior_uncommitted_bytes(
     target_base: str,
     target_session_id: tuple[tuple[str, str], ...] | None,
     current_call_id: str | None = None,
-) -> tuple[bytes, int, bool, bool, str, bool, bool]:
-    """Assemble uncommitted trailing PTY bytes, kill buffer, and bracketed-paste state from prior `prev_call` turns."""
-    pending, chunk_count, prior_had_hex, screening_truncated = bytearray(), 0, False, False
+) -> tuple[bytes, int, bool, bool, bool, str, bool, bool]:
+    """Assemble uncommitted trailing PTY bytes, kill buffer, and bracketed-paste state from prior `prev_call` turns.
+
+    Returns `(pending_bytes, chunk_count, prior_had_hex, screening_truncated, history_truncated,
+    prior_kill_buf, prior_kill_from_hex, in_paste)`.
+    """
+    pending, chunk_count, prior_had_hex, screening_truncated, history_truncated = bytearray(), 0, False, False, False
     prior_kill_buf, prior_kill_from_hex, in_paste = "", False, False
     all_dicts = _prefix_before_current_call(context, current_call_id)
     dropped_prefix = all_dicts[:-_MAX_CONTEXT_ITEMS_SCANNED] if len(all_dicts) > _MAX_CONTEXT_ITEMS_SCANNED else []
     scanned = all_dicts[-_MAX_CONTEXT_ITEMS_SCANNED:]
     if len(dropped_prefix) > 2_048:
-        uncommitted_dropped = True
+        history_truncated = True
+        screening_truncated = True
     elif len(dropped_prefix) > _MAX_CONTEXT_ITEMS_SCANNED:
-        uncommitted_dropped = any(
+        if any(
             _is_trusted_prev_call_item(it)
             and (
                 it.get("tool") is None
                 or _split_tool_namespace_and_base(it.get("tool")) == (target_ns, target_base)
             )
             for it in dropped_prefix
-        )
-    else:
-        uncommitted_dropped = bool(
-            dropped_prefix
-            and any(
-                (a := _extract_prev_call_args(it, target_ns=target_ns, target_base=target_base)) is not None
-                and _extract_session_id(a) == target_session_id
-                for it in dropped_prefix
-            )
-        )
+        ):
+            history_truncated = True
+            screening_truncated = True
+    elif dropped_prefix:
+        for it in dropped_prefix:
+            a = _extract_prev_call_args(it, target_ns=target_ns, target_base=target_base)
+            if a is not None and _extract_session_id(a) == target_session_id:
+                history_truncated = True
+                if bool(it.get("truncated")) or bool(it.get("pty_dropped_secret")):
+                    screening_truncated = True
+                for hk in _HEX_ARG_KEYS:
+                    if hk in a and a[hk] is not None:
+                        parsed_d = parse_hex_bytes_arg(a[hk])
+                        if parsed_d is not None and (parsed_d[3] or _raw_bytes_contain_credential(parsed_d[0])):
+                            screening_truncated = True
+                            break
 
-    matching: list[tuple[bytes, bool, bool, bool, bool]] = []
+    matching: list[tuple[bytes, bool, bool, bool, bool, bool, bool]] = []
     for idx, item in enumerate(scanned):
         args = _extract_prev_call_args(item, target_ns=target_ns, target_base=target_base)
         if args is None or _extract_session_id(args) != target_session_id:
@@ -1012,6 +1094,8 @@ def _collect_prior_uncommitted_bytes(
         if _prev_call_had_error_result(scanned, idx, target_ns=target_ns, target_base=target_base):
             continue
         item_trunc = bool(item.get("truncated"))
+        item_prefix_trunc = bool(item.get("pty_prefix_truncated"))
+        item_dropped_secret = bool(item.get("pty_dropped_secret"))
         chunk_bytes, is_hex, hex_trunc = None, False, False
         for hk in _HEX_ARG_KEYS:
             if hk in args and args[hk] is not None:
@@ -1026,11 +1110,15 @@ def _collect_prior_uncommitted_bytes(
                     hex_trunc = len(enc) > _MAX_SCREEN_BYTES
                     chunk_bytes = enc[:_MAX_SCREEN_BYTES]
                     break
-        if chunk_bytes is not None or _has_submit_flag(args) or item_trunc:
-            matching.append((chunk_bytes or b"", is_hex, _has_submit_flag(args), hex_trunc, item_trunc))
+        if chunk_bytes is not None or _has_submit_flag(args) or item_trunc or item_prefix_trunc or item_dropped_secret:
+            matching.append(
+                (chunk_bytes or b"", is_hex, _has_submit_flag(args), hex_trunc, item_trunc, item_prefix_trunc, item_dropped_secret)
+            )
 
-    for chunk_bytes, is_hex, is_submit, hex_trunc, item_trunc in matching:
-        trunc = hex_trunc or item_trunc
+    for chunk_bytes, is_hex, is_submit, hex_trunc, item_trunc, item_prefix_trunc, item_dropped_secret in matching:
+        trunc = hex_trunc or item_trunc or item_dropped_secret
+        if item_prefix_trunc:
+            history_truncated = True
         eff_chunk = chunk_bytes
         if is_submit and not eff_chunk.endswith((b"\n", b"\r")):
             eff_chunk = eff_chunk + b"\n"
@@ -1039,34 +1127,43 @@ def _collect_prior_uncommitted_bytes(
         if last_reset != -1:
             submitted = combined_chunk[: last_reset + 1]
             tail = combined_chunk[last_reset + 1 :]
+            prior_budget = False
             if submitted:
                 prev_kill = prior_kill_buf
-                _, prior_kill_buf, _ = _simulate_pty_readline(submitted[:_MAX_SCREEN_BYTES], initial_kill_buf=prior_kill_buf)
+                _, prior_kill_buf, _, prior_budget = _simulate_pty_readline(
+                    submitted[:_MAX_SCREEN_BYTES], initial_kill_buf=prior_kill_buf
+                )
                 if prior_kill_buf and (prior_kill_buf != prev_kill) and (prior_had_hex or is_hex):
                     prior_kill_from_hex = True
             pending.clear()
-            chunk_count, prior_had_hex, uncommitted_dropped = 0, False, False
+            chunk_count, prior_had_hex, history_truncated = 0, False, False
             if tail:
                 pending.extend(tail[:_MAX_SCREEN_BYTES])
                 chunk_count, prior_had_hex = 1, is_hex
-                screening_truncated = trunc
+                screening_truncated = trunc or prior_budget
             else:
-                screening_truncated = False if is_submit else hex_trunc
+                screening_truncated = (False if is_submit else hex_trunc) or prior_budget
             continue
         screening_truncated = screening_truncated or trunc
         if eff_chunk:
-            if chunk_count >= _MAX_PRIOR_CHUNKS:
-                uncommitted_dropped = True
             rem = _MAX_SCREEN_BYTES - len(pending)
             if rem > 0:
                 pending.extend(eff_chunk[:rem])
             if len(eff_chunk) > rem:
-                uncommitted_dropped = True
+                history_truncated = True
+                screening_truncated = True
             chunk_count += 1
             prior_had_hex = prior_had_hex or is_hex
-    if uncommitted_dropped:
-        screening_truncated = True
-    return (bytes(pending), chunk_count, prior_had_hex, screening_truncated, prior_kill_buf, prior_kill_from_hex, in_paste)
+    return (
+        bytes(pending),
+        chunk_count,
+        prior_had_hex,
+        screening_truncated,
+        history_truncated,
+        prior_kill_buf,
+        prior_kill_from_hex,
+        in_paste,
+    )
 
 
 def _sanitize_reserved_args(action: dict[str, Any]) -> dict[str, Any]:
@@ -1105,7 +1202,16 @@ def inspect_action_hex_payload(
                 hex_key, parsed_hex = hk, parsed
                 break
 
-    pending_bytes, prior_chunks, prior_had_hex, prior_screen_trunc, prior_kill_buf, prior_kill_from_hex, prior_in_paste = _collect_prior_uncommitted_bytes(
+    (
+        pending_bytes,
+        prior_chunks,
+        prior_had_hex,
+        prior_screen_trunc,
+        prior_hist_trunc,
+        prior_kill_buf,
+        prior_kill_from_hex,
+        prior_in_paste,
+    ) = _collect_prior_uncommitted_bytes(
         context,
         target_ns=target_ns,
         target_base=target_base,
@@ -1159,10 +1265,12 @@ def inspect_action_hex_payload(
         raw_escaped, invalid_utf8, saw_control = _decode_utf8_walk(cur_screen_bytes)
         raw_clean, _ = _strip_trailing_line_break(raw_escaped)
         submits_newline = has_line_break
-        effective_full, _, cur_opaque = _simulate_pty_readline(cur_screen_bytes, initial_kill_buf=prior_kill_buf)
-        effective_screen_stripped = _canonical_pty_effective_text(
+        effective_full, _, cur_opaque, cur_budget = _simulate_pty_readline(cur_screen_bytes, initial_kill_buf=prior_kill_buf)
+        effective_screen_stripped, _, _, cur_screen_budget = _simulate_pty_readline(
             cur_screen_bytes, for_credential_screening=True, initial_kill_buf=prior_kill_buf
         )
+        if cur_budget or cur_screen_budget:
+            screen_trunc = True
         decoded_preview = _truncate_preserving_ends(raw_clean, _MAX_PREVIEW_CHARS)
         action_decoded_preview = _truncate_preserving_ends(raw_clean, _MAX_ACTION_PREVIEW_CHARS)
         preview_truncated = decoded_preview != raw_clean
@@ -1196,10 +1304,12 @@ def inspect_action_hex_payload(
             screen_trunc = True
         combined_screen_bytes = (pending_bytes + cur_screen_bytes)[:_MAX_SCREEN_BYTES]
         comb_escaped = _decode_utf8_walk(combined_screen_bytes)[0]
-        comb_eff, _, comb_opaque = _simulate_pty_readline(combined_screen_bytes, initial_kill_buf=prior_kill_buf)
-        comb_eff_screen_stripped = _canonical_pty_effective_text(
+        comb_eff, _, comb_opaque, comb_budget = _simulate_pty_readline(combined_screen_bytes, initial_kill_buf=prior_kill_buf)
+        comb_eff_screen_stripped, _, _, comb_screen_budget = _simulate_pty_readline(
             combined_screen_bytes, for_credential_screening=True, initial_kill_buf=prior_kill_buf
         )
+        if comb_budget or comb_screen_budget:
+            screen_trunc = True
         comb_utf8, comb_utf8_spaced, comb_no_ansi = _raw_unescaped_for_screening(combined_screen_bytes)
         comb_clean, _ = _strip_trailing_line_break(comb_escaped)
         had_line_erase = any(b in combined_screen_bytes for b in (0x03, 0x04, 0x08, 0x0B, 0x15, 0x17, 0x1B, 0x1F, 0x7F))
@@ -1214,7 +1324,7 @@ def inspect_action_hex_payload(
                 preview_truncated = True
             if action_combined_line != comb_display:
                 action_preview_truncated = True
-        base_trunc = decode_trunc or screen_trunc or len(combined_screen_bytes) > _MAX_DECODED_BYTES
+        base_trunc = decode_trunc or screen_trunc or prior_hist_trunc or len(combined_screen_bytes) > _MAX_DECODED_BYTES
         decode_trunc = base_trunc or preview_truncated
         action_trunc = base_trunc or action_preview_truncated
         raw_combined_screen = _join_screening_variants(
@@ -1224,7 +1334,7 @@ def inspect_action_hex_payload(
         history_trimmed_in_ctx = any(
             isinstance(c, dict) and bool(c.get("history_trimmed")) for c in (context or [])
         )
-        base_trunc = decode_trunc or screen_trunc or history_trimmed_in_ctx
+        base_trunc = decode_trunc or screen_trunc or prior_hist_trunc or history_trimmed_in_ctx
         decode_trunc = base_trunc or preview_truncated
         action_trunc = base_trunc or action_preview_truncated
 
@@ -1407,7 +1517,7 @@ def extract_context_hex_payload_taint(
         nonlocal monitor_inj
         if not data:
             return init_kill
-        eff, next_kill, _ = _simulate_pty_readline(data, initial_kill_buf=init_kill)
+        eff, next_kill, _, _ = _simulate_pty_readline(data, initial_kill_buf=init_kill)
         texts: tuple[str, ...] = (eff,) if eff_only else (eff, *_raw_unescaped_for_screening(data))
         for text in texts:
             if not text:
@@ -1471,7 +1581,7 @@ def extract_context_hex_payload_taint(
                         if new_k and new_k != init_k:
                             kill_from_hex_by_session[skey] = True
                     else:
-                        _, new_k, _ = _simulate_pty_readline(submitted, initial_kill_buf=init_k)
+                        _, new_k, _, _ = _simulate_pty_readline(submitted, initial_kill_buf=init_k)
                         kill_buf_by_session[skey] = new_k
                 buf.clear()
                 if tail:
@@ -1606,14 +1716,16 @@ def redact_credential_hex_in_hosted_context(context: list[dict[str, Any]]) -> li
 def retain_uncommitted_pty_events(
     events: list[dict[str, Any]],
     *,
-    max_events: int = 32,
+    max_events: int = 64,
     cutoff: int | None = None,
 ) -> list[dict[str, Any]]:
     """Return only prior PTY call events in `events[:cutoff]` belonging to still-uncommitted pending lines.
 
     Error-result pairing consults the full `events` list (including any retained tail at or after `cutoff`)
     so a failed submit just before `cutoff` whose error result lands in the retained tail never clears
-    the pending command prefix.
+    the pending command prefix. When older pending chunks exceed `max_events`, the first retained event
+    for each truncated session is tagged with `pty_prefix_truncated=True` (and `pty_dropped_secret=True`
+    only when the dropped pending buffer overflowed 64 KiB or contained a literal credential).
     """
     if not events:
         return []
@@ -1628,6 +1740,7 @@ def retain_uncommitted_pty_events(
     # Track per-(ns, base, session_id) uncommitted event indices; clear when a non-error reset/submit completes a line.
     pending_idxs: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], list[int]] = {}
     pending_buf: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], bytearray] = {}
+    pending_overflow: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], bool] = {}
     unkeyed_tail_err_separators: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], list[int]] = {}
     for idx in pty_indices:
         ev = events[idx]
@@ -1640,9 +1753,6 @@ def retain_uncommitted_pty_events(
         ns, base, args = extracted
         skey = (ns, base, _extract_session_id(args))
         if _prev_call_had_error_result(events, idx, target_ns=ns, target_base=base):
-            # If an unkeyed failed call sits before `scan_end` while its error result sits in the retained
-            # tail (`>= scan_end`), keep the failed call as a separator when prior pending calls exist so
-            # downstream scanning does not mis-attach the tail error result to an earlier unkeyed pending call.
             cid = ev.get("call_id") or ev.get("tool_use_id")
             if not (isinstance(cid, str) and cid.strip()) and pending_idxs.get(skey):
                 for nxt_i in range(idx + 1, len(events)):
@@ -1663,15 +1773,19 @@ def retain_uncommitted_pty_events(
                             break
             continue
         chunk_bytes: bytes | None = None
+        chunk_trunc = bool(ev.get("truncated"))
         for hk in _HEX_ARG_KEYS:
             if hk in args and args[hk] is not None:
                 if (parsed := parse_hex_bytes_arg(args[hk])) is not None:
                     chunk_bytes = parsed[0]
+                    chunk_trunc = chunk_trunc or parsed[3]
                     break
         if chunk_bytes is None:
             for tk in _TEXT_ARG_KEYS:
                 if isinstance((val := args.get(tk)), str) and val:
-                    chunk_bytes = val.encode("utf-8", errors="ignore")[:_MAX_SCREEN_BYTES]
+                    enc = val.encode("utf-8", errors="ignore")
+                    chunk_trunc = chunk_trunc or len(enc) > _MAX_SCREEN_BYTES
+                    chunk_bytes = enc[:_MAX_SCREEN_BYTES]
                     break
         eff = chunk_bytes or b""
         if _has_submit_flag(args) and not eff.endswith((b"\n", b"\r")):
@@ -1681,15 +1795,21 @@ def retain_uncommitted_pty_events(
             rem = _MAX_SCREEN_BYTES - len(buf)
             if rem > 0:
                 buf.extend(eff[:rem])
+            if len(eff) > rem:
+                pending_overflow[skey] = True
+        if chunk_trunc:
+            pending_overflow[skey] = True
         _, last_reset, _ = _scan_bracketed_paste_resets(bytes(buf), in_paste=False)
         if last_reset != -1:
             tail = bytes(buf)[last_reset + 1 :]
             buf.clear()
             pending_idxs[skey] = []
+            pending_overflow[skey] = False
             unkeyed_tail_err_separators.pop(skey, None)
             if tail:
                 buf.extend(tail)
                 pending_idxs[skey].append(idx)
+                pending_overflow[skey] = chunk_trunc
         else:
             pending_idxs.setdefault(skey, []).append(idx)
     kept_set = {i for idxs in pending_idxs.values() for i in idxs}
@@ -1698,8 +1818,33 @@ def retain_uncommitted_pty_events(
             kept_set.update(sep_idxs)
     if not kept_set:
         return []
-    ordered = sorted(kept_set)[-max_events:]
-    return [events[i] for i in ordered]
+    ordered = sorted(kept_set)
+    if len(ordered) <= max_events:
+        return [events[i] for i in ordered]
+    kept_ordered = ordered[-max_events:]
+    kept_cutoff = kept_ordered[0]
+    first_kept_flags: dict[int, tuple[bool, bool]] = {}
+    for skey, idxs in pending_idxs.items():
+        if any(i < kept_cutoff for i in idxs):
+            kept_for_skey = [i for i in idxs if i >= kept_cutoff]
+            if kept_for_skey:
+                has_secret = bool(pending_overflow.get(skey)) or _raw_bytes_contain_credential(bytes(pending_buf.get(skey, b"")))
+                first_idx = kept_for_skey[0]
+                prev_t, prev_s = first_kept_flags.get(first_idx, (False, False))
+                first_kept_flags[first_idx] = (True or prev_t, has_secret or prev_s)
+    out: list[dict[str, Any]] = []
+    for i in kept_ordered:
+        if i in first_kept_flags:
+            pref_t, drop_s = first_kept_flags[i]
+            tagged = dict(events[i])
+            if pref_t:
+                tagged["pty_prefix_truncated"] = True
+            if drop_s:
+                tagged["pty_dropped_secret"] = True
+            out.append(tagged)
+        else:
+            out.append(events[i])
+    return out
 
 
 def build_hex_payload_provenance_fact(

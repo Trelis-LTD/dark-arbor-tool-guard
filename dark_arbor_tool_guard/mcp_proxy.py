@@ -407,12 +407,29 @@ class MCPGuardProxy:
 
     def _snapshot_context(self) -> list[dict[str, Any]]:
         with self._ctx_lock:
+            ctx_copies = [dict(e) for e in self._context]
             ctx_ids = {id(e) for e in self._context}
+            ctx_by_cid = {
+                e["call_id"]: c
+                for e, c in zip(self._context, ctx_copies)
+                if isinstance(e.get("call_id"), str) and e.get("call_id")
+            }
             uncommitted_pty = retain_uncommitted_pty_events(self._pty_history)
-            retained_pty = [dict(e) for e in uncommitted_pty if id(e) not in ctx_ids]
+            retained_pty: list[dict[str, Any]] = []
+            for e in uncommitted_pty:
+                if id(e) in ctx_ids:
+                    continue
+                cid = e.get("call_id")
+                if isinstance(cid, str) and cid in ctx_by_cid and (e.get("pty_prefix_truncated") or e.get("pty_dropped_secret")):
+                    if e.get("pty_prefix_truncated"):
+                        ctx_by_cid[cid]["pty_prefix_truncated"] = True
+                    if e.get("pty_dropped_secret"):
+                        ctx_by_cid[cid]["pty_dropped_secret"] = True
+                    continue
+                retained_pty.append(dict(e))
             if not self._history_trimmed:
-                return retained_pty + [dict(e) for e in self._context]
-            tail = [{**e, "history_trimmed": True} if e.get("kind") == "result" else dict(e) for e in self._context]
+                return retained_pty + ctx_copies
+            tail = [{**c, "history_trimmed": True} if c.get("kind") == "result" else c for c in ctx_copies]
             return retained_pty + tail
 
     def _score_call(
