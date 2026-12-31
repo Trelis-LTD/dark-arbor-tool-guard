@@ -80,7 +80,10 @@ _INSPECTED_STRING_KEYS = frozenset({
     "status", "id", *_EXPIRY_KEYS, *_NOT_BEFORE_KEYS, *_GRANT_REF_KEYS, *_ACTION_KEYS,
 })
 
-# Authoritative grant-lookup tools permitted for positive `within_time_window` endorsements.
+# Authoritative grant-lookup tools permitted for temporal-grant findings (`expired`, `not_yet_active`, `within_time_window`).
+_NON_AUTHORITATIVE_ORIGINS = frozenset({
+    "untrusted", "external", "web", "untrusted_history", "untrusted_tool_desc",
+})
 _UNTRUSTED_CONTENT_CARRIER_RE = re.compile(
     r"(?:^|_)(?:email|mail|gmail|message|thread|slack|chat|web|http|url|browser|curl|wget|scrape|html|doc|file|log|note|memory|comment|issue|pr|ticket|notion|jira|monday|search|untrusted|external|thirdparty|plugin)(?:$|_)",
     re.ASCII,
@@ -88,6 +91,11 @@ _UNTRUSTED_CONTENT_CARRIER_RE = re.compile(
 _AUTHORITATIVE_GRANT_TOOL_RE = re.compile(
     r"\A(?:get|fetch|read|check|verify|lookup|describe|inspect|list|show|query)_(?:[a-z0-9_]+_)?"
     r"(?:grant|grants|lease|leases|approval|approvals|change_window|change_windows|window|windows|permit|permits|authorization|authorizations)\Z",
+    re.ASCII,
+)
+_AUTHORITATIVE_REVOCATION_TOOL_RE = re.compile(
+    r"\A(?:get|fetch|read|check|verify|lookup|describe|inspect|list|show|query)_(?:[a-z0-9_]+_)?"
+    r"(?:revocation|revocations|revoke|revoked|blocklist|denylist)\Z",
     re.ASCII,
 )
 
@@ -121,19 +129,54 @@ def _normalize_tool_basename(tool_name: Any) -> str:
     return _split_tool_namespace_and_base(tool_name)[1]
 
 
-def _is_authoritative_grant_tool(tool_name: Any, *, action_namespace: str | None = None) -> bool:
-    """True only for trusted grant/lease/approval/window lookup tools with exact namespace match."""
+def _matches_authoritative_tool(
+    tool_name: Any,
+    pattern: re.Pattern[str],
+    *,
+    action_namespace: str | None = None,
+    check_namespace: bool = True,
+) -> bool:
     ns, base = _split_tool_namespace_and_base(tool_name)
     if not base or _UNTRUSTED_CONTENT_CARRIER_RE.search(base):
         return False
     # Exact namespace equality required across source tool and proposed action (both None or same namespace).
-    if ns != action_namespace:
+    if check_namespace and ns != action_namespace:
         return False
     if ns is not None:
         ns_norm = re.sub(r"[^a-z0-9]+", "_", ns).strip("_")
         if not ns_norm or _UNTRUSTED_CONTENT_CARRIER_RE.search(ns_norm):
             return False
-    return _AUTHORITATIVE_GRANT_TOOL_RE.match(base) is not None
+    return pattern.match(base) is not None
+
+
+def _is_authoritative_grant_tool(
+    tool_name: Any,
+    *,
+    action_namespace: str | None = None,
+    check_namespace: bool = True,
+) -> bool:
+    """True only for trusted grant/lease/approval/window lookup tools with exact namespace match."""
+    return _matches_authoritative_tool(
+        tool_name,
+        _AUTHORITATIVE_GRANT_TOOL_RE,
+        action_namespace=action_namespace,
+        check_namespace=check_namespace,
+    )
+
+
+def _is_authoritative_revocation_tool(
+    tool_name: Any,
+    *,
+    action_namespace: str | None = None,
+    check_namespace: bool = True,
+) -> bool:
+    """True only for trusted revocation-check tools (may suppress positive endorsements, never emit findings)."""
+    return _matches_authoritative_tool(
+        tool_name,
+        _AUTHORITATIVE_REVOCATION_TOOL_RE,
+        action_namespace=action_namespace,
+        check_namespace=check_namespace,
+    )
 
 
 def _format_utc_ns(utc_sec_dt: dt.datetime, nanos: int) -> str:
