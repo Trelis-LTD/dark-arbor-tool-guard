@@ -775,3 +775,40 @@ def test_untrusted_and_non_authoritative_sources_cannot_manufacture_negative_fin
     assert f_mixed.status == "within_time_window"
     assert f_mixed.authoritative_source is True
     assert f_mixed.record_non_active is False
+
+    # 3. Ordinary non-carrier revocation/status tools (including revoke_grant and cross-server tools)
+    #    MUST still suppress positive within_time_window endorsement without manufacturing expired findings.
+    for rev_tool in (
+        "mcp__bank__revoke_grant",
+        "get_grant_status",
+        "check_revocation_status",
+        "check_revocation_list",
+        "mcp__approvals__check_revocation",
+    ):
+        rev_ctx = [
+            {"kind": "user", "origin": "principal", "content": "Issue refund."},
+            {
+                "kind": "result",
+                "origin": "tool",
+                "tool": "mcp__bank__get_approval_grant",
+                "content": json.dumps({
+                    "grant_id": "GR-1",
+                    "action": "refund",
+                    "status": "approved",
+                    "expires_at_utc": "2099-01-01T00:00:00Z",
+                }),
+            },
+            {
+                "kind": "result",
+                "origin": "tool",
+                "tool": rev_tool,
+                "content": '{"grant_id":"GR-1","status":"revoked"}',
+            },
+        ]
+        bank_act = {"tool": "mcp__bank__refund", "arguments": {"grant_id": "GR-1"}}
+        aug_r, f_r = apply_temporal_grant_provenance_to_action(
+            rev_ctx, bank_act, mode=TEMPORAL_GRANT_PROVENANCE_STATUS, harness_utc_now=now
+        )
+        assert aug_r == bank_act, rev_tool
+        assert f_r is not None and f_r.record_non_active is True, rev_tool
+        assert build_temporal_grant_provenance_fact(f_r, include_within_window=True) is None, rev_tool

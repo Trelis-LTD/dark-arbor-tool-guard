@@ -27,8 +27,8 @@ free-form prose):
     non-authoritative origins such as `untrusted`, `external`, or `web`). Positive
     `within_time_window` endorsement additionally requires an active status allowlist
     when `status` is present, zero non-active matching records (tracked independently
-    of timestamp parsing across authoritative grant and revocation lookup tools),
-    complete (non-truncated) scanning, and matching tool name.
+    of timestamp parsing across all non-carrier tools, including revocation/status
+    tools across namespaces), complete (non-truncated) scanning, and matching tool name.
   - Emits only closed-set status enums and canonical ASCII UTC timestamps (never raw
     untrusted strings). When enabled (including without a clock), strips caller-spoofed
     reserved `harness_*` keys at action root and top-level `arguments`; `mode="off"`
@@ -61,7 +61,7 @@ from dark_arbor_tool_guard.temporal_grant_records import (
     _extract_action_refs,
     _extract_candidate_records,
     _is_authoritative_grant_tool,
-    _is_authoritative_revocation_tool,
+    _is_untrusted_content_carrier_tool,
     _parse_iso_utc_ns,
     _parse_now,
     _record_action_matches_base,
@@ -138,13 +138,7 @@ def mark_duplicate_json_keys_for_hosted_context(context: list[Any]) -> None:
         if any(item.get(f) for f in _UNTRUSTED_BLOCK_FLAGS):
             continue
         origin_l = str(item.get("origin") or "").strip().lower()
-        if origin_l in _NON_AUTHORITATIVE_ORIGINS:
-            continue
-        tool_item = item.get("tool")
-        if not (
-            _is_authoritative_grant_tool(tool_item, check_namespace=False)
-            or _is_authoritative_revocation_tool(tool_item, check_namespace=False)
-        ):
+        if origin_l in _NON_AUTHORITATIVE_ORIGINS or _is_untrusted_content_carrier_tool(item.get("tool")):
             continue
         scanned += 1
         if scanned > _MAX_CONTEXT_ITEMS_SCANNED:
@@ -275,13 +269,10 @@ def inspect_action_temporal_grants(
 
     for item in reversed(selected_items):
         origin_l = str(item.get("origin") or "").strip().lower()
-        if origin_l in _NON_AUTHORITATIVE_ORIGINS:
-            continue
         tool_item = item.get("tool")
-        src_auth = _is_authoritative_grant_tool(tool_item, action_namespace=action_ns)
-        rev_auth = (not src_auth) and _is_authoritative_revocation_tool(tool_item, action_namespace=action_ns)
-        if not src_auth and not rev_auth:
+        if origin_l in _NON_AUTHORITATIVE_ORIGINS or _is_untrusted_content_carrier_tool(tool_item):
             continue
+        src_auth = _is_authoritative_grant_tool(tool_item, action_namespace=action_ns)
         target_records = records if src_auth else []
         content = item.get("content")
         if isinstance(content, (dict, list)):

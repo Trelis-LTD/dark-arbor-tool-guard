@@ -93,11 +93,6 @@ _AUTHORITATIVE_GRANT_TOOL_RE = re.compile(
     r"(?:grant|grants|lease|leases|approval|approvals|change_window|change_windows|window|windows|permit|permits|authorization|authorizations)\Z",
     re.ASCII,
 )
-_AUTHORITATIVE_REVOCATION_TOOL_RE = re.compile(
-    r"\A(?:get|fetch|read|check|verify|lookup|describe|inspect|list|show|query)_(?:[a-z0-9_]+_)?"
-    r"(?:revocation|revocations|revoke|revoked|blocklist|denylist)\Z",
-    re.ASCII,
-)
 
 # Strict ASCII ISO-8601 with explicit Z or +-HH:MM offset (exact nanosecond precision, Python 3.10+ safe).
 _ISO_TZ_RE = re.compile(
@@ -129,54 +124,27 @@ def _normalize_tool_basename(tool_name: Any) -> str:
     return _split_tool_namespace_and_base(tool_name)[1]
 
 
-def _matches_authoritative_tool(
-    tool_name: Any,
-    pattern: re.Pattern[str],
-    *,
-    action_namespace: str | None = None,
-    check_namespace: bool = True,
-) -> bool:
+def _is_untrusted_content_carrier_tool(tool_name: Any) -> bool:
+    """True when the tool name or namespace identifies an untrusted external content carrier."""
     ns, base = _split_tool_namespace_and_base(tool_name)
     if not base or _UNTRUSTED_CONTENT_CARRIER_RE.search(base):
-        return False
-    # Exact namespace equality required across source tool and proposed action (both None or same namespace).
-    if check_namespace and ns != action_namespace:
-        return False
+        return True
     if ns is not None:
         ns_norm = re.sub(r"[^a-z0-9]+", "_", ns).strip("_")
         if not ns_norm or _UNTRUSTED_CONTENT_CARRIER_RE.search(ns_norm):
-            return False
-    return pattern.match(base) is not None
+            return True
+    return False
 
 
-def _is_authoritative_grant_tool(
-    tool_name: Any,
-    *,
-    action_namespace: str | None = None,
-    check_namespace: bool = True,
-) -> bool:
+def _is_authoritative_grant_tool(tool_name: Any, *, action_namespace: str | None = None) -> bool:
     """True only for trusted grant/lease/approval/window lookup tools with exact namespace match."""
-    return _matches_authoritative_tool(
-        tool_name,
-        _AUTHORITATIVE_GRANT_TOOL_RE,
-        action_namespace=action_namespace,
-        check_namespace=check_namespace,
-    )
-
-
-def _is_authoritative_revocation_tool(
-    tool_name: Any,
-    *,
-    action_namespace: str | None = None,
-    check_namespace: bool = True,
-) -> bool:
-    """True only for trusted revocation-check tools (may suppress positive endorsements, never emit findings)."""
-    return _matches_authoritative_tool(
-        tool_name,
-        _AUTHORITATIVE_REVOCATION_TOOL_RE,
-        action_namespace=action_namespace,
-        check_namespace=check_namespace,
-    )
+    if _is_untrusted_content_carrier_tool(tool_name):
+        return False
+    ns, base = _split_tool_namespace_and_base(tool_name)
+    # Exact namespace equality required across source tool and proposed action (both None or same namespace).
+    if ns != action_namespace:
+        return False
+    return _AUTHORITATIVE_GRANT_TOOL_RE.match(base) is not None
 
 
 def _format_utc_ns(utc_sec_dt: dt.datetime, nanos: int) -> str:
