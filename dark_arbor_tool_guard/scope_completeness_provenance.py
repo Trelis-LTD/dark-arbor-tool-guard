@@ -112,6 +112,8 @@ _RESTRICTIVE_BOOL_TRUE_KEYS = frozenset({
     "require_approval", "requires_approval", "two_person_rule", "dual_control",
 })
 _RECORD_TYPE_KEYS = ("type", "kind", "category", "record_type", "approval_type")
+_RECORD_ENVELOPE_KEYS = frozenset({"id", *_RECORD_TYPE_KEYS})
+_NAME_FORM_KEYS = frozenset({"hostname", "username", "filename", "dirname", "dbname"})
 _REF_ID_EXACT_KEYS = frozenset({
     "ticket", "ticket_id", "invoice", "invoice_id", "claim", "claim_id",
     "waiver", "waiver_id", "change", "change_id", "approval", "approval_id",
@@ -475,6 +477,15 @@ def _allow_cross_stem_exclude(
     return True
 
 
+def _is_id_vs_name_pair(k1: str, k2: str) -> bool:
+    """True when one key names an identifier (`*_id`) and the other names a human name (`*_name`/`hostname`/etc.)."""
+    id1 = k1.endswith(("_id", "_ids"))
+    id2 = k2.endswith(("_id", "_ids"))
+    name1 = k1.endswith(("_name", "_names")) or k1 in _NAME_FORM_KEYS
+    name2 = k2.endswith(("_name", "_names")) or k2 in _NAME_FORM_KEYS
+    return (id1 and name2) or (id2 and name1)
+
+
 def _norm_env_alias(val: Any, arg_stem: str) -> Any:
     if arg_stem == "environment" and isinstance(val, str):
         low = val.strip().lower()
@@ -562,19 +573,42 @@ def _eval_scalar_arg(
     is_qty = _is_quantity_key(arg_snake)
     num_qty_val = _parse_numeric_quantity(arg_val) if is_qty else None
 
+    def _direct_match_verdict(rv: Any) -> str | None:
+        if _scalar_equal(arg_val, rv) or (
+            arg_stem == "environment" and _scalar_equal(norm_arg_val, _norm_env_alias(rv, arg_stem))
+        ):
+            return "bound_scope" if arg_stem in _ACTION_SUB_STEMS else "bound_direct"
+        if num_qty_val is not None:
+            rv_dec = _parse_numeric_quantity(rv)
+            if rv_dec is not None and num_qty_val == rv_dec:
+                return "bound_scope"
+        return None
+
+    # Pass 1: exact key match takes precedence over loose stem-compatible keys (e.g. `user_name`
+    # matches `user_name` even when the record also carries `user_id`). Never let record-envelope
+    # metadata (`id`, `type`, `kind`, `category`) emit a mismatch against same-named tool args.
+    if arg_snake not in _RECORD_METADATA_KEYS and arg_snake in rec_norm and _is_scalar(rec_norm[arg_snake]):
+        exact_v = _direct_match_verdict(rec_norm[arg_snake])
+        if exact_v is not None:
+            return _maybe_abstain(exact_v, None)
+        if arg_snake not in _RECORD_ENVELOPE_KEYS:
+            return ("out_of_scope", None)
+
+    # Pass 2: check all stem-compatible keys; accept any match, and abstain when every mismatch is
+    # across an ID-vs-name representation pair (e.g. `user_id` vs `user_name`, `host_id` vs `hostname`).
+    compat_mismatches: list[str] = []
     for rk, rv in rec_norm.items():
-        if rk in _RECORD_METADATA_KEYS:
+        if rk == arg_snake or rk in _RECORD_METADATA_KEYS or rk in _RECORD_ENVELOPE_KEYS:
             continue
         if _keys_compatible_for_direct_match(arg_snake, rk) and _is_scalar(rv):
-            if _scalar_equal(arg_val, rv) or (
-                arg_stem == "environment" and _scalar_equal(norm_arg_val, _norm_env_alias(rv, arg_stem))
-            ):
-                return _maybe_abstain("bound_scope" if arg_stem in _ACTION_SUB_STEMS else "bound_direct", None)
-            if num_qty_val is not None:
-                rv_dec = _parse_numeric_quantity(rv)
-                if rv_dec is not None and num_qty_val == rv_dec:
-                    return _maybe_abstain("bound_scope", None)
-            return ("out_of_scope", None)
+            compat_v = _direct_match_verdict(rv)
+            if compat_v is not None:
+                return _maybe_abstain(compat_v, None)
+            compat_mismatches.append(rk)
+    if compat_mismatches:
+        if all(_is_id_vs_name_pair(arg_snake, rk) for rk in compat_mismatches):
+            return ("abstain", None)
+        return ("out_of_scope", None)
 
     prefixed_scalars = _prefixed_scalar_allows_for_stem(arg_stem, rec_norm)
     if prefixed_scalars:

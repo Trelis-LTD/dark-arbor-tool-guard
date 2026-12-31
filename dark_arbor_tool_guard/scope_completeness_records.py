@@ -739,6 +739,8 @@ def _flatten_nested_scope_fields(rec: dict[str, Any]) -> tuple[dict[str, Any], b
                         out[nk] = merged
                     elif nk not in out or _record_is_non_active({nk: nv}):
                         out[nk] = nv
+                    elif out[nk] != nv:
+                        has_uninspected = True
             elif v:
                 has_uninspected = True
     return (out, has_uninspected)

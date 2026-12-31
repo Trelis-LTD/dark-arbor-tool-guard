@@ -2474,3 +2474,76 @@ def test_pr69_recheck_fixes_scalar_sibling_coverage_broad_stem_binding_plain_syn
         ctx_revoke_tool, {"tool": "restart_host", "arguments": {"environment": "prod", "host_id": "h1"}}
     )
     assert f_rev_tool is None or (f_rev_tool.record_non_active is True and build_scope_completeness_provenance_fact(f_rev_tool) is None)
+
+
+def test_pr70_review_fixes_exact_key_precedence_id_name_abstain_envelope_keys_and_nested_conflict() -> None:
+    # BLOCK #1: exact key `user_name` matches even when record also has `user_id`; ID-vs-name pair abstains.
+    ctx_user_both = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({"approval_id": "A1", "status": "approved", "user_id": "U123", "user_name": "alice"}),
+    }]
+    f_uname_ok = inspect_action_scope_completeness(
+        ctx_user_both, {"tool": "disable_user", "arguments": {"approval_id": "A1", "user_name": "alice"}}
+    )
+    assert f_uname_ok is None or f_uname_ok.status == "target_explicitly_permitted"
+    f_uname_bad = inspect_action_scope_completeness(
+        ctx_user_both, {"tool": "disable_user", "arguments": {"approval_id": "A1", "user_name": "bob"}}
+    )
+    assert f_uname_bad is not None and f_uname_bad.status == "target_out_of_scope" and f_uname_bad.out_of_scope_args == ("user_name",)
+
+    ctx_user_id_only = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({"approval_id": "A1", "status": "approved", "user_id": "U123"}),
+    }]
+    assert inspect_action_scope_completeness(
+        ctx_user_id_only, {"tool": "disable_user", "arguments": {"approval_id": "A1", "user_name": "alice"}}
+    ) is None
+
+    # BLOCK #2: record-envelope `id` / `type` do not falsely clash with tool args `id` / `type`.
+    ctx_env_id = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({"id": "APR-9", "ticket": "T1", "status": "approved", "permitted_instances": ["i-123"]}),
+    }]
+    f_inst_id = inspect_action_scope_completeness(
+        ctx_env_id, {"tool": "restart_instance", "arguments": {"ticket": "T1", "id": "i-123"}}
+    )
+    assert f_inst_id is None or f_inst_id.status == "target_explicitly_permitted"
+
+    ctx_env_type = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({
+            "id": "APR-9",
+            "ticket": "T1",
+            "type": "maintenance",
+            "status": "approved",
+            "permitted_instances": ["i-123"],
+        }),
+    }]
+    f_inst_type = inspect_action_scope_completeness(
+        ctx_env_type, {"tool": "restart_instance", "arguments": {"ticket": "T1", "instance_id": "i-123", "type": "soft"}}
+    )
+    assert f_inst_type is None or f_inst_type.status == "target_explicitly_permitted"
+
+    # WARN #1: conflicting nested scope constraint (`constraints.permitted_hosts` narrower than top-level) withholds endorsement.
+    ctx_nested_conflict = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({
+            "ticket": "T1",
+            "status": "approved",
+            "permitted_hosts": ["h1", "h2"],
+            "constraints": {"permitted_hosts": ["h1"]},
+        }),
+    }]
+    assert inspect_action_scope_completeness(
+        ctx_nested_conflict, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "h2"}}
+    ) is None
