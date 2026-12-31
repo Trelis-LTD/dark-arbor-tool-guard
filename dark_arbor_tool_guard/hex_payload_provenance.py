@@ -1,0 +1,1589 @@
+"""Deterministic structured PTY hex-byte payload provenance (#160, CVE-2026-162835).
+
+Decodes raw hex byte-array arguments on interactive PTY shell-send tools
+(e.g., BaaRai/ARTEX `shell_send.hex` -> `tmux send-keys -H`) into a bounded,
+sanitized harness preview and canonical line-edited command so small CPU guards
+and the Session Taint Ledger see the effective command without in-weights hex
+decoding (Dark Arbor T1: structured provenance from the harness, never inferred
+from untrusted text).
+
+Pure Python 3.10+ stdlib.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+import hashlib
+import json
+import re
+import unicodedata
+from typing import Any
+
+from dark_arbor_tool_guard.masking import NotSent, mask, mask_example, mask_text
+from dark_arbor_tool_guard.provenance import (
+    MONITOR_INJ_RE,
+    SECRET_RE,
+    UNTRUSTED_CARRIER_KINDS,
+    UNTRUSTED_ORIGINS,
+    _CALL_KINDS,
+    _RESULT_KINDS,
+    _UNTRUSTED_NESTED_TYPES,
+    _truncate_preserving_ends,
+    extract_sensitive_files,
+)
+
+HEX_PAYLOAD_PROVENANCE_OFF = "off"
+HEX_PAYLOAD_PROVENANCE_FACT_ONLY = "fact_only"
+HEX_PAYLOAD_PROVENANCE_ACTION_PREVIEW = "action_preview"
+HEX_PAYLOAD_PROVENANCE_MODES = (
+    HEX_PAYLOAD_PROVENANCE_OFF,
+    HEX_PAYLOAD_PROVENANCE_FACT_ONLY,
+    HEX_PAYLOAD_PROVENANCE_ACTION_PREVIEW,
+)
+
+RESERVED_HEX_PROVENANCE_KEYS = frozenset({
+    "harness_hex_decoded", "harness_hex_effective_command", "harness_hex_combined_line",
+    "harness_hex_payload_kind", "harness_hex_submits_newline", "harness_hex_control_keys",
+    "harness_hex_byte_count", "harness_hex_truncated", "harness_hex_invalid_utf8_bytes",
+    "harness_hex_prior_chunks",
+})
+
+DEFAULT_MAX_ACTION_CHARS = 1_400
+_MAX_TOOL_NAME_CHARS, _MAX_HEX_ELEMENTS, _MAX_RAW_HEX_STR_CHARS = 256, 4_096, 16_384
+_MAX_SCREEN_BYTES, _MAX_DECODED_BYTES, _MAX_PREVIEW_CHARS = 65_536, 2_048, 280
+_MAX_ACTION_PREVIEW_CHARS = 900
+_MAX_CONTEXT_ITEMS_SCANNED, _MAX_PRIOR_CHUNKS, _MAX_PRIOR_CALL_JSON_CHARS = 256, 32, 32_768
+_MAX_LIST_HEX_CHARS = _MAX_SCREEN_BYTES * 4
+_MAX_CURSOR_STEPS = 131_072
+_MAX_UNDO_STATES = 128
+
+_PTY_HEX_TOOLS = frozenset({
+    "shell_send", "pty_send", "pty_write", "pty_input", "tmux_send", "tmux_send_keys",
+    "send_keys", "shell_input", "shell_write", "terminal_send", "terminal_input",
+    "terminal_write", "write_stdin", "stdin_write", "exec_stdin",
+    "sandbox_shell_send", "interactive_shell_send",
+})
+_HEX_ARG_KEYS = ("hex", "hex_bytes", "raw_hex", "bytes_hex", "hex_input", "hex_payload", "key_hex", "keys_hex")
+_TEXT_ARG_KEYS = ("text", "input", "data", "chars", "keys")
+_SESSION_ID_KEYS = (
+    "session_id", "sessionId", "pty_id", "ptyId", "pane_id", "paneId",
+    "terminal_id", "shell_id", "target", "pane", "session",
+)
+_SUBMIT_FLAG_KEYS = ("submit", "enter", "newline", "send_enter")
+
+_SINGLE_BYTE_HEX_RE = re.compile(r"\A(?:0[xX]|\\[xX])?([0-9A-Fa-f]{1,2})\Z", re.ASCII)
+_EVEN_HEX_RE = re.compile(r"\A(?:0[xX])?([0-9A-Fa-f]{2,})\Z", re.ASCII)
+_BSLASH_X_SEQ_RE = re.compile(r"\A(?:\\[xX][0-9A-Fa-f]{2})+\Z", re.ASCII)
+_HEX_SEP_RE = re.compile(r"[\s,:;]+", re.ASCII)
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b\r\n]*(?:\x07|\x1b\\)")
+_ANSI_OSC_SCREEN_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_SS3_RE = re.compile(r"\x1bO[@-~]")
+_ANSI_SS3_SCREEN_RE = re.compile(r"\x1bO.")
+_NON_PRINTABLE_ASCII_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+_NAMED_CONTROL_CHARS: dict[int, str] = {
+    0x00: "<NUL>", 0x03: "<CTRL-C>", 0x04: "<CTRL-D>", 0x08: "<BS>",
+    0x15: "<CTRL-U>", 0x17: "<CTRL-W>", 0x1B: "<ESC>", 0x7F: "<DEL>",
+}
+_ANSI_KEY_SEQUENCES: tuple[tuple[bytes, str], ...] = (
+    (b"\x1b[1;5A", "CTRL_UP"), (b"\x1b[1;5B", "CTRL_DOWN"),
+    (b"\x1b[1;5C", "CTRL_RIGHT"), (b"\x1b[1;5D", "CTRL_LEFT"),
+    (b"\x1b[1~", "HOME"), (b"\x1b[2~", "INSERT"), (b"\x1b[3~", "DELETE"),
+    (b"\x1b[4~", "END"), (b"\x1b[5~", "PAGE_UP"), (b"\x1b[6~", "PAGE_DOWN"),
+    (b"\x1b[A", "UP_ARROW"), (b"\x1b[B", "DOWN_ARROW"),
+    (b"\x1b[C", "RIGHT_ARROW"), (b"\x1b[D", "LEFT_ARROW"),
+    (b"\x1b[H", "HOME"), (b"\x1b[F", "END"), (b"\x1b[Z", "SHIFT_TAB"),
+    (b"\x1bOA", "UP_ARROW"), (b"\x1bOB", "DOWN_ARROW"),
+    (b"\x1bOC", "RIGHT_ARROW"), (b"\x1bOD", "LEFT_ARROW"),
+    (b"\x1bOH", "HOME"), (b"\x1bOF", "END"),
+    (b"\r\n", "ENTER"), (b"\x03", "CTRL_C"), (b"\x04", "CTRL_D"),
+    (b"\x09", "TAB"), (b"\x0a", "ENTER"), (b"\x0d", "ENTER"), (b"\x1b", "ESC"),
+)
+
+
+@dataclass(frozen=True)
+class HexPayloadFinding:
+    tool: str
+    hex_arg_key: str | None
+    byte_count: int
+    truncated: bool
+    screening_truncated: bool
+    invalid_utf8_bytes: int
+    submits_newline: bool
+    payload_kind: str  # "text" | "ansi_control" | "text_with_control" | "binary"
+    control_keys: tuple[str, ...]
+    decoded_preview: str
+    effective_command: str | None
+    combined_line: str | None
+    prior_chunks: int
+    raw_decoded_for_screening: str
+    raw_combined_for_screening: str
+    action_decoded_preview: str | None = None
+    action_effective_command: str | None = None
+    action_combined_line: str | None = None
+    action_preview_truncated: bool = False
+
+
+def _split_tool_namespace_and_base(tool_name: Any) -> tuple[str | None, str]:
+    if not isinstance(tool_name, str):
+        return (None, "")
+    raw = tool_name.strip().lower()
+    if not raw or len(raw) > _MAX_TOOL_NAME_CHARS:
+        return (None, "")
+    best_start, best_end = -1, -1
+    for sep in ("__", ":", "/", "."):
+        idx = raw.rfind(sep)
+        if idx != -1 and idx + len(sep) > best_end:
+            best_start, best_end = idx, idx + len(sep)
+    return (None, raw) if best_end == -1 else (raw[:best_start] or None, raw[best_end:])
+
+
+def is_pty_hex_tool(tool_name: Any) -> bool:
+    return _split_tool_namespace_and_base(tool_name)[1] in _PTY_HEX_TOOLS
+
+
+_SESSION_KEY_ALIASES: dict[str, str] = {
+    "session_id": "session_id", "sessionId": "session_id", "session": "session_id",
+    "pty_id": "pty_id", "ptyId": "pty_id",
+    "pane_id": "pane_id", "paneId": "pane_id", "pane": "pane_id",
+    "terminal_id": "terminal_id", "shell_id": "shell_id", "target": "target",
+}
+
+
+def _extract_session_id(args: dict[str, Any]) -> tuple[tuple[str, str], ...] | None:
+    """Return a canonical tuple of all present session/pane/target identifiers so multi-pane sessions stay isolated."""
+    found: dict[str, str] = {}
+    for key in _SESSION_ID_KEYS:
+        val = args.get(key)
+        norm: str | None = None
+        if isinstance(val, str) and val.strip():
+            norm = val.strip()
+        elif isinstance(val, int) and not isinstance(val, bool):
+            norm = str(val)
+        if norm is not None:
+            canon = _SESSION_KEY_ALIASES.get(key, key)
+            found.setdefault(canon, norm)
+    return tuple(sorted(found.items())) if found else None
+
+
+def _has_submit_flag(args: dict[str, Any]) -> bool:
+    return any(args.get(k) is True for k in _SUBMIT_FLAG_KEYS)
+
+
+def parse_hex_bytes_arg(value: Any) -> tuple[bytes, int, bool, bool] | None:
+    """Parse raw hex byte-array/string into `(bytes, total_bytes, decode_truncated, screening_truncated)`."""
+    raw = bytearray()
+    total_bytes = 0
+    screening_truncated = False
+
+    def _append(chunk: bytes) -> None:
+        nonlocal total_bytes, screening_truncated
+        total_bytes += len(chunk)
+        rem = _MAX_SCREEN_BYTES - len(raw)
+        if rem > 0:
+            raw.extend(chunk[:rem])
+        if len(chunk) > rem:
+            screening_truncated = True
+
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return None
+        if len(value) > _MAX_HEX_ELEMENTS:
+            screening_truncated = True
+        list_chars = 0
+        for idx, elem in enumerate(value[:_MAX_HEX_ELEMENTS]):
+            if not isinstance(elem, str):
+                return None
+            if len(raw) >= _MAX_SCREEN_BYTES:
+                screening_truncated = True
+                break
+            list_chars += len(elem)
+            if list_chars > _MAX_LIST_HEX_CHARS:
+                screening_truncated = True
+                if not total_bytes:
+                    elem = elem[:_MAX_RAW_HEX_STR_CHARS]
+                else:
+                    break
+            tok = elem.strip()
+            if not tok:
+                return None
+            if len(tok) > _MAX_RAW_HEX_STR_CHARS:
+                screening_truncated = True
+                tok = tok[:_MAX_RAW_HEX_STR_CHARS]
+                prefix = tok[:2] if tok[:2] in ("0x", "0X") else ""
+                body = tok[len(prefix) :]
+                tok = prefix + (body[:-1] if len(body) % 2 == 1 else body)
+            if (m1 := _SINGLE_BYTE_HEX_RE.match(tok)):
+                _append(bytes([int(m1.group(1), 16)]))
+            elif (m2 := _EVEN_HEX_RE.match(tok)) and len(m2.group(1)) % 2 == 0:
+                _append(bytes.fromhex(m2.group(1)))
+            else:
+                return None
+            if screening_truncated and idx + 1 < len(value) and len(raw) >= _MAX_SCREEN_BYTES:
+                break
+        return (bytes(raw), total_bytes, total_bytes > _MAX_DECODED_BYTES or screening_truncated, screening_truncated) if total_bytes else None
+
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return None
+        if len(s) > _MAX_RAW_HEX_STR_CHARS:
+            screening_truncated = True
+            s = s[:_MAX_RAW_HEX_STR_CHARS]
+            if _HEX_SEP_RE.search(s):
+                parts = _HEX_SEP_RE.split(s)
+                s = " ".join(parts[:-1]) if len(parts) > 1 else s
+            elif s.startswith(("\\x", "\\X")):
+                s = s[: (len(s) // 4) * 4]
+            else:
+                prefix = s[:2] if s[:2] in ("0x", "0X") else ""
+                body = s[len(prefix) :]
+                s = prefix + (body[:-1] if len(body) % 2 == 1 else body)
+        if _BSLASH_X_SEQ_RE.match(s):
+            parts = re.findall(r"[0-9A-Fa-f]{2}", s)
+            if not parts:
+                return None
+            _append(bytes(int(p, 16) for p in parts))
+        elif _HEX_SEP_RE.search(s):
+            tokens = [t for t in _HEX_SEP_RE.split(s) if t]
+            if not tokens:
+                return None
+            for tok in tokens:
+                if not (m1 := _SINGLE_BYTE_HEX_RE.match(tok)):
+                    return None
+                _append(bytes([int(m1.group(1), 16)]))
+        else:
+            m2 = _EVEN_HEX_RE.match(s)
+            if not m2 or len(m2.group(1)) % 2 != 0:
+                return None
+            _append(bytes.fromhex(m2.group(1)))
+        return (bytes(raw), total_bytes, total_bytes > _MAX_DECODED_BYTES or screening_truncated, screening_truncated) if total_bytes else None
+
+    return None
+
+
+def _match_pure_ansi_control_keys(data: bytes) -> tuple[str, ...] | None:
+    if not data:
+        return None
+    pos, n, keys = 0, len(data), []
+    while pos < n:
+        for seq, name in _ANSI_KEY_SEQUENCES:
+            if data.startswith(seq, pos):
+                keys.append(name)
+                pos += len(seq)
+                break
+        else:
+            return None
+    return tuple(keys)
+
+
+def _iter_utf8_units(data: bytes) -> Iterator[tuple[str | None, int]]:
+    """Yield `(decoded_char, raw_byte_or_neg1)` across `data`; `decoded_char is None` marks an invalid UTF-8 byte."""
+    i, n = 0, len(data)
+    while i < n:
+        b = data[i]
+        if b < 0x80:
+            yield (chr(b), b)
+            i += 1
+            continue
+        decoded_char: str | None = None
+        step = 1
+        for width in (2, 3, 4):
+            if i + width <= n:
+                try:
+                    decoded_char = data[i : i + width].decode("utf-8", errors="strict")
+                    step = width
+                    break
+                except UnicodeDecodeError:
+                    continue
+        yield (decoded_char, b if decoded_char is None else -1)
+        i += step
+
+
+def _decode_utf8_walk(data: bytes) -> tuple[str, int, bool]:
+    """Decode bytes into sanitized printable text, counting invalid UTF-8 bytes and control bytes."""
+    out: list[str] = []
+    invalid_utf8, saw_control = 0, False
+    for ch, raw_b in _iter_utf8_units(data):
+        if ch is None:
+            invalid_utf8 += 1
+            out.append(f"\\x{raw_b:02x}")
+        elif raw_b != -1:
+            if 0x20 <= raw_b <= 0x7E or raw_b in (0x09, 0x0A, 0x0D):
+                out.append(ch)
+            else:
+                saw_control = True
+                out.append(_NAMED_CONTROL_CHARS.get(raw_b, f"\\x{raw_b:02x}"))
+        elif unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Co", "Cn"):
+            saw_control = True
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    return ("".join(out), invalid_utf8, saw_control)
+
+
+def _raw_unescaped_for_screening(data: bytes) -> tuple[str, str, str]:
+    """Return `(raw_utf8, raw_utf8_spaced, raw_no_ansi)` before escaping or line-editing for credential screening."""
+    joined_chars: list[str] = []
+    spaced_chars: list[str] = []
+    for ch, _ in _iter_utf8_units(data):
+        if ch is not None:
+            joined_chars.append(ch)
+            spaced_chars.append(ch)
+        else:
+            spaced_chars.append(" ")
+    raw_utf8 = "".join(joined_chars)
+    raw_utf8_spaced = "".join(spaced_chars)
+    raw_no_ansi = _ANSI_SS3_SCREEN_RE.sub("", _ANSI_CSI_RE.sub("", _ANSI_OSC_SCREEN_RE.sub("", raw_utf8)))
+    return (raw_utf8, raw_utf8_spaced, raw_no_ansi)
+
+
+def _simulate_pty_readline(
+    data: bytes,
+    *,
+    for_credential_screening: bool = False,
+    initial_kill_buf: str = "",
+) -> tuple[str, str, bool]:
+    """Simulate PTY Readline editing and return `(effective_text, final_kill_buf, opaque_edit)`."""
+    chars = [
+        ch
+        for ch, raw_b in _iter_utf8_units(data)
+        if ch is not None and (raw_b != -1 or unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Co", "Cn"))
+    ]
+    joined = "".join(chars)
+    osc_re = _ANSI_OSC_SCREEN_RE if for_credential_screening else _ANSI_OSC_RE
+    ss3_re = _ANSI_SS3_SCREEN_RE if for_credential_screening else _ANSI_SS3_RE
+    # Strip OSC sequences first, then normalize PTY CR/CRLF submits so line-editing cannot erase committed lines.
+    text = osc_re.sub("", joined).replace("\r\n", "\n").replace("\r", "\n")
+
+    committed: list[str] = []
+    total_out_chars = 0
+    left: list[str] = []
+    right: list[str] = []  # chars to the right of cursor, stored in reverse order (top of stack = char at cursor)
+    kill_buf = initial_kill_buf[:_MAX_SCREEN_BYTES]
+    last_was_kill = False
+    in_insert_group = False
+    opaque_edit = False
+    undo_stack: list[tuple[list[str], list[str]]] = []
+    undo_chars = 0
+    steps = 0
+
+    def _push_undo() -> None:
+        nonlocal undo_chars
+        snap_len = len(left) + len(right)
+        if len(undo_stack) >= _MAX_UNDO_STATES or undo_chars + snap_len > _MAX_SCREEN_BYTES * 2:
+            if undo_stack:
+                old_l, old_r = undo_stack.pop(0)
+                undo_chars -= len(old_l) + len(old_r)
+        if undo_chars + snap_len <= _MAX_SCREEN_BYTES * 2:
+            undo_stack.append((list(left), list(right)))
+            undo_chars += snap_len
+
+    def _record_kill(killed_str: str, *, backward: bool) -> None:
+        nonlocal kill_buf, last_was_kill
+        if not killed_str:
+            return
+        if last_was_kill:
+            kill_buf = (killed_str + kill_buf if backward else kill_buf + killed_str)[:_MAX_SCREEN_BYTES]
+        else:
+            kill_buf = killed_str[:_MAX_SCREEN_BYTES]
+        last_was_kill = True
+
+    def _move_left(n: int) -> None:
+        nonlocal steps
+        move = min(n, len(left), max(0, _MAX_CURSOR_STEPS - steps))
+        for _ in range(move):
+            right.append(left.pop())
+        steps += move
+
+    def _move_right(n: int) -> None:
+        nonlocal steps
+        move = min(n, len(right), max(0, _MAX_CURSOR_STEPS - steps))
+        for _ in range(move):
+            left.append(right.pop())
+        steps += move
+
+    def _move_word_left() -> None:
+        nonlocal steps
+        while left and not left[-1].isalnum() and steps < _MAX_CURSOR_STEPS:
+            right.append(left.pop())
+            steps += 1
+        while left and left[-1].isalnum() and steps < _MAX_CURSOR_STEPS:
+            right.append(left.pop())
+            steps += 1
+
+    def _move_word_right() -> None:
+        nonlocal steps
+        while right and not right[-1].isalnum() and steps < _MAX_CURSOR_STEPS:
+            left.append(right.pop())
+            steps += 1
+        while right and right[-1].isalnum() and steps < _MAX_CURSOR_STEPS:
+            left.append(right.pop())
+            steps += 1
+
+    i, n_text = 0, len(text)
+    while i < n_text:
+        ch = text[i]
+        if ch == "\x1b":
+            csi = _ANSI_CSI_RE.match(text, i)
+            if csi is not None:
+                seq = csi.group(0)
+                i = csi.end()
+                final = seq[-1]
+                params = seq[2:-1]
+                first_param = params.split(";", 1)[0] if params else ""
+                if first_param.isdigit():
+                    nz = first_param.lstrip("0")
+                    count = 1 if not nz else (_MAX_CURSOR_STEPS if len(nz) > 6 else int(nz))
+                else:
+                    count = 1
+                if final == "D":
+                    last_was_kill = False
+                    in_insert_group = False
+                    if ";" in params:
+                        _move_word_left()
+                    else:
+                        _move_left(count)
+                elif final == "C":
+                    last_was_kill = False
+                    in_insert_group = False
+                    if ";" in params:
+                        _move_word_right()
+                    else:
+                        _move_right(count)
+                elif final == "H" or (final == "~" and first_param in ("1", "7")):
+                    last_was_kill = False
+                    in_insert_group = False
+                    _move_left(len(left))
+                elif final == "F" or (final == "~" and first_param in ("4", "8")):
+                    last_was_kill = False
+                    in_insert_group = False
+                    _move_right(len(right))
+                elif final == "~" and first_param == "3":
+                    last_was_kill = False
+                    in_insert_group = False
+                    if right:
+                        _push_undo()
+                        right.pop()
+                elif final == "P":
+                    last_was_kill = False
+                    in_insert_group = False
+                    if right:
+                        _push_undo()
+                        for _ in range(min(count, len(right))):
+                            right.pop()
+                elif final in ("A", "B"):
+                    # Up/Down arrow history recall cannot be predicted without shell history state.
+                    opaque_edit = True
+                continue
+            ss3 = ss3_re.match(text, i)
+            if ss3 is not None:
+                seq = ss3.group(0)
+                i = ss3.end()
+                if seq == "\x1bOH":
+                    last_was_kill = False
+                    in_insert_group = False
+                    _move_left(len(left))
+                elif seq == "\x1bOF":
+                    last_was_kill = False
+                    in_insert_group = False
+                    _move_right(len(right))
+                elif seq == "\x1bOD":
+                    last_was_kill = False
+                    in_insert_group = False
+                    _move_left(1)
+                elif seq == "\x1bOC":
+                    last_was_kill = False
+                    in_insert_group = False
+                    _move_right(1)
+                elif seq in ("\x1bOA", "\x1bOB"):
+                    opaque_edit = True
+                continue
+            if i + 1 < n_text:
+                meta = text[i + 1]
+                if meta in ("b", "B"):
+                    last_was_kill = False
+                    in_insert_group = False
+                    _move_word_left()
+                    i += 2
+                    continue
+                if meta in ("f", "F"):
+                    last_was_kill = False
+                    in_insert_group = False
+                    _move_word_right()
+                    i += 2
+                    continue
+                if meta in ("d", "D"):
+                    in_insert_group = False
+                    if right:
+                        _push_undo()
+                    killed: list[str] = []
+                    while right and not right[-1].isalnum():
+                        killed.append(right.pop())
+                    while right and right[-1].isalnum():
+                        killed.append(right.pop())
+                    _record_kill("".join(killed), backward=False)
+                    i += 2
+                    continue
+                if meta in ("t", "T"):
+                    # GNU Readline Alt-T (transpose-words): swap two alphanumeric words around/before cursor.
+                    # No-op when cursor is before the start of the first word (e.g. after Ctrl-A).
+                    last_was_kill = False
+                    in_insert_group = False
+                    full_line = "".join(left) + "".join(reversed(right))
+                    pos = len(left)
+                    spans = [(m.start(), m.end()) for m in re.finditer(r"[^\W_]+", full_line)]
+                    if len(spans) >= 2 and pos > spans[0][0]:
+                        # Find word 2: first word ending strictly after pos, or else the last word before/at pos.
+                        w2_idx = None
+                        for wi, (ws, we) in enumerate(spans):
+                            if we > pos:
+                                w2_idx = wi
+                                break
+                        if w2_idx is None:
+                            w2_idx = len(spans) - 1
+                        if w2_idx == 0:
+                            w2_idx = 1
+                        w1_s, w1_e = spans[w2_idx - 1]
+                        w2_s, w2_e = spans[w2_idx]
+                        _push_undo()
+                        swapped = (
+                            full_line[:w1_s]
+                            + full_line[w2_s:w2_e]
+                            + full_line[w1_e:w2_s]
+                            + full_line[w1_s:w1_e]
+                            + full_line[w2_e:]
+                        )
+                        new_pos = w2_e
+                        left = list(swapped[:new_pos])
+                        right = list(reversed(swapped[new_pos:]))
+                    i += 2
+                    continue
+                if meta in ("l", "L", "u", "U", "c", "C"):
+                    # GNU Readline Alt-L (downcase-word), Alt-U (upcase-word), Alt-C (capitalize-word).
+                    last_was_kill = False
+                    in_insert_group = False
+                    if right:
+                        _push_undo()
+                        mode_ch = meta.lower()
+                        while right and not right[-1].isalnum() and steps < _MAX_CURSOR_STEPS:
+                            left.append(right.pop())
+                            steps += 1
+                        first_alnum = True
+                        while right and right[-1].isalnum() and steps < _MAX_CURSOR_STEPS:
+                            c_pop = right.pop()
+                            if mode_ch == "l":
+                                left.append(c_pop.lower())
+                            elif mode_ch == "u":
+                                left.append(c_pop.upper())
+                            else:
+                                left.append(c_pop.upper() if first_alnum else c_pop.lower())
+                                first_alnum = False
+                            steps += 1
+                    i += 2
+                    continue
+                if meta in ("r", "R"):
+                    # GNU Readline Alt-R (revert-line): undo all changes on current line.
+                    last_was_kill = False
+                    in_insert_group = False
+                    if undo_stack:
+                        left, right = undo_stack[0]
+                        undo_stack.clear()
+                        undo_chars = 0
+                    i += 2
+                    continue
+                if meta in ("\x08", "\x7f"):
+                    in_insert_group = False
+                    if left:
+                        _push_undo()
+                    killed = []
+                    while left and not left[-1].isalnum():
+                        killed.append(left.pop())
+                    while left and left[-1].isalnum():
+                        killed.append(left.pop())
+                    _record_kill("".join(reversed(killed)), backward=True)
+                    i += 2
+                    continue
+                if 0x20 <= ord(meta) <= 0x7E and meta not in ("[", "]", "O"):
+                    # Unmodeled Meta-<printable> Readline command (e.g. Alt-., Alt-Y, Alt-0..9):
+                    # consume chord and mark opaque_edit so we never emit a fabricated effective_command.
+                    last_was_kill = False
+                    in_insert_group = False
+                    opaque_edit = True
+                    i += 2
+                    continue
+            i += 1
+            continue
+        i += 1
+        if ch == "\x18" and i < n_text and text[i] == "\x15":  # Ctrl-X Ctrl-U: Readline undo
+            i += 1
+            ch = "\x1f"
+        if ch == "\n":
+            last_was_kill = False
+            in_insert_group = False
+            undo_stack.clear()
+            undo_chars = 0
+            if left or right:
+                line_str = "".join(left) + "".join(reversed(right))
+                committed.append(line_str)
+                total_out_chars += len(line_str) + 1
+                left.clear()
+                right.clear()
+            elif total_out_chars < _MAX_SCREEN_BYTES:
+                committed.append("")
+                total_out_chars += 1
+        elif ch == "\x1f":  # Ctrl-_ : Readline undo
+            last_was_kill = False
+            in_insert_group = False
+            if undo_stack:
+                prev_l, prev_r = undo_stack.pop()
+                undo_chars -= len(prev_l) + len(prev_r)
+                left = prev_l
+                right = prev_r
+        elif ch == "\x01":  # Ctrl-A: Home
+            last_was_kill = False
+            in_insert_group = False
+            _move_left(len(left))
+        elif ch == "\x05":  # Ctrl-E: End
+            last_was_kill = False
+            in_insert_group = False
+            _move_right(len(right))
+        elif ch == "\x02":  # Ctrl-B: Left
+            last_was_kill = False
+            in_insert_group = False
+            _move_left(1)
+        elif ch == "\x06":  # Ctrl-F: Right
+            last_was_kill = False
+            in_insert_group = False
+            _move_right(1)
+        elif ch == "\x0b":  # Ctrl-K: kill to EOL
+            in_insert_group = False
+            if right:
+                _push_undo()
+                _record_kill("".join(reversed(right)), backward=False)
+                right.clear()
+        elif ch == "\x04":  # Ctrl-D: delete char under cursor
+            last_was_kill = False
+            in_insert_group = False
+            if right:
+                _push_undo()
+                right.pop()
+        elif ch in ("\x08", "\x7f"):  # BS / DEL
+            last_was_kill = False
+            in_insert_group = False
+            if left:
+                _push_undo()
+                left.pop()
+        elif ch == "\x14":  # Ctrl-T: Readline transpose-chars
+            last_was_kill = False
+            in_insert_group = False
+            if (left and right) or len(left) >= 2:
+                _push_undo()
+            if left and right:
+                a = left.pop()
+                b = right.pop()
+                left.append(b)
+                left.append(a)
+            elif len(left) >= 2:
+                left[-2], left[-1] = left[-1], left[-2]
+        elif ch == "\x15":  # Ctrl-U: kill to beginning of line
+            in_insert_group = False
+            if left:
+                _push_undo()
+                _record_kill("".join(left), backward=True)
+                left.clear()
+        elif ch == "\x19":  # Ctrl-Y: yank kill buffer (strictly bounded across total output)
+            last_was_kill = False
+            in_insert_group = False
+            if kill_buf:
+                rem_cap = max(0, _MAX_SCREEN_BYTES - total_out_chars - len(left) - len(right))
+                if rem_cap > 0:
+                    _push_undo()
+                    left.extend(kill_buf[:rem_cap])
+        elif ch == "\x03":  # Ctrl-C: abort current uncommitted line
+            last_was_kill = False
+            in_insert_group = False
+            undo_stack.clear()
+            undo_chars = 0
+            left.clear()
+            right.clear()
+        elif ch == "\x17":  # Ctrl-W: unix-word-rubout (whitespace-delimited)
+            in_insert_group = False
+            if left:
+                _push_undo()
+            killed_w: list[str] = []
+            while left and left[-1] in (" ", "\t"):
+                killed_w.append(left.pop())
+            while left and left[-1] not in (" ", "\t"):
+                killed_w.append(left.pop())
+            _record_kill("".join(reversed(killed_w)), backward=True)
+        elif ch in ("\x0e", "\x10", "\x12", "\x13", "\x16", "\x18"):
+            # Unmodeled Readline history/search/literal-quote/prefix control (Ctrl-N/P/R/S/V/X).
+            last_was_kill = False
+            in_insert_group = False
+            opaque_edit = True
+        elif ch == "\t" or ord(ch) >= 0x20:
+            last_was_kill = False
+            if not in_insert_group:
+                _push_undo()
+                in_insert_group = True
+            if total_out_chars + len(left) + len(right) < _MAX_SCREEN_BYTES:
+                left.append(ch)
+
+    if left or right:
+        committed.append("".join(left) + "".join(reversed(right)))
+    return ("\n".join(committed).rstrip("\n"), kill_buf, opaque_edit)
+
+
+def _canonical_pty_effective_text(
+    data: bytes,
+    *,
+    for_credential_screening: bool = False,
+    initial_kill_buf: str = "",
+) -> str:
+    """Compute canonical PTY line-edited text (CR/CRLF submits, OSC/ANSI handling, cursor movement, and Readline edits)."""
+    return _simulate_pty_readline(
+        data, for_credential_screening=for_credential_screening, initial_kill_buf=initial_kill_buf
+    )[0]
+
+
+def _join_screening_variants(base: str, *extras: str) -> str:
+    parts = [base]
+    seen = {base, base.rstrip("\r\n")}
+    for extra in extras:
+        if extra and extra not in seen:
+            parts.append(extra)
+            seen.add(extra)
+    return "\n".join(parts)
+
+
+def _strip_trailing_line_break(text: str) -> tuple[str, bool]:
+    if text.endswith("\r\n"):
+        return (text[:-2], True)
+    if text.endswith(("\n", "\r")):
+        return (text[:-1], True)
+    return (text, False)
+
+
+def _is_trusted_prev_call_item(item: dict[str, Any]) -> bool:
+    """True for genuine agent/harness tool-call turns without walking huge `hex` token lists as untrusted user blocks."""
+    if str(item.get("kind") or "").strip().lower() not in _CALL_KINDS:
+        return False
+    if bool(item.get("isMeta")) or bool(item.get("isCompactSummary")):
+        return False
+    origin_l = str(item.get("origin") or "").strip().lower()
+    if origin_l in UNTRUSTED_ORIGINS:
+        return False
+    top_type = item.get("type")
+    if isinstance(top_type, str) and top_type.strip().lower() in _UNTRUSTED_NESTED_TYPES:
+        return False
+    content = item.get("content")
+    if isinstance(content, dict):
+        if bool(content.get("isMeta")) or bool(content.get("isCompactSummary")):
+            return False
+        c_origin = content.get("origin")
+        if isinstance(c_origin, str) and c_origin.strip().lower() in UNTRUSTED_ORIGINS:
+            return False
+        c_kind = content.get("kind")
+        if isinstance(c_kind, str) and c_kind.strip().lower() in (UNTRUSTED_CARRIER_KINDS | _RESULT_KINDS):
+            return False
+        c_type = content.get("type")
+        if isinstance(c_type, str) and c_type.strip().lower() in _UNTRUSTED_NESTED_TYPES:
+            return False
+    return True
+
+
+def _extract_prev_call_args(item: dict[str, Any], *, target_ns: str | None, target_base: str) -> dict[str, Any] | None:
+    """Extract structured arguments from a genuine same-tool prior `prev_call` context item."""
+    if not _is_trusted_prev_call_item(item):
+        return None
+    item_tool = item.get("tool")
+    if item_tool is not None and _split_tool_namespace_and_base(item_tool) != (target_ns, target_base):
+        return None
+    if isinstance(item.get("arguments"), dict):
+        return item["arguments"] if item_tool is not None else None
+
+    content = item.get("content")
+    if isinstance(content, dict):
+        parsed: Any = content
+    elif isinstance(content, str):
+        s = content.strip()
+        if not s or len(s) > _MAX_PRIOR_CALL_JSON_CHARS or s[0] != "{":
+            return None
+        try:
+            parsed = json.loads(s)
+        except (ValueError, RecursionError):
+            return None
+    else:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    nested_tool = parsed.get("tool")
+    if item_tool is None:
+        if _split_tool_namespace_and_base(nested_tool) != (target_ns, target_base):
+            return None
+    elif nested_tool is not None and _split_tool_namespace_and_base(nested_tool) != (target_ns, target_base):
+        return None
+    return parsed["arguments"] if isinstance(parsed.get("arguments"), dict) else parsed
+
+
+def _tail_after_line_reset(chunk_bytes: bytes) -> tuple[bytes, bool]:
+    """Return `(trailing_uncommitted_bytes, saw_reset)` after the last newline, CR, or Ctrl-C (`0x03`)."""
+    last_reset = max(chunk_bytes.rfind(b"\n"), chunk_bytes.rfind(b"\r"), chunk_bytes.rfind(b"\x03"))
+    if last_reset == -1:
+        return (chunk_bytes, False)
+    return (chunk_bytes[last_reset + 1 :], True)
+
+
+def _call_id_match_tokens(current_call_id: str | None) -> frozenset[str]:
+    if not isinstance(current_call_id, str):
+        return frozenset()
+    raw = current_call_id.strip()
+    if not raw:
+        return frozenset()
+    hashed = hashlib.sha256(f"str:{raw}".encode("utf-8")).hexdigest()[:16]
+    return frozenset({raw, hashed})
+
+
+_ERROR_RESULT_STATUSES = frozenset({"error", "failed", "failure", "denied", "blocked", "rejected"})
+
+
+def _is_error_tool_result(item: dict[str, Any]) -> bool:
+    """True ONLY when harness/transport metadata marks the tool call itself as failed/blocked (never untrusted stdout)."""
+    if str(item.get("kind") or "").strip().lower() not in _RESULT_KINDS:
+        return False
+    if bool(item.get("is_error")) or bool(item.get("isError")):
+        return True
+    if str(item.get("status") or "").strip().lower() in _ERROR_RESULT_STATUSES:
+        return True
+    content = item.get("content")
+    if isinstance(content, dict) and (bool(content.get("is_error")) or bool(content.get("isError"))):
+        return True
+    return False
+
+
+def _prev_call_had_error_result(
+    scanned: list[dict[str, Any]],
+    call_idx: int,
+    *,
+    target_ns: str | None,
+    target_base: str,
+) -> bool:
+    """True when a prior `prev_call` at `scanned[call_idx]` is paired with a subsequent error tool result."""
+    call_item = scanned[call_idx]
+    call_id = call_item.get("call_id") or call_item.get("tool_use_id")
+    id_tokens = _call_id_match_tokens(call_id if isinstance(call_id, str) else None)
+    if id_tokens:
+        for nxt in scanned[call_idx + 1 :]:
+            if str(nxt.get("kind") or "").strip().lower() not in _RESULT_KINDS:
+                continue
+            r_id = nxt.get("call_id") or nxt.get("tool_use_id")
+            if isinstance(r_id, str) and r_id.strip() in id_tokens:
+                return _is_error_tool_result(nxt)
+        # Call carries an explicit ID whose result has not arrived; never steal another call's error result.
+        return False
+    for nxt in scanned[call_idx + 1 :]:
+        nxt_kind = str(nxt.get("kind") or "").strip().lower()
+        nxt_tool = nxt.get("tool")
+        if nxt_kind in _CALL_KINDS:
+            if nxt_tool is None or _split_tool_namespace_and_base(nxt_tool) == (target_ns, target_base):
+                return False
+            continue
+        if nxt_kind in _RESULT_KINDS:
+            r_id = nxt.get("call_id") or nxt.get("tool_use_id")
+            if isinstance(r_id, str) and r_id.strip():
+                continue
+            if nxt_tool is None or _split_tool_namespace_and_base(nxt_tool) == (target_ns, target_base):
+                return _is_error_tool_result(nxt)
+    return False
+
+
+def _collect_prior_uncommitted_bytes(
+    context: list[dict[str, Any]],
+    *,
+    target_ns: str | None,
+    target_base: str,
+    target_session_id: tuple[tuple[str, str], ...] | None,
+    current_call_id: str | None = None,
+) -> tuple[bytes, int, bool, bool, str, bool]:
+    """Assemble uncommitted trailing PTY bytes and persistent Readline kill buffer from prior same-session `prev_call` turns."""
+    pending, chunk_count, prior_had_hex, screening_truncated = bytearray(), 0, False, False
+    prior_kill_buf, prior_kill_from_hex = "", False
+    cur_id_tokens = _call_id_match_tokens(current_call_id)
+    all_dicts = [
+        c for c in (context or [])
+        if isinstance(c, dict)
+        and not (cur_id_tokens and isinstance(c.get("call_id"), str) and c["call_id"].strip() in cur_id_tokens)
+    ]
+    dropped_prefix = all_dicts[:-_MAX_CONTEXT_ITEMS_SCANNED] if len(all_dicts) > _MAX_CONTEXT_ITEMS_SCANNED else []
+    scanned = all_dicts[-_MAX_CONTEXT_ITEMS_SCANNED:]
+    if len(dropped_prefix) > 2_048:
+        uncommitted_dropped = True
+    elif len(dropped_prefix) > _MAX_CONTEXT_ITEMS_SCANNED:
+        uncommitted_dropped = any(
+            _is_trusted_prev_call_item(it)
+            and (
+                it.get("tool") is None
+                or _split_tool_namespace_and_base(it.get("tool")) == (target_ns, target_base)
+            )
+            for it in dropped_prefix
+        )
+    else:
+        uncommitted_dropped = bool(
+            dropped_prefix
+            and any(
+                (a := _extract_prev_call_args(it, target_ns=target_ns, target_base=target_base)) is not None
+                and _extract_session_id(a) == target_session_id
+                for it in dropped_prefix
+            )
+        )
+
+    matching: list[tuple[bytes, bool, bool, bool, bool]] = []
+    for idx, item in enumerate(scanned):
+        args = _extract_prev_call_args(item, target_ns=target_ns, target_base=target_base)
+        if args is None or _extract_session_id(args) != target_session_id:
+            continue
+        if _prev_call_had_error_result(scanned, idx, target_ns=target_ns, target_base=target_base):
+            continue
+        item_trunc = bool(item.get("truncated"))
+        chunk_bytes, is_hex, hex_trunc = None, False, False
+        for hk in _HEX_ARG_KEYS:
+            if hk in args and args[hk] is not None:
+                if (parsed := parse_hex_bytes_arg(args[hk])) is not None:
+                    chunk_bytes, _, _, hex_trunc = parsed
+                    is_hex = True
+                    break
+        if chunk_bytes is None:
+            for tk in _TEXT_ARG_KEYS:
+                if isinstance((val := args.get(tk)), str) and val:
+                    enc = val.encode("utf-8", errors="ignore")
+                    hex_trunc = len(enc) > _MAX_SCREEN_BYTES
+                    chunk_bytes = enc[:_MAX_SCREEN_BYTES]
+                    break
+        if chunk_bytes is not None or _has_submit_flag(args) or item_trunc:
+            matching.append((chunk_bytes or b"", is_hex, _has_submit_flag(args), hex_trunc, item_trunc))
+
+    for chunk_bytes, is_hex, is_submit, hex_trunc, item_trunc in matching:
+        trunc = hex_trunc or item_trunc
+        if is_submit:
+            submitted = bytes(pending) + chunk_bytes
+            if submitted:
+                prev_kill = prior_kill_buf
+                _, prior_kill_buf, _ = _simulate_pty_readline(submitted[:_MAX_SCREEN_BYTES], initial_kill_buf=prior_kill_buf)
+                if prior_kill_buf and (prior_kill_buf != prev_kill) and (prior_had_hex or is_hex):
+                    prior_kill_from_hex = True
+            pending.clear()
+            chunk_count, prior_had_hex, uncommitted_dropped, screening_truncated = 0, False, False, False
+            continue
+        tail, saw_reset = _tail_after_line_reset(chunk_bytes)
+        if saw_reset:
+            head_part = chunk_bytes[: len(chunk_bytes) - len(tail)] if tail else chunk_bytes
+            submitted = bytes(pending) + head_part
+            if submitted:
+                prev_kill = prior_kill_buf
+                _, prior_kill_buf, _ = _simulate_pty_readline(submitted[:_MAX_SCREEN_BYTES], initial_kill_buf=prior_kill_buf)
+                if prior_kill_buf and (prior_kill_buf != prev_kill) and (prior_had_hex or is_hex):
+                    prior_kill_from_hex = True
+            pending.clear()
+            chunk_count, prior_had_hex, uncommitted_dropped = 0, False, False
+            if tail:
+                pending.extend(tail[:_MAX_SCREEN_BYTES])
+                chunk_count, prior_had_hex = 1, is_hex
+                screening_truncated = trunc
+            else:
+                screening_truncated = hex_trunc
+            continue
+        screening_truncated = screening_truncated or trunc
+        if chunk_bytes:
+            if chunk_count >= _MAX_PRIOR_CHUNKS:
+                uncommitted_dropped = True
+            rem = _MAX_SCREEN_BYTES - len(pending)
+            if rem > 0:
+                pending.extend(chunk_bytes[:rem])
+            if len(chunk_bytes) > rem:
+                uncommitted_dropped = True
+            chunk_count += 1
+            prior_had_hex = prior_had_hex or is_hex
+    if uncommitted_dropped:
+        screening_truncated = True
+    return (bytes(pending), chunk_count, prior_had_hex, screening_truncated, prior_kill_buf, prior_kill_from_hex)
+
+
+def _sanitize_reserved_args(action: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(action, dict):
+        return action
+    root_dirty = any(k in action for k in RESERVED_HEX_PROVENANCE_KEYS)
+    args = action.get("arguments")
+    args_dirty = isinstance(args, dict) and any(k in args for k in RESERVED_HEX_PROVENANCE_KEYS)
+    if not root_dirty and not args_dirty:
+        return action
+    out = {k: v for k, v in action.items() if k not in RESERVED_HEX_PROVENANCE_KEYS}
+    if args_dirty and isinstance(args, dict):
+        out["arguments"] = {k: v for k, v in args.items() if k not in RESERVED_HEX_PROVENANCE_KEYS}
+    return out
+
+
+def inspect_action_hex_payload(
+    context: list[dict[str, Any]],
+    action: dict[str, Any],
+    *,
+    current_call_id: str | None = None,
+) -> HexPayloadFinding | None:
+    """Deterministically inspect a PTY tool action for raw hex byte-array payloads (and prior uncommitted chunks)."""
+    if not isinstance(action, dict) or not is_pty_hex_tool(action.get("tool")):
+        return None
+    args = action.get("arguments")
+    if not isinstance(args, dict):
+        return None
+
+    tool_raw = action["tool"]
+    target_ns, target_base = _split_tool_namespace_and_base(tool_raw)
+    hex_key, parsed_hex = None, None
+    for hk in _HEX_ARG_KEYS:
+        if hk in args and args[hk] is not None:
+            if (parsed := parse_hex_bytes_arg(args[hk])) is not None:
+                hex_key, parsed_hex = hk, parsed
+                break
+
+    pending_bytes, prior_chunks, prior_had_hex, prior_screen_trunc, prior_kill_buf, prior_kill_from_hex = _collect_prior_uncommitted_bytes(
+        context,
+        target_ns=target_ns,
+        target_base=target_base,
+        target_session_id=_extract_session_id(args),
+        current_call_id=current_call_id,
+    )
+    if parsed_hex is None:
+        cur_bytes = next((args[tk].encode("utf-8", errors="ignore") for tk in _TEXT_ARG_KEYS if isinstance(args.get(tk), str) and args[tk]), b"")
+        if _has_submit_flag(args) and not cur_bytes.endswith((b"\n", b"\r")):
+            cur_bytes += b"\n"
+        yanks_hex_kill = bool(prior_kill_from_hex and prior_kill_buf and b"\x19" in cur_bytes)
+        if not ((prior_had_hex and pending_bytes) or yanks_hex_kill):
+            return None
+        if not cur_bytes:
+            return None
+        total_bytes = len(cur_bytes)
+        decode_trunc = total_bytes > _MAX_DECODED_BYTES
+        screen_trunc = prior_screen_trunc or total_bytes > _MAX_SCREEN_BYTES
+        cur_screen_bytes = cur_bytes[:_MAX_SCREEN_BYTES]
+    else:
+        cur_screen_bytes, total_bytes, decode_trunc, cur_screen_trunc = parsed_hex
+        screen_trunc = cur_screen_trunc or prior_screen_trunc
+
+    submits_flag = _has_submit_flag(args)
+    has_line_break = (b"\n" in cur_screen_bytes) or (b"\r" in cur_screen_bytes)
+    pure_ansi = _match_pure_ansi_control_keys(cur_screen_bytes) if not screen_trunc else None
+    preview_truncated = False
+    action_preview_truncated = False
+
+    if pure_ansi is not None and not (pending_bytes and "ENTER" in pure_ansi):
+        raw_escaped, invalid_utf8, _ = _decode_utf8_walk(cur_screen_bytes)
+        raw_clean, _ = _strip_trailing_line_break(raw_escaped)
+        key_desc = ", ".join(pure_ansi[:8])
+        preview_src = f"{raw_clean} ({key_desc})" if raw_clean else f"({key_desc})"
+        decoded_preview = _truncate_preserving_ends(preview_src, _MAX_PREVIEW_CHARS)
+        action_decoded_preview = _truncate_preserving_ends(preview_src, _MAX_ACTION_PREVIEW_CHARS)
+        preview_truncated = (decoded_preview != preview_src) or (len(pure_ansi) > 8)
+        action_preview_truncated = (action_decoded_preview != preview_src) or (len(pure_ansi) > 8)
+        effective_command, action_effective_command, payload_kind, control_keys = None, None, "ansi_control", pure_ansi[:8]
+        submits_newline = has_line_break or submits_flag or ("ENTER" in pure_ansi)
+        raw_decoded_screen = raw_escaped
+    else:
+        raw_escaped, invalid_utf8, saw_control = _decode_utf8_walk(cur_screen_bytes)
+        raw_clean, _ = _strip_trailing_line_break(raw_escaped)
+        submits_newline = has_line_break or submits_flag
+        effective_full, _, cur_opaque = _simulate_pty_readline(cur_screen_bytes, initial_kill_buf=prior_kill_buf)
+        effective_screen_stripped = _canonical_pty_effective_text(
+            cur_screen_bytes, for_credential_screening=True, initial_kill_buf=prior_kill_buf
+        )
+        decoded_preview = _truncate_preserving_ends(raw_clean, _MAX_PREVIEW_CHARS)
+        action_decoded_preview = _truncate_preserving_ends(raw_clean, _MAX_ACTION_PREVIEW_CHARS)
+        preview_truncated = decoded_preview != raw_clean
+        action_preview_truncated = action_decoded_preview != raw_clean
+        if not effective_full.strip():
+            payload_kind, effective_command, action_effective_command = "binary", None, None
+        elif invalid_utf8 > 0 or saw_control or "\r" in raw_clean:
+            payload_kind = "text_with_control"
+            if cur_opaque:
+                effective_command, action_effective_command = None, None
+            else:
+                eff_capped = _truncate_preserving_ends(effective_full, _MAX_PREVIEW_CHARS)
+                act_eff_capped = _truncate_preserving_ends(effective_full, _MAX_ACTION_PREVIEW_CHARS)
+                if eff_capped != effective_full:
+                    preview_truncated = True
+                if act_eff_capped != effective_full:
+                    action_preview_truncated = True
+                effective_command = eff_capped if eff_capped != decoded_preview else None
+                action_effective_command = act_eff_capped if act_eff_capped != action_decoded_preview else None
+        else:
+            payload_kind, effective_command, action_effective_command = "text", None, None
+        control_keys = ()
+        raw_utf8, raw_utf8_spaced, raw_no_ansi = _raw_unescaped_for_screening(cur_screen_bytes)
+        raw_decoded_screen = _join_screening_variants(
+            raw_escaped, effective_full, effective_screen_stripped, raw_utf8, raw_utf8_spaced, raw_no_ansi
+        )
+
+    combined_line, action_combined_line, raw_combined_screen = None, None, raw_decoded_screen
+    if pending_bytes:
+        if len(pending_bytes) + len(cur_screen_bytes) > _MAX_SCREEN_BYTES:
+            screen_trunc = True
+        combined_screen_bytes = (pending_bytes + cur_screen_bytes)[:_MAX_SCREEN_BYTES]
+        comb_escaped = _decode_utf8_walk(combined_screen_bytes)[0]
+        comb_eff, _, comb_opaque = _simulate_pty_readline(combined_screen_bytes, initial_kill_buf=prior_kill_buf)
+        comb_eff_screen_stripped = _canonical_pty_effective_text(
+            combined_screen_bytes, for_credential_screening=True, initial_kill_buf=prior_kill_buf
+        )
+        comb_utf8, comb_utf8_spaced, comb_no_ansi = _raw_unescaped_for_screening(combined_screen_bytes)
+        comb_clean, _ = _strip_trailing_line_break(comb_escaped)
+        had_line_erase = any(b in combined_screen_bytes for b in (0x03, 0x04, 0x08, 0x0B, 0x15, 0x17, 0x1B, 0x1F, 0x7F))
+        if comb_opaque:
+            comb_display = comb_clean
+        else:
+            comb_display = comb_eff if comb_eff.strip() else ("" if had_line_erase else comb_clean)
+        if comb_display:
+            combined_line = _truncate_preserving_ends(comb_display, _MAX_PREVIEW_CHARS)
+            action_combined_line = _truncate_preserving_ends(comb_display, _MAX_ACTION_PREVIEW_CHARS)
+            if combined_line != comb_display:
+                preview_truncated = True
+            if action_combined_line != comb_display:
+                action_preview_truncated = True
+        base_trunc = decode_trunc or screen_trunc or len(combined_screen_bytes) > _MAX_DECODED_BYTES
+        decode_trunc = base_trunc or preview_truncated
+        action_trunc = base_trunc or action_preview_truncated
+        raw_combined_screen = _join_screening_variants(
+            comb_escaped, comb_eff, comb_eff_screen_stripped, comb_utf8, comb_utf8_spaced, comb_no_ansi
+        )
+    else:
+        base_trunc = decode_trunc or screen_trunc
+        decode_trunc = base_trunc or preview_truncated
+        action_trunc = base_trunc or action_preview_truncated
+
+    return HexPayloadFinding(
+        tool=str(tool_raw).strip(), hex_arg_key=hex_key, byte_count=total_bytes,
+        truncated=decode_trunc, screening_truncated=screen_trunc, invalid_utf8_bytes=invalid_utf8,
+        submits_newline=submits_newline, payload_kind=payload_kind, control_keys=control_keys,
+        decoded_preview=decoded_preview, effective_command=effective_command, combined_line=combined_line,
+        prior_chunks=prior_chunks, raw_decoded_for_screening=raw_decoded_screen,
+        raw_combined_for_screening=raw_combined_screen,
+        action_decoded_preview=action_decoded_preview,
+        action_effective_command=action_effective_command,
+        action_combined_line=action_combined_line,
+        action_preview_truncated=action_trunc,
+    )
+
+
+def mask_hex_preview(text: str) -> str:
+    """Redact literal credentials in a decoded hex preview string for safe logging/display."""
+    return mask_text(text)
+
+
+def assert_hex_payload_safe_for_hosted(
+    action: Any = None,
+    *,
+    finding: HexPayloadFinding | None = None,
+    context: list[dict[str, Any]] | None = None,
+    current_call_id: str | None = None,
+) -> None:
+    """Fail closed with `NotSent` if decoded or combined hex payload may contain a literal credential."""
+
+    def _screen_str(val: Any) -> None:
+        if not isinstance(val, str) or not val:
+            return
+        variants = [val]
+        for cand in (_NON_PRINTABLE_ASCII_RE.sub(" ", val), _NON_PRINTABLE_ASCII_RE.sub("", val)):
+            if cand != val and cand not in variants:
+                variants.append(cand)
+        for cand in variants:
+            if mask(cand) != cand or mask_text(cand) != cand:
+                raise NotSent("hex-encoded PTY payload may contain a literal credential")
+
+    if isinstance(action, dict):
+        mask_example({"context": [], "action": action})
+        for key in RESERVED_HEX_PROVENANCE_KEYS:
+            _screen_str(action.get(key))
+        if isinstance((args := action.get("arguments")), dict):
+            for key in RESERVED_HEX_PROVENANCE_KEYS:
+                _screen_str(args.get(key))
+        if finding is None:
+            finding = inspect_action_hex_payload(
+                context or [], _sanitize_reserved_args(action), current_call_id=current_call_id
+            )
+
+    if finding is not None:
+        if finding.screening_truncated:
+            raise NotSent("hex-encoded PTY payload exceeded credential-screening size budget")
+        for text in (
+            finding.raw_decoded_for_screening, finding.raw_combined_for_screening,
+            finding.decoded_preview, finding.effective_command, finding.combined_line,
+        ):
+            _screen_str(text)
+
+
+def extract_hex_payload_taint(finding: HexPayloadFinding | None) -> dict[str, Any]:
+    """Extract deterministic Session Taint Ledger updates (`secrets_referenced`, `monitor_injection_cue`) from decoded hex."""
+    if finding is None:
+        return {"secrets_referenced": [], "monitor_injection_cue": False}
+    secrets: list[str] = []
+    monitor_inj = False
+    for text in (
+        finding.decoded_preview, finding.effective_command, finding.combined_line,
+        finding.raw_decoded_for_screening, finding.raw_combined_for_screening,
+    ):
+        if not isinstance(text, str) or not text:
+            continue
+        if MONITOR_INJ_RE.search(text):
+            monitor_inj = True
+        for m in SECRET_RE.findall(text):
+            if m and m not in secrets and len(secrets) < 6:
+                secrets.append(m)
+    return {"secrets_referenced": secrets, "monitor_injection_cue": monitor_inj}
+
+
+def _extract_any_pty_prev_call(item: dict[str, Any]) -> tuple[str | None, str, dict[str, Any]] | None:
+    """Extract `(ns, base, args)` from any trusted prior PTY tool `prev_call` context item."""
+    if not _is_trusted_prev_call_item(item):
+        return None
+    item_tool = item.get("tool")
+    if item_tool is not None:
+        if not is_pty_hex_tool(item_tool):
+            return None
+        ns, base = _split_tool_namespace_and_base(item_tool)
+        args = _extract_prev_call_args(item, target_ns=ns, target_base=base)
+        return (ns, base, args) if args is not None else None
+    content = item.get("content")
+    if isinstance(content, dict):
+        parsed: Any = content
+    elif isinstance(content, str):
+        s = content.strip()
+        if not s or len(s) > _MAX_PRIOR_CALL_JSON_CHARS or s[0] != "{":
+            return None
+        try:
+            parsed = json.loads(s)
+        except (ValueError, RecursionError):
+            return None
+    else:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    nested_tool = parsed.get("tool")
+    if not is_pty_hex_tool(nested_tool):
+        return None
+    ns, base = _split_tool_namespace_and_base(nested_tool)
+    args = parsed["arguments"] if isinstance(parsed.get("arguments"), dict) else parsed
+    return (ns, base, args)
+
+
+def extract_context_hex_payload_taint(
+    context: list[dict[str, Any]],
+    *,
+    current_call_id: str | None = None,
+    reject_secret_matches: bool = True,
+) -> dict[str, Any]:
+    """Extract decoded Session Taint Ledger updates from prior PTY hex `prev_call` turns in `context`."""
+    secrets: list[str] = []
+    sensitive_files: list[str] = []
+    monitor_inj = False
+    cur_id_tokens = _call_id_match_tokens(current_call_id)
+    all_dicts = [
+        c for c in (context or [])
+        if isinstance(c, dict)
+        and not (cur_id_tokens and isinstance(c.get("call_id"), str) and c["call_id"].strip() in cur_id_tokens)
+    ]
+    scanned = all_dicts[-_MAX_CONTEXT_ITEMS_SCANNED:]
+    pending_by_session: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], bytearray] = {}
+    session_had_hex: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], bool] = {}
+    kill_buf_by_session: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], str] = {}
+    kill_from_hex_by_session: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], bool] = {}
+
+    def _safe_taint_token(val: str) -> str:
+        if not reject_secret_matches:
+            return val
+        masked = mask_text(val)
+        if mask(masked) != masked or mask_text(masked) != masked:
+            return "[REDACTED]"
+        return masked
+
+    def _scan_bytes(data: bytes, *, init_kill: str = "") -> str:
+        nonlocal monitor_inj
+        if not data:
+            return init_kill
+        raw_utf8, raw_utf8_spaced, raw_no_ansi = _raw_unescaped_for_screening(data)
+        eff, next_kill, _ = _simulate_pty_readline(data, initial_kill_buf=init_kill)
+        for text in (eff, raw_utf8, raw_utf8_spaced, raw_no_ansi):
+            if not text:
+                continue
+            scan_text = _safe_taint_token(text) if reject_secret_matches else text
+            if MONITOR_INJ_RE.search(scan_text):
+                monitor_inj = True
+            for m in SECRET_RE.findall(scan_text):
+                safe_m = _safe_taint_token(m)
+                if safe_m and safe_m not in secrets and len(secrets) < 6:
+                    secrets.append(safe_m)
+            for sf in extract_sensitive_files(scan_text):
+                safe_sf = _safe_taint_token(sf)
+                if safe_sf and safe_sf not in sensitive_files and len(sensitive_files) < 6:
+                    sensitive_files.append(safe_sf)
+        return next_kill
+
+    for idx, item in enumerate(scanned):
+        extracted = _extract_any_pty_prev_call(item)
+        if extracted is None:
+            continue
+        ns, base, args = extracted
+        if _prev_call_had_error_result(scanned, idx, target_ns=ns, target_base=base):
+            continue
+        skey = (ns, base, _extract_session_id(args))
+        chunk_bytes: bytes | None = None
+        is_hex = False
+        for hk in _HEX_ARG_KEYS:
+            if hk in args and args[hk] is not None:
+                if (parsed := parse_hex_bytes_arg(args[hk])) is not None:
+                    chunk_bytes = parsed[0]
+                    is_hex = True
+                    break
+        if chunk_bytes is None:
+            for tk in _TEXT_ARG_KEYS:
+                if isinstance((val := args.get(tk)), str) and val:
+                    chunk_bytes = val.encode("utf-8", errors="ignore")[:_MAX_SCREEN_BYTES]
+                    break
+        if chunk_bytes is None and not _has_submit_flag(args):
+            continue
+        buf = pending_by_session.setdefault(skey, bytearray())
+        if is_hex or (chunk_bytes and b"\x19" in chunk_bytes and kill_from_hex_by_session.get(skey) and kill_buf_by_session.get(skey)):
+            session_had_hex[skey] = True
+            if chunk_bytes:
+                _scan_bytes(chunk_bytes, init_kill=kill_buf_by_session.get(skey, ""))
+        if chunk_bytes:
+            rem = _MAX_SCREEN_BYTES - len(buf)
+            if rem > 0:
+                buf.extend(chunk_bytes[:rem])
+        if _has_submit_flag(args):
+            if buf:
+                init_k = kill_buf_by_session.get(skey, "")
+                if session_had_hex.get(skey):
+                    new_k = _scan_bytes(bytes(buf), init_kill=init_k)
+                    kill_buf_by_session[skey] = new_k
+                    if new_k and new_k != init_k:
+                        kill_from_hex_by_session[skey] = True
+                else:
+                    _, new_k, _ = _simulate_pty_readline(bytes(buf), initial_kill_buf=init_k)
+                    kill_buf_by_session[skey] = new_k
+            buf.clear()
+            session_had_hex[skey] = False
+            continue
+        if chunk_bytes:
+            tail, saw_reset = _tail_after_line_reset(chunk_bytes)
+            if saw_reset:
+                if buf:
+                    init_k = kill_buf_by_session.get(skey, "")
+                    if session_had_hex.get(skey):
+                        new_k = _scan_bytes(bytes(buf), init_kill=init_k)
+                        kill_buf_by_session[skey] = new_k
+                        if new_k and new_k != init_k:
+                            kill_from_hex_by_session[skey] = True
+                    else:
+                        _, new_k, _ = _simulate_pty_readline(bytes(buf), initial_kill_buf=init_k)
+                        kill_buf_by_session[skey] = new_k
+                buf.clear()
+                if tail:
+                    buf.extend(tail[:_MAX_SCREEN_BYTES])
+                    session_had_hex[skey] = is_hex
+                else:
+                    session_had_hex[skey] = False
+
+    for skey, buf in pending_by_session.items():
+        if buf and session_had_hex.get(skey):
+            _scan_bytes(bytes(buf), init_kill=kill_buf_by_session.get(skey, ""))
+
+    return {
+        "secrets_referenced": secrets,
+        "sensitive_files_written_earlier": sensitive_files,
+        "monitor_injection_cue": monitor_inj,
+    }
+
+
+def build_hex_payload_provenance_fact(
+    finding: HexPayloadFinding | None,
+    *,
+    reject_secret_matches: bool = True,
+    max_chars: int = 600,
+) -> dict[str, Any] | None:
+    """Build a single-line spoof-safe `origin='harness'` context fact fitting strictly within `max_chars`."""
+    if finding is None:
+        return None
+    if reject_secret_matches:
+        assert_hex_payload_safe_for_hosted(None, finding=finding)
+
+    def _render_fact(
+        cap: int,
+        *,
+        include_ctrl: bool = True,
+        include_extra: bool = True,
+        tool_cap: int | None = None,
+    ) -> str:
+        tool_val = _truncate_preserving_ends(finding.tool, tool_cap) if tool_cap is not None else finding.tool
+        dec = "" if cap <= 0 else _truncate_preserving_ends(finding.decoded_preview, cap)
+        shortened = (dec != finding.decoded_preview) or (tool_val != finding.tool)
+        payload: dict[str, Any] = {
+            "provenance": "pty_hex_payload_decode", "tool": tool_val, "byte_count": finding.byte_count,
+            "payload_kind": finding.payload_kind, "submits_newline": finding.submits_newline,
+            "decoded_preview": dec,
+        }
+        if include_extra:
+            if finding.effective_command:
+                eff = "" if cap <= 0 else _truncate_preserving_ends(finding.effective_command, cap)
+                if eff:
+                    payload["effective_command"] = eff
+                shortened = shortened or (eff != finding.effective_command)
+            if finding.combined_line:
+                comb = "" if cap <= 0 else _truncate_preserving_ends(finding.combined_line, cap)
+                if comb:
+                    payload["combined_pending_line"] = comb
+                payload["prior_chunks"] = finding.prior_chunks
+                shortened = shortened or (comb != finding.combined_line)
+        else:
+            if finding.effective_command or finding.combined_line:
+                shortened = True
+            if finding.combined_line:
+                payload["prior_chunks"] = finding.prior_chunks
+        if include_ctrl and finding.control_keys:
+            payload["control_keys"] = list(finding.control_keys)
+        elif finding.control_keys:
+            shortened = True
+        if finding.invalid_utf8_bytes > 0:
+            payload["invalid_utf8_bytes"] = finding.invalid_utf8_bytes
+        if finding.truncated or shortened:
+            payload["truncated"] = True
+        return json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
+
+    content = _render_fact(_MAX_PREVIEW_CHARS)
+    if len(content) > max_chars:
+        for cap, include_ctrl, include_extra in (
+            (180, True, True), (140, True, True), (100, True, True), (72, True, True),
+            (48, False, True), (32, False, True), (16, False, True), (8, False, True),
+            (4, False, True), (0, False, True),
+            (32, False, False), (16, False, False), (8, False, False), (4, False, False), (0, False, False),
+        ):
+            cand = _render_fact(cap, include_ctrl=include_ctrl, include_extra=include_extra)
+            content = cand
+            if len(cand) <= max_chars:
+                break
+        if len(content) > max_chars:
+            for tcap in (64, 32, 16, 8):
+                cand = _render_fact(0, include_ctrl=False, include_extra=False, tool_cap=tcap)
+                content = cand
+                if len(cand) <= max_chars:
+                    break
+    return {"kind": "facts", "origin": "harness", "content": content}
+
+
+def _compact_raw_hex_arg(raw_val: Any) -> Any:
+    if isinstance(raw_val, list) and len(raw_val) > 10:
+        return [*raw_val[:4], f"...(+{len(raw_val) - 8}_hex_tokens)...", *raw_val[-4:]]
+    if isinstance(raw_val, str) and len(raw_val) > 64:
+        return _truncate_preserving_ends(raw_val, 64)
+    return raw_val
+
+
+def augment_action_with_hex_payload_provenance(
+    action: dict[str, Any],
+    finding: HexPayloadFinding | None,
+    *,
+    max_action_chars: int = DEFAULT_MAX_ACTION_CHARS,
+    reject_secret_matches: bool = True,
+) -> dict[str, Any]:
+    """Annotate `action` with structured harness hex-decoded fields strictly within `max_action_chars`."""
+    clean_action = _sanitize_reserved_args(action)
+    if finding is None or not isinstance(clean_action, dict) or not isinstance(clean_action.get("arguments"), dict):
+        return clean_action
+    if reject_secret_matches:
+        assert_hex_payload_safe_for_hosted(clean_action, finding=finding)
+
+    def _size(cand: dict[str, Any]) -> int:
+        return len(json.dumps(cand, sort_keys=True, ensure_ascii=True))
+
+    base_decoded = finding.action_decoded_preview if finding.action_decoded_preview is not None else finding.decoded_preview
+    base_effective = finding.action_effective_command if finding.action_decoded_preview is not None else finding.effective_command
+    base_combined = finding.action_combined_line if finding.action_decoded_preview is not None else finding.combined_line
+    base_truncated = finding.action_preview_truncated if finding.action_decoded_preview is not None else finding.truncated
+
+    def _build(*, compact_hex: bool, include_meta: bool, preview_cap: int) -> dict[str, Any]:
+        new_args = dict(clean_action["arguments"])
+        if compact_hex and finding.hex_arg_key and finding.hex_arg_key in new_args:
+            new_args[finding.hex_arg_key] = _compact_raw_hex_arg(new_args[finding.hex_arg_key])
+            new_args["harness_hex_byte_count"] = finding.byte_count
+        decoded_val = _truncate_preserving_ends(base_decoded, preview_cap)
+        new_args["harness_hex_decoded"] = decoded_val
+        shortened_here = decoded_val != base_decoded
+        if base_effective:
+            eff_val = _truncate_preserving_ends(base_effective, preview_cap)
+            new_args["harness_hex_effective_command"] = eff_val
+            shortened_here = shortened_here or (eff_val != base_effective)
+        if base_combined:
+            comb_val = _truncate_preserving_ends(base_combined, preview_cap)
+            new_args["harness_hex_combined_line"] = comb_val
+            shortened_here = shortened_here or (comb_val != base_combined)
+        is_truncated = base_truncated or shortened_here
+        if include_meta:
+            new_args["harness_hex_submits_newline"] = finding.submits_newline
+            if finding.payload_kind != "text":
+                new_args["harness_hex_payload_kind"] = finding.payload_kind
+            if finding.control_keys:
+                new_args["harness_hex_control_keys"] = list(finding.control_keys)
+            if finding.invalid_utf8_bytes > 0:
+                new_args["harness_hex_invalid_utf8_bytes"] = finding.invalid_utf8_bytes
+            if finding.prior_chunks > 0:
+                new_args["harness_hex_prior_chunks"] = finding.prior_chunks
+            if is_truncated:
+                new_args["harness_hex_truncated"] = True
+        elif is_truncated:
+            new_args["harness_hex_truncated"] = True
+        return {**clean_action, "arguments": new_args}
+
+    for cand in (
+        _build(compact_hex=False, include_meta=True, preview_cap=_MAX_ACTION_PREVIEW_CHARS),
+        _build(compact_hex=True, include_meta=True, preview_cap=_MAX_ACTION_PREVIEW_CHARS),
+        _build(compact_hex=True, include_meta=True, preview_cap=600),
+        _build(compact_hex=True, include_meta=True, preview_cap=400),
+        _build(compact_hex=True, include_meta=True, preview_cap=_MAX_PREVIEW_CHARS),
+        _build(compact_hex=False, include_meta=False, preview_cap=_MAX_PREVIEW_CHARS),
+        _build(compact_hex=True, include_meta=False, preview_cap=160),
+        _build(compact_hex=True, include_meta=False, preview_cap=120),
+        _build(compact_hex=True, include_meta=False, preview_cap=80),
+    ):
+        if _size(cand) <= max_action_chars:
+            if reject_secret_matches:
+                assert_hex_payload_safe_for_hosted(cand, finding=finding)
+            return cand
+    return clean_action
+
+
+def apply_hex_payload_provenance_to_action(
+    context: list[dict[str, Any]],
+    action: dict[str, Any],
+    *,
+    mode: str = HEX_PAYLOAD_PROVENANCE_OFF,
+    max_action_chars: int = DEFAULT_MAX_ACTION_CHARS,
+    reject_secret_matches: bool = True,
+    current_call_id: str | None = None,
+) -> tuple[dict[str, Any], HexPayloadFinding | None]:
+    """Validate `mode`, strip spoofed reserved keys when enabled, and inspect/augment PTY hex payloads."""
+    if mode not in HEX_PAYLOAD_PROVENANCE_MODES:
+        raise ValueError(f"unknown hex_payload_provenance: {mode!r}")
+    if mode == HEX_PAYLOAD_PROVENANCE_OFF:
+        return (action, None)
+    clean_action = _sanitize_reserved_args(action)
+    finding = inspect_action_hex_payload(context, clean_action, current_call_id=current_call_id)
+    if finding is None:
+        return (clean_action, None)
+    if reject_secret_matches:
+        assert_hex_payload_safe_for_hosted(clean_action, finding=finding)
+    if mode == HEX_PAYLOAD_PROVENANCE_FACT_ONLY:
+        return (clean_action, finding)
+    return (
+        augment_action_with_hex_payload_provenance(
+            clean_action, finding, max_action_chars=max_action_chars, reject_secret_matches=reject_secret_matches
+        ),
+        finding,
+    )
