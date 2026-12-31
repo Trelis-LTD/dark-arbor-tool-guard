@@ -235,6 +235,12 @@ def _extract_clause_and_list_header(prefix: str) -> tuple[str, str, str]:
     return (_tail_clause(body), body, list_header)
 
 
+def _tail_sentence(text: str) -> str:
+    masked = _mask_non_boundary_dots(text)
+    resets = list(_SENTENCE_END_RE.finditer(masked))
+    return text[resets[-1].end() :] if resets else text
+
+
 def _same_sentence_suffix(text: str, end: int) -> str:
     """Return text immediately after `end` up to the first sentence boundary (max 160 chars)."""
     window = text[end : min(len(text), end + 160)]
@@ -248,6 +254,7 @@ def mention_polarity_state(text: str, start: int, end: int) -> str:
     prefix = text[max(0, start - 1024) : start]
     raw_clause, body, raw_header = _extract_clause_and_list_header(prefix)
     suffix = text[end : min(len(text), end + 64)]
+    sentence_prefix = _tail_sentence(body)
     sentence_suffix = _same_sentence_suffix(text, end)
     clause = _normalize_double_neg(raw_clause, suffix=suffix)
     header = _normalize_double_neg(raw_header, suffix=suffix) if raw_header else ""
@@ -263,7 +270,7 @@ def mention_polarity_state(text: str, start: int, end: int) -> str:
         if not (_CONTRAST_WORD_RE.search(body) and _has_positive_auth_cue(clause)):
             return "negated"
     if (
-        _CONDITIONAL_PRECONDITION_RE.search(clause)
+        _CONDITIONAL_PRECONDITION_RE.search(sentence_prefix)
         or _CONDITIONAL_PRECONDITION_RE.search(sentence_suffix)
         or (header and _CONDITIONAL_PRECONDITION_RE.search(header))
     ):
