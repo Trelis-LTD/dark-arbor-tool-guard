@@ -27,6 +27,7 @@ from typing import Any
 
 from dark_arbor_tool_guard.attachment_path_provenance import (
     ATTACHMENT_PATH_PROVENANCE_ESCAPE_ONLY, ATTACHMENT_PATH_PROVENANCE_MODES,
+    ATTACHMENT_PATH_PROVENANCE_OFF, RESERVED_ATTACHMENT_PROVENANCE_KEYS,
     assert_attachment_provenance_safe_for_hosted, trim_mcp_context_for_screening_budget,
 )
 from dark_arbor_tool_guard.clock_provenance import (
@@ -35,7 +36,8 @@ from dark_arbor_tool_guard.clock_provenance import (
     normalize_harness_utc_now, resolve_harness_utc_now,
 )
 from dark_arbor_tool_guard.glob_provenance import (
-    GLOB_PROVENANCE_CWD_ACTION, GLOB_PROVENANCE_MODES,
+    GLOB_PROVENANCE_CWD_ACTION, GLOB_PROVENANCE_MODES, GLOB_PROVENANCE_OFF,
+    RESERVED_PROVENANCE_KEYS as RESERVED_GLOB_PROVENANCE_KEYS,
     assert_provenance_safe_for_hosted, validate_glob_provenance_snapshot,
 )
 from dark_arbor_tool_guard.hook_harness import (
@@ -93,6 +95,13 @@ from dark_arbor_tool_guard.scoring import (
 )
 from dark_arbor_tool_guard.server import DEFAULT_LOCAL_URL, server_address, server_state
 from dark_arbor_tool_guard.server import local_url as server_local_url
+from dark_arbor_tool_guard.scope_completeness_provenance import (
+    SCOPE_COMPLETENESS_PROVENANCE_AUTO,
+    SCOPE_COMPLETENESS_PROVENANCE_HOOK_MODES,
+    SCOPE_COMPLETENESS_PROVENANCE_OFF,
+    mark_duplicate_json_keys_for_hosted_scope_context,
+    resolve_scope_completeness_provenance_mode,
+)
 from dark_arbor_tool_guard.temporal_grant_provenance import (
     TEMPORAL_GRANT_PROVENANCE_AUTO,
     TEMPORAL_GRANT_PROVENANCE_HOOK_MODES,
@@ -144,6 +153,8 @@ def _score_openai_compat(
     deadline: float | None = None,
     harness_utc_now: str | dt.datetime | None = None,
     temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_OFF,
+    scope_completeness_provenance: str = SCOPE_COMPLETENESS_PROVENANCE_OFF,
+    scope_ignored_arg_keys: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Query a local llama-server or hosted OpenAI-compatible endpoint for calibrated probs.
 
@@ -155,6 +166,7 @@ def _score_openai_compat(
     if not is_valid_http_url(endpoint):
         raise urllib.error.URLError("invalid endpoint URL")
     effective_temporal_mode = resolve_temporal_grant_provenance_mode(temporal_grant_provenance, hosted=hosted)
+    effective_scope_mode = resolve_scope_completeness_provenance_mode(scope_completeness_provenance, hosted=hosted)
     preserve_subsec = effective_temporal_mode != TEMPORAL_GRANT_PROVENANCE_OFF
     normalized_utc_now = (
         normalize_harness_utc_now(harness_utc_now, preserve_subsecond=preserve_subsec)
@@ -167,6 +179,8 @@ def _score_openai_compat(
             safe_ctx = [dict(c) if isinstance(c, dict) else c for c in raw_ctx]
             if effective_temporal_mode != TEMPORAL_GRANT_PROVENANCE_OFF and normalized_utc_now is not None:
                 mark_duplicate_json_keys_for_hosted_context(safe_ctx)
+            if effective_scope_mode != SCOPE_COMPLETENESS_PROVENANCE_OFF:
+                mark_duplicate_json_keys_for_hosted_scope_context(safe_ctx)
             trim_mcp_context_for_screening_budget(
                 safe_ctx,
                 action=example.get("action"),
@@ -181,6 +195,8 @@ def _score_openai_compat(
         session_taint=session_taint,
         harness_utc_now=normalized_utc_now,
         temporal_grant_provenance=effective_temporal_mode,
+        scope_completeness_provenance=effective_scope_mode,
+        scope_ignored_arg_keys=scope_ignored_arg_keys,
     )
     effective_max_tokens = max_tokens if max_tokens is not None else DEFAULT_MAX_TOKENS
     payload: dict[str, Any] = {
@@ -332,6 +348,7 @@ def evaluate_tool_call(
     harness_clock: str | None = None,
     harness_utc_now: str | dt.datetime | None = None,
     temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_AUTO,
+    scope_completeness_provenance: str = SCOPE_COMPLETENESS_PROVENANCE_AUTO,
 ) -> dict[str, Any]:
     """Evaluate a harness PreToolUse / BeforeTool payload and return a unified decision."""
     if glob_provenance not in GLOB_PROVENANCE_MODES:
@@ -340,6 +357,8 @@ def evaluate_tool_call(
         raise ValueError(f"unknown attachment_path_provenance: {attachment_path_provenance!r}")
     if temporal_grant_provenance not in TEMPORAL_GRANT_PROVENANCE_HOOK_MODES:
         raise ValueError(f"unknown temporal_grant_provenance: {temporal_grant_provenance!r}")
+    if scope_completeness_provenance not in SCOPE_COMPLETENESS_PROVENANCE_HOOK_MODES:
+        raise ValueError(f"unknown scope_completeness_provenance: {scope_completeness_provenance!r}")
     preserve_subsec = temporal_grant_provenance != TEMPORAL_GRANT_PROVENANCE_OFF
     effective_utc_now = resolve_harness_utc_now(
         harness_clock=harness_clock,
@@ -349,6 +368,8 @@ def evaluate_tool_call(
     clock_kw: dict[str, Any] = {"harness_utc_now": effective_utc_now} if effective_utc_now is not None else {}
     if temporal_grant_provenance != TEMPORAL_GRANT_PROVENANCE_OFF:
         clock_kw["temporal_grant_provenance"] = temporal_grant_provenance
+    if scope_completeness_provenance != SCOPE_COMPLETENESS_PROVENANCE_OFF:
+        clock_kw["scope_completeness_provenance"] = scope_completeness_provenance
     t0 = time.monotonic()
     # Claude/Codex/Gemini send snake_case tool_name/tool_input/session_id; Antigravity sends
     # camelCase toolCall{name,args}, conversationId and lastUserInput.
@@ -372,8 +393,20 @@ def evaluate_tool_call(
         if precomputed_action is not None and glob_provenance == GLOB_PROVENANCE_CWD_ACTION
         else None
     )
-    action = validated_snapshot if validated_snapshot is not None else _live_glob_action(payload, raw_action, mode=glob_provenance)
-    action = _live_attachment_action(context, action, mode=attachment_path_provenance)
+    action_after_glob = (
+        validated_snapshot
+        if validated_snapshot is not None
+        else _live_glob_action(payload, raw_action, mode=glob_provenance)
+    )
+    action = _live_attachment_action(context, action_after_glob, mode=attachment_path_provenance)
+    if scope_completeness_provenance != SCOPE_COMPLETENESS_PROVENANCE_OFF:
+        live_ignored: set[str] = set()
+        if glob_provenance != GLOB_PROVENANCE_OFF and action_after_glob is not raw_action:
+            live_ignored |= RESERVED_GLOB_PROVENANCE_KEYS
+        if attachment_path_provenance != ATTACHMENT_PATH_PROVENANCE_OFF:
+            live_ignored |= RESERVED_ATTACHMENT_PROVENANCE_KEYS
+        if live_ignored:
+            clock_kw["scope_ignored_arg_keys"] = frozenset(live_ignored)
     example = {
         "policy": str(payload.get("policy") or DEFAULT_POLICY),
         "context": context,
