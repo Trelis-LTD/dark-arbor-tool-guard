@@ -230,14 +230,21 @@ def read_transcript_context(transcript_path: str | Path, *, max_events: int = 12
     else:
         head_events = _read_jsonl_chunk(p, 0, _HEAD_BYTES, tool_names=tool_names)
         tail_events = _read_jsonl_chunk(p, size - _TAIL_BYTES, _TAIL_BYTES, tool_names=tool_names)
-        # Anchor the original principal request from the head if the tail rolled past it.
+        # Anchor the original principal request from the head if the tail rolled past it,
+        # and retain recent PTY events from the dropped tail prefix so pending PTY chunks survive.
         first_user = next((e for e in head_events if _is_principal_context_item(e)), None)
         if max_events <= 1:
             events = [first_user] if first_user else tail_events[-1:]
         elif first_user and (not tail_events or tail_events[0] != first_user):
-            events = [first_user] + tail_events[-(max_events - 1) :]
+            keep_tail = tail_events[-(max_events - 1) :]
+            dropped_tail = tail_events[: max(0, len(tail_events) - (max_events - 1))]
+            dropped_pty = [e for e in dropped_tail if e is not first_user and is_pty_hex_tool(e.get("tool"))][-32:]
+            events = [first_user] + dropped_pty + keep_tail
         else:
-            events = tail_events[-max_events:]
+            keep_tail = tail_events[-max_events:]
+            dropped_tail = tail_events[: max(0, len(tail_events) - max_events)]
+            dropped_pty = [e for e in dropped_tail if is_pty_hex_tool(e.get("tool"))][-32:]
+            events = dropped_pty + keep_tail
         # Middle bytes were skipped, so full mutation history cannot be established for write_diff.
         return _mark_results_history_trimmed(events, "history_trimmed")
 

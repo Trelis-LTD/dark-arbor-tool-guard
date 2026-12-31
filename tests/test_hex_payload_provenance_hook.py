@@ -481,6 +481,55 @@ def test_mcp_proxy_multi_chunk_hex_and_ring_buffer_eviction(tmp_path: Path, monk
         )
     assert seen_hook and '"harness_hex_combined_line": "echo firstsecond"' in seen_hook[0]
 
+    # 1f. Large >164 KiB transcript still retains pending PTY prefix from the 128 KiB tail!
+    t_big = tmp_path / "big_pty_hook.jsonl"
+    big_lines = [json.dumps({"type": "user", "message": {"content": "Long session"}})]
+    for i in range(40):
+        big_lines.append(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": f"tu_pad_{i}", "name": "read_screen", "input": {"pad": "x" * 5000}}]}}))
+    big_lines.append(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tu_big_p1", "name": "shell_send", "input": {"session_id": "s_bigt", "hex": _to_hex("echo first")}}]}}))
+    big_lines.append(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu_big_p1", "content": "ok"}]}}))
+    for i in range(8):
+        big_lines.append(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": f"tu_br{i}", "name": "read_screen", "input": {"seq": i}}]}}))
+        big_lines.append(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"tu_br{i}", "content": "screen"}]}}))
+    t_big.write_text("\n".join(big_lines) + "\n", encoding="utf-8")
+    assert t_big.stat().st_size > 170_000
+    seen_hook.clear()
+    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_cap_hook):
+        evaluate_tool_call(
+            {
+                "session_id": "sess-big-pty",
+                "transcript_path": str(t_big),
+                "tool_name": "shell_send",
+                "tool_input": {"session_id": "s_bigt", "hex": _to_hex("second\n")},
+            },
+            backend="api",
+            mode="enforce",
+            api_url="https://guard.example/v1/chat/completions",
+            api_key="tk_live_example_12345678",
+        )
+    assert seen_hook and '"harness_hex_combined_line": "echo firstsecond"' in seen_hook[0]
+
+    # 1g. Incremental two-batch transcript (`cat .e` confirmed in batch 1, `nv\n` confirmed in batch 2) persists `.env`!
+    t_inc = tmp_path / "inc_hex_split.jsonl"
+    t_inc.write_text(
+        "\n".join([
+            json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tu_i1", "name": "shell_send", "input": {"session_id": "s_inc", "hex": _to_hex("cat .e")}}]}}),
+            json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu_i1", "content": "ok"}]}}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    sum_b1 = update_session_taint("sess-inc-split", transcript_path=t_inc)
+    assert ".env" not in sum_b1["secrets_referenced"]
+    with t_inc.open("a", encoding="utf-8") as fh:
+        fh.write(
+            "\n".join([
+                json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tu_i2", "name": "shell_send", "input": {"session_id": "s_inc", "hex": _to_hex("nv\n")}}]}}),
+                json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu_i2", "content": "ok"}]}}),
+            ]) + "\n"
+        )
+    sum_b2 = update_session_taint("sess-inc-split", transcript_path=t_inc)
+    assert ".env" in sum_b2["secrets_referenced"]
+
     # 2. Long TUI / pager / REPL / plain-text sessions across >16 calls never get locked out in enforce mode.
     seen.clear()
     with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_allow_then_capture):

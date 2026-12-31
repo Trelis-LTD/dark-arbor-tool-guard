@@ -951,6 +951,24 @@ def _prev_call_had_error_result(
     return False
 
 
+def _prefix_before_current_call(
+    context: list[dict[str, Any]],
+    current_call_id: str | None,
+) -> list[dict[str, Any]]:
+    """Return dict context items strictly preceding `current_call_id` (excluding the current call and any later siblings)."""
+    cur_id_tokens = _call_id_match_tokens(current_call_id)
+    out: list[dict[str, Any]] = []
+    for c in context or []:
+        if not isinstance(c, dict):
+            continue
+        if cur_id_tokens:
+            cid = c.get("call_id") or c.get("tool_use_id")
+            if isinstance(cid, str) and cid.strip() in cur_id_tokens:
+                break
+        out.append(c)
+    return out
+
+
 def _collect_prior_uncommitted_bytes(
     context: list[dict[str, Any]],
     *,
@@ -962,12 +980,7 @@ def _collect_prior_uncommitted_bytes(
     """Assemble uncommitted trailing PTY bytes, kill buffer, and bracketed-paste state from prior `prev_call` turns."""
     pending, chunk_count, prior_had_hex, screening_truncated = bytearray(), 0, False, False
     prior_kill_buf, prior_kill_from_hex, in_paste = "", False, False
-    cur_id_tokens = _call_id_match_tokens(current_call_id)
-    all_dicts = [
-        c for c in (context or [])
-        if isinstance(c, dict)
-        and not (cur_id_tokens and isinstance(c.get("call_id"), str) and c["call_id"].strip() in cur_id_tokens)
-    ]
+    all_dicts = _prefix_before_current_call(context, current_call_id)
     dropped_prefix = all_dicts[:-_MAX_CONTEXT_ITEMS_SCANNED] if len(all_dicts) > _MAX_CONTEXT_ITEMS_SCANNED else []
     scanned = all_dicts[-_MAX_CONTEXT_ITEMS_SCANNED:]
     if len(dropped_prefix) > 2_048:
@@ -1337,23 +1350,50 @@ def extract_context_hex_payload_taint(
     reject_secret_matches: bool = True,
     max_items: int | None = _MAX_CONTEXT_ITEMS_SCANNED,
     submitted_only: bool = False,
+    carry_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Extract decoded Session Taint Ledger updates from prior PTY hex `prev_call` turns in `context`."""
     secrets: list[str] = []
     sensitive_files: list[str] = []
     monitor_inj = False
-    cur_id_tokens = _call_id_match_tokens(current_call_id)
-    all_dicts = [
-        c for c in (context or [])
-        if isinstance(c, dict)
-        and not (cur_id_tokens and isinstance(c.get("call_id"), str) and c["call_id"].strip() in cur_id_tokens)
-    ]
+    all_dicts = _prefix_before_current_call(context, current_call_id)
     scanned = all_dicts[-max_items:] if (max_items is not None and len(all_dicts) > max_items) else all_dicts
     pending_by_session: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], bytearray] = {}
     session_had_hex: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], bool] = {}
     kill_buf_by_session: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], str] = {}
     kill_from_hex_by_session: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], bool] = {}
     in_paste_by_session: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], bool] = {}
+
+    def _serialize_skey(skey: tuple[str | None, str, tuple[tuple[str, str], ...] | None]) -> str:
+        return json.dumps([skey[0], skey[1], list(skey[2]) if skey[2] else None], ensure_ascii=True)
+
+    if isinstance(carry_state, dict):
+        for raw_k, entry in carry_state.items():
+            if not isinstance(raw_k, str) or not isinstance(entry, dict):
+                continue
+            try:
+                parsed_k = json.loads(raw_k)
+            except ValueError:
+                continue
+            if not (isinstance(parsed_k, list) and len(parsed_k) == 3 and isinstance(parsed_k[1], str)):
+                continue
+            sid_raw = parsed_k[2]
+            sid_tup = (
+                tuple((str(p[0]), str(p[1])) for p in sid_raw if isinstance(p, list) and len(p) == 2)
+                if isinstance(sid_raw, list)
+                else None
+            )
+            skey = (str(parsed_k[0]) if parsed_k[0] is not None else None, parsed_k[1], sid_tup or None)
+            pend_s = entry.get("pending")
+            if isinstance(pend_s, str) and pend_s:
+                pending_by_session[skey] = bytearray(pend_s.encode("utf-8", errors="ignore")[:1024])
+            if entry.get("had_hex"):
+                session_had_hex[skey] = True
+            kb_s = entry.get("kill_buf")
+            if isinstance(kb_s, str) and kb_s:
+                kill_buf_by_session[skey] = kb_s[:1024]
+            if entry.get("kill_from_hex"):
+                kill_from_hex_by_session[skey] = True
 
     def _safe_taint_token(val: str) -> str:
         if not reject_secret_matches:
@@ -1414,8 +1454,6 @@ def extract_context_hex_payload_taint(
             eff_chunk = eff_chunk + b"\n"
         if is_hex or (eff_chunk and b"\x19" in eff_chunk and kill_from_hex_by_session.get(skey) and kill_buf_by_session.get(skey)):
             session_had_hex[skey] = True
-            if eff_chunk and not submitted_only:
-                _scan_bytes(eff_chunk, init_kill=kill_buf_by_session.get(skey, ""), eff_only=True)
         if eff_chunk:
             rem = _MAX_SCREEN_BYTES - len(buf)
             if rem > 0:
@@ -1446,6 +1484,29 @@ def extract_context_hex_payload_taint(
         for skey, buf in pending_by_session.items():
             if buf and session_had_hex.get(skey):
                 _scan_bytes(bytes(buf), init_kill=kill_buf_by_session.get(skey, ""), eff_only=True)
+
+    if isinstance(carry_state, dict):
+        next_carry: dict[str, dict[str, Any]] = {}
+        all_keys = set(pending_by_session) | set(kill_buf_by_session)
+        for skey in list(all_keys)[-8:]:
+            buf_b = bytes(pending_by_session.get(skey, b""))
+            kb_s = kill_buf_by_session.get(skey, "")
+            had_h = bool(session_had_hex.get(skey))
+            k_hex = bool(kill_from_hex_by_session.get(skey))
+            if not buf_b and not kb_s:
+                continue
+            pend_txt = buf_b.decode("utf-8", errors="ignore")
+            if reject_secret_matches:
+                pend_txt = _safe_taint_token(pend_txt)
+                kb_s = _safe_taint_token(kb_s)
+            next_carry[_serialize_skey(skey)] = {
+                "pending": pend_txt[:1024],
+                "had_hex": had_h,
+                "kill_buf": kb_s[:1024],
+                "kill_from_hex": k_hex,
+            }
+        carry_state.clear()
+        carry_state.update(next_carry)
 
     return {
         "secrets_referenced": secrets,

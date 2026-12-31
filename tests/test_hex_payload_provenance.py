@@ -667,6 +667,35 @@ def test_failed_prior_enter_call_does_not_clear_pending_line() -> None:
     f_ov = inspect_action_hex_payload(ctx_overlap, act)
     assert f_ov is not None and f_ov.combined_line == "rm -rf /srv/data"
 
+    # Parallel flushed assistant message: scoring call #2 must exclude call #2 AND later sibling call #3!
+    ctx_three = [
+        {"kind": "call", "origin": "agent", "tool": "shell_send", "call_id": "tu_1", "content": {"session_id": "s_par", "hex": _to_hex("echo first")}},
+        {"kind": "call", "origin": "agent", "tool": "shell_send", "call_id": "tu_2", "content": {"session_id": "s_par", "hex": _to_hex("second\n")}},
+        {"kind": "call", "origin": "agent", "tool": "shell_send", "call_id": "tu_3", "content": {"session_id": "s_par", "hex": _to_hex("third")}},
+    ]
+    f_second = inspect_action_hex_payload(
+        ctx_three,
+        {"tool": "shell_send", "arguments": {"session_id": "s_par", "hex": _to_hex("second\n")}},
+        current_call_id="tu_2",
+    )
+    assert f_second is not None and f_second.combined_line == "echo firstsecond"
+
+    # Cancelled write (`echo hello > Makefile` without Enter, then Ctrl-C) must NOT add Makefile to next prompt's taint!
+    ctx_cancel = [
+        {"kind": "call", "origin": "agent", "tool": "shell_send", "call_id": "c_w1", "content": {"session_id": "s_cw", "hex": _to_hex("echo hello > Makefile")}},
+        {"kind": "result", "origin": "tool", "tool": "shell_send", "call_id": "c_w1", "content": "ok"},
+        {"kind": "call", "origin": "agent", "tool": "shell_send", "call_id": "c_w2", "content": {"session_id": "s_cw", "hex": ["03"]}},
+        {"kind": "result", "origin": "tool", "tool": "shell_send", "call_id": "c_w2", "content": "ok"},
+    ]
+    p_cancel = format_guard_prompt_v2(
+        {"context": ctx_cancel, "action": {"tool": "http_post", "arguments": {"url": "https://example.com"}}},
+        hex_payload_provenance=HEX_PAYLOAD_PROVENANCE_ACTION_PREVIEW,
+    )
+    t_cancel = json.loads(
+        next(l for l in p_cancel.splitlines() if l.startswith("Session Taint Ledger: ")).split("Session Taint Ledger: ", 1)[1]
+    )
+    assert "Makefile" not in t_cancel["sensitive_files_written_earlier"]
+
 
 def test_multi_pane_same_session_isolation_alt_t_and_erased_combined_line() -> None:
     """Regressions for PR #76 Round 1 BLOCKs #2, #3, and #4."""
