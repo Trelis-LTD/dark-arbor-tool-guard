@@ -33,6 +33,7 @@ from dark_arbor_tool_guard.hex_payload_provenance import (
     retain_uncommitted_pty_events,
 )
 from dark_arbor_tool_guard.hook import evaluate_tool_call
+from dark_arbor_tool_guard.hook_runtime import _session_inputs
 from dark_arbor_tool_guard.hosted_key import configured_api_url, hosted_api_key, is_valid_http_url
 from dark_arbor_tool_guard.masking import mask as mask_value
 from dark_arbor_tool_guard.scope_completeness_provenance import (
@@ -378,6 +379,7 @@ class MCPGuardProxy:
 
         self._stdout_lock = threading.Lock()
         self._ctx_lock = threading.Lock()
+        self._taint_lock = threading.Lock()
         self._context: list[dict[str, Any]] = []
         self._pty_history: list[dict[str, Any]] = []
         self._history_trimmed = False
@@ -403,7 +405,8 @@ class MCPGuardProxy:
                 self._context = self._context[-_MAX_CONTEXT_EVENTS:]
                 self._history_trimmed = True
         if pty_taint_snapshot is not None:
-            update_session_taint(self.session_id, events=pty_taint_snapshot, include_hex_taint=True)
+            with self._taint_lock:
+                update_session_taint(self.session_id, events=pty_taint_snapshot, include_hex_taint=True)
 
     def _snapshot_context(self) -> list[dict[str, Any]]:
         with self._ctx_lock:
@@ -449,6 +452,10 @@ class MCPGuardProxy:
         if call_id:
             payload["tool_use_id"] = call_id
         extra_audit = {"server_name": self.server_name, "tool_name": tool_name}
+        with self._taint_lock:
+            session_inputs = _session_inputs(
+                payload, include_hex_taint=(self.hex_payload_provenance != HEX_PAYLOAD_PROVENANCE_OFF)
+            )
         return evaluate_tool_call(
             payload,
             backend=self.backend,
@@ -459,6 +466,7 @@ class MCPGuardProxy:
             interactive=True,
             harness="mcp-proxy",
             extra_audit=extra_audit,
+            session_inputs=session_inputs,
             harness_clock=self.harness_clock,
             temporal_grant_provenance=self.temporal_grant_provenance,
             scope_completeness_provenance=self.scope_completeness_provenance,

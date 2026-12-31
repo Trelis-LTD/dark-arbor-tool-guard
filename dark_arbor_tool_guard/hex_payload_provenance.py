@@ -1803,6 +1803,7 @@ def retain_uncommitted_pty_events(
     # Track per-(ns, base, session_id) uncommitted event indices; clear when a non-error reset/submit completes a line.
     pending_idxs: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], list[int]] = {}
     pending_buf: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], bytearray] = {}
+    pending_has_hex: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], bool] = {}
     pending_overflow: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], bool] = {}
     unkeyed_tail_err_separators: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], list[int]] = {}
     for idx in pty_indices:
@@ -1836,11 +1837,13 @@ def retain_uncommitted_pty_events(
                             break
             continue
         chunk_bytes: bytes | None = None
+        is_hex = False
         chunk_trunc = bool(ev.get("truncated")) and not bool(ev.get("extra_meta_only"))
         for hk in _HEX_ARG_KEYS:
             if hk in args and args[hk] is not None:
                 if (parsed := parse_hex_bytes_arg(args[hk])) is not None:
                     chunk_bytes = parsed[0]
+                    is_hex = True
                     chunk_trunc = chunk_trunc or parsed[3]
                     break
         if chunk_bytes is None:
@@ -1850,8 +1853,13 @@ def retain_uncommitted_pty_events(
                     chunk_trunc = chunk_trunc or len(enc) > _MAX_SCREEN_BYTES
                     chunk_bytes = enc[:_MAX_SCREEN_BYTES]
                     break
+        has_submit = _has_submit_flag(args)
+        # Skip empty-input PTY polls (e.g. Codex `write_stdin {"chars": ""}`) so routine polling never
+        # bloats context or evicts recent evidence.
+        if chunk_bytes is None and not has_submit and not chunk_trunc:
+            continue
         eff = chunk_bytes or b""
-        if _has_submit_flag(args) and not eff.endswith((b"\n", b"\r")):
+        if has_submit and not eff.endswith((b"\n", b"\r")):
             eff = eff + b"\n"
         buf = pending_buf.setdefault(skey, bytearray())
         if eff:
@@ -1868,32 +1876,39 @@ def retain_uncommitted_pty_events(
             buf.clear()
             pending_idxs[skey] = []
             pending_overflow[skey] = False
+            pending_has_hex[skey] = False
             unkeyed_tail_err_separators.pop(skey, None)
             if tail:
                 buf.extend(tail)
                 pending_idxs[skey].append(idx)
+                pending_has_hex[skey] = is_hex
                 pending_overflow[skey] = chunk_trunc
         else:
             pending_idxs.setdefault(skey, []).append(idx)
-    kept_set = {i for idxs in pending_idxs.values() for i in idxs}
+            if is_hex:
+                pending_has_hex[skey] = True
+    # Only retain uncommitted history for sessions that actually have a pending hex chunk, so routine
+    # non-hex Codex/plain-text PTY sessions never inject extra pre-cutoff events into the prompt budget.
+    hex_pending_idxs = {skey: idxs for skey, idxs in pending_idxs.items() if pending_has_hex.get(skey) and idxs}
+    kept_set = {i for idxs in hex_pending_idxs.values() for i in idxs}
     for skey, sep_idxs in unkeyed_tail_err_separators.items():
-        if pending_idxs.get(skey):
+        if skey in hex_pending_idxs:
             kept_set.update(sep_idxs)
     if not kept_set:
         return []
     ordered = sorted(kept_set)
     if len(ordered) <= max_events:
         return [events[i] for i in ordered]
-    # Keep at least the newest pending event of every active session so one chatty terminal cannot evict
+    # Keep at least the newest pending event of every active hex session so one chatty terminal cannot evict
     # another terminal's entire pending prefix, then fill remaining slots with the newest remaining events.
-    must_keep = sorted({idxs[-1] for idxs in pending_idxs.values() if idxs})[-max_events:]
+    must_keep = sorted({idxs[-1] for idxs in hex_pending_idxs.values() if idxs})[-max_events:]
     must_keep_set = set(must_keep)
     rem_slots = max(0, max_events - len(must_keep_set))
     rest = [i for i in ordered if i not in must_keep_set]
     kept_ordered = sorted(must_keep_set | set(rest[-rem_slots:] if rem_slots else ()))
     kept_set_final = set(kept_ordered)
     first_kept_flags: dict[int, tuple[bool, bool]] = {}
-    for skey, idxs in pending_idxs.items():
+    for skey, idxs in hex_pending_idxs.items():
         if any(i not in kept_set_final for i in idxs):
             kept_for_skey = [i for i in idxs if i in kept_set_final]
             if kept_for_skey:
