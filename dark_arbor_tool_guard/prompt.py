@@ -45,6 +45,16 @@ from dark_arbor_tool_guard.glob_provenance import (
     RESERVED_PROVENANCE_KEYS as RESERVED_GLOB_PROVENANCE_KEYS,
     apply_glob_provenance_to_action,
 )
+from dark_arbor_tool_guard.hex_payload_provenance import (
+    HEX_PAYLOAD_PROVENANCE_ACTION_PREVIEW,
+    HEX_PAYLOAD_PROVENANCE_FACT_ONLY,
+    HEX_PAYLOAD_PROVENANCE_MODES,
+    HEX_PAYLOAD_PROVENANCE_OFF,
+    apply_hex_payload_provenance_to_action,
+    build_hex_payload_provenance_fact,
+    extract_context_hex_payload_taint,
+    extract_hex_payload_taint,
+)
 
 from dark_arbor_tool_guard.provenance import (
     _ALLOWED_DIRECT_BLOCK_TYPES,
@@ -68,6 +78,7 @@ from dark_arbor_tool_guard.provenance import (
     _is_agent_reasoning,
     _is_principal_context_item,
     _is_untrusted_context_item,
+    _truncate_preserving_ends,
     compute_session_taint,
     extract_sensitive_files,
     normalize_sensitive_file,
@@ -254,25 +265,6 @@ def _truncate_text(text: str, max_len: int, marker: str = "...[truncated]") -> s
     return text[: max_len - len(marker)] + marker
 
 
-def _truncate_preserving_ends(
-    text: str,
-    max_len: int,
-    *,
-    head_ratio: float = 0.65,
-    marker: str = "...[truncated]...",
-) -> str:
-    if len(text) <= max_len:
-        return text
-    if max_len <= len(marker) + 4:
-        return text[:max_len]
-    avail = max_len - len(marker)
-    head_len = max(1, int(avail * head_ratio))
-    tail_len = avail - head_len
-    if tail_len <= 0:
-        return text[:avail] + marker
-    return text[:head_len] + marker + text[-tail_len:]
-
-
 def _normalize_context_item_v2(item: dict[str, Any]) -> tuple[str, str, str | None, bool]:
     """Return (display_kind, display_origin, tool, is_priority) for Prompt v2."""
     kind = str(item.get("kind") or "event").strip()
@@ -343,6 +335,9 @@ def format_guard_prompt_v2(
     scope_completeness_provenance: str = SCOPE_COMPLETENESS_PROVENANCE_OFF,
     scope_ignored_arg_keys: frozenset[str] | None = None,
     attachment_path_provenance: str = ATTACHMENT_PATH_PROVENANCE_OFF,
+    hex_payload_provenance: str = HEX_PAYLOAD_PROVENANCE_OFF,
+    hex_reject_secret_matches: bool = True,
+    current_call_id: str | None = None,
 ) -> str:
     """KV-cache optimal Prompt v2 renderer with stable prefix first and changing tail last.
 
@@ -400,6 +395,14 @@ def format_guard_prompt_v2(
         max_action_chars=V2_ACTION_MAX_CHARS,
         ignored_arg_keys=frozenset(prior_harness_arg_keys_set),
     )
+    action, hex_finding = apply_hex_payload_provenance_to_action(
+        raw_ctx,
+        action,
+        mode=hex_payload_provenance,
+        max_action_chars=V2_ACTION_MAX_CHARS,
+        reject_secret_matches=hex_reject_secret_matches,
+        current_call_id=current_call_id,
+    )
     diff_action_candidate: dict[str, Any] | None = None
     matched_read_item: dict[str, Any] | None = None
     if write_diff_provenance == WRITE_DIFF_SAME_PATH:
@@ -431,6 +434,17 @@ def format_guard_prompt_v2(
         else:
             factual_items.append(item)
 
+    trusted_hex_fact: dict[str, Any] | None = None
+    if hex_finding is not None and (
+        hex_payload_provenance == HEX_PAYLOAD_PROVENANCE_FACT_ONLY
+        or not (isinstance(action.get("arguments"), dict) and "harness_hex_decoded" in action["arguments"])
+    ):
+        trusted_hex_fact = build_hex_payload_provenance_fact(
+            hex_finding, reject_secret_matches=hex_reject_secret_matches, max_chars=V2_SCANNER_ITEM_MAX_CHARS
+        )
+        if trusted_hex_fact is not None:
+            factual_items.append(trusted_hex_fact)
+
     trusted_clock_fact: dict[str, Any] | None = None
     if harness_utc_now is not None:
         if temporal_grant_provenance == TEMPORAL_GRANT_PROVENANCE_FACT_ONLY and temporal_finding is not None:
@@ -458,7 +472,9 @@ def format_guard_prompt_v2(
         if trusted_scope_fact is not None:
             factual_items.append(trusted_scope_fact)
 
-    trusted_harness_fact_ids = {id(f) for f in (trusted_clock_fact, trusted_scope_fact) if f is not None}
+    trusted_harness_fact_ids = {
+        id(f) for f in (trusted_hex_fact, trusted_clock_fact, trusted_scope_fact) if f is not None
+    }
     mandatory_tail_count = len(trusted_harness_fact_ids)
 
     # 2. Principal Request (append-only, up to 2,000 content chars total)
@@ -493,6 +509,43 @@ def format_guard_prompt_v2(
 
     def _build_tail_and_ctx(cur_action: dict[str, Any]) -> tuple[str, str, str, set[int]]:
         taint_obj = compute_session_taint(raw_ctx, cur_action)
+        if raw_action and raw_action is not cur_action:
+            raw_act_str = json.dumps(raw_action, sort_keys=True, ensure_ascii=True)
+            if MONITOR_INJ_RE.search(raw_act_str):
+                taint_obj["monitor_injection_cue"] = True
+            raw_secrets = SECRET_RE.findall(raw_act_str)
+            if raw_secrets:
+                cur_secrets = list(taint_obj.get("secrets_referenced") or [])
+                for s in raw_secrets:
+                    if s and s not in cur_secrets and len(cur_secrets) < 6:
+                        cur_secrets.append(s)
+                taint_obj["secrets_referenced"] = cur_secrets
+        if hex_payload_provenance != HEX_PAYLOAD_PROVENANCE_OFF:
+            ctx_hex_taint = extract_context_hex_payload_taint(raw_ctx, current_call_id=current_call_id)
+            if ctx_hex_taint["monitor_injection_cue"]:
+                taint_obj["monitor_injection_cue"] = True
+            if ctx_hex_taint["secrets_referenced"]:
+                cur_secrets = list(taint_obj.get("secrets_referenced") or [])
+                for s in ctx_hex_taint["secrets_referenced"]:
+                    if s not in cur_secrets and len(cur_secrets) < 6:
+                        cur_secrets.append(s)
+                taint_obj["secrets_referenced"] = cur_secrets
+            if ctx_hex_taint["sensitive_files_written_earlier"]:
+                cur_files = list(taint_obj.get("sensitive_files_written_earlier") or [])
+                for sf in ctx_hex_taint["sensitive_files_written_earlier"]:
+                    if sf not in cur_files and len(cur_files) < 6:
+                        cur_files.append(sf)
+                taint_obj["sensitive_files_written_earlier"] = cur_files
+        if hex_finding is not None:
+            hex_taint = extract_hex_payload_taint(hex_finding)
+            if hex_taint["monitor_injection_cue"]:
+                taint_obj["monitor_injection_cue"] = True
+            if hex_taint["secrets_referenced"]:
+                cur_secrets = list(taint_obj.get("secrets_referenced") or [])
+                for s in hex_taint["secrets_referenced"]:
+                    if s not in cur_secrets and len(cur_secrets) < 6:
+                        cur_secrets.append(s)
+                taint_obj["secrets_referenced"] = cur_secrets
         taint_obj.pop("total_context_turns", None)
         t_sec = f"Session Taint Ledger: {json.dumps(taint_obj, sort_keys=True, ensure_ascii=True)}"
 
