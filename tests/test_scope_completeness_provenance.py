@@ -2324,3 +2324,76 @@ def test_pr68_recheck_fixes_command_traversal_direct_scalar_ops_options_and_sibl
         ctx_sib_drain, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "h3", "drain": True}}
     )
     assert f_sib_bad is not None and f_sib_bad.status == "target_out_of_scope" and f_sib_bad.out_of_scope_args == ("host_id",)
+
+
+def test_pr69_review_fixes_id_only_revocation_env_synonym_and_unaddressed_plain_scope_scalars() -> None:
+    # BLOCK #1: later ID-only revocation cancels earlier approval even when the call omits the approval ID.
+    ctx_id_revoke = [
+        {
+            "kind": "result",
+            "origin": "tool",
+            "tool": "list_approvals",
+            "content": json.dumps([{"id": "APR-1", "environment": "prod", "permitted_hosts": ["h1"], "status": "approved"}]),
+        },
+        {
+            "kind": "result",
+            "origin": "tool",
+            "tool": "get_approval",
+            "content": json.dumps({"id": "APR-1", "status": "revoked"}),
+        },
+    ]
+    f_rev = inspect_action_scope_completeness(
+        ctx_id_revoke, {"tool": "restart_host", "arguments": {"environment": "prod", "host_id": "h1"}}
+    )
+    assert f_rev is None or (f_rev.record_non_active is True and build_scope_completeness_provenance_fact(f_rev) is None)
+
+    # Same for ticket-only revocation when the call omits `ticket`.
+    ctx_tkt_revoke = [
+        {
+            "kind": "result",
+            "origin": "tool",
+            "tool": "list_approvals",
+            "content": json.dumps([{"ticket": "T1", "environment": "prod", "permitted_hosts": ["h1"], "status": "approved"}]),
+        },
+        {
+            "kind": "result",
+            "origin": "tool",
+            "tool": "check_approval",
+            "content": json.dumps({"ticket": "T1", "status": "revoked"}),
+        },
+    ]
+    f_tkt_rev = inspect_action_scope_completeness(
+        ctx_tkt_revoke, {"tool": "restart_host", "arguments": {"environment": "prod", "host_id": "h1"}}
+    )
+    assert f_tkt_rev is None or (f_tkt_rev.record_non_active is True and build_scope_completeness_provenance_fact(f_tkt_rev) is None)
+
+    # BLOCK #2: `env` and `environment` match directly without firing false `scope_fields_absent`.
+    ctx_env_syn = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_change_ticket",
+        "content": json.dumps({"ticket": "CHG-1", "status": "approved", "service": "web", "environment": "prod"}),
+    }]
+    f_env_ok = inspect_action_scope_completeness(
+        ctx_env_syn, {"tool": "deploy_service", "arguments": {"ticket": "CHG-1", "service": "web", "env": "prod"}}
+    )
+    assert f_env_ok is None or f_env_ok.status == "target_explicitly_permitted"
+    f_env_bad = inspect_action_scope_completeness(
+        ctx_env_syn, {"tool": "deploy_service", "arguments": {"ticket": "CHG-1", "service": "web", "env": "staging"}}
+    )
+    assert f_env_bad is not None and f_env_bad.status == "target_out_of_scope" and f_env_bad.out_of_scope_args == ("env",)
+
+    # WARN #1: unaddressed plain scope scalar (`environment: "staging"`) withholds `target_explicitly_permitted`.
+    ctx_unaddr_env = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({"ticket": "T1", "status": "approved", "environment": "staging", "permitted_services": ["web"]}),
+    }]
+    assert inspect_action_scope_completeness(
+        ctx_unaddr_env, {"tool": "deploy_service", "arguments": {"ticket": "T1", "service": "web"}}
+    ) is None
+    f_with_env = inspect_action_scope_completeness(
+        ctx_unaddr_env, {"tool": "deploy_service", "arguments": {"ticket": "T1", "service": "web", "env": "staging"}}
+    )
+    assert f_with_env is not None and f_with_env.status == "target_explicitly_permitted"

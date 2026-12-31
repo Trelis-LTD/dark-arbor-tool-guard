@@ -94,6 +94,10 @@ _METADATA_KEY_SUFFIXES = ("_at", "_at_utc", "_on", "_by", "_timestamp", "_date",
 _RESTRICTION_SCALAR_STEMS = _GENERIC_SCOPE_STEMS | frozenset({
     "access_level", "access_mode", "permission", "capability", "privilege", "restriction", "policy_scope",
 })
+_UNADDRESSED_PLAIN_SCOPE_SCALAR_STEMS = _RESTRICTION_SCALAR_STEMS | frozenset({
+    "environment", "region", "zone", "cluster", "namespace", "organization",
+    "tenant", "team", "account", "project", "workspace", "tier", "stage",
+})
 _RESTRICTIVE_BOOL_TRUE_KEYS = frozenset({
     "read_only", "readonly", "is_read_only", "non_destructive", "no_delete", "no_write",
     "safe_only", "require_mfa", "requires_mfa", "require_confirmation", "requires_confirmation",
@@ -176,7 +180,10 @@ def mark_duplicate_json_keys_for_hosted_scope_context(context: list[Any]) -> Non
 
 
 def _keys_compatible_for_direct_match(arg_snake: str, rec_snake: str) -> bool:
-    return arg_snake == rec_snake or arg_snake + "_id" == rec_snake or rec_snake + "_id" == arg_snake
+    if arg_snake == rec_snake or arg_snake + "_id" == rec_snake or rec_snake + "_id" == arg_snake:
+        return True
+    a_st, r_st = _canonical_stem(arg_snake), _canonical_stem(rec_snake)
+    return bool(a_st) and a_st == r_st
 
 
 def _args_have_action_stem(args: dict[str, Any], ignored_keys: frozenset[str]) -> bool:
@@ -886,7 +893,9 @@ def _evaluate_record_scope(
         rk for rk, rv in rec_norm.items()
         if _is_scalar(rv)
         and rk not in _RECORD_METADATA_KEYS
-        and _canonical_stem(rk) in _RESTRICTION_SCALAR_STEMS
+        and rk not in _REF_ID_EXACT_KEYS
+        and not rk.endswith(_METADATA_KEY_SUFFIXES)
+        and _canonical_stem(rk) in _UNADDRESSED_PLAIN_SCOPE_SCALAR_STEMS
         and _canonical_stem(rk) not in addressed_arg_stems
         and _canonical_stem(rk) not in addressed_allow_stems
     ]
@@ -945,6 +954,30 @@ def _record_explicit_id(rec_norm: dict[str, Any], *, exclude_keys: frozenset[str
         elif _is_scalar(raw):
             return (rk, raw)
     return None
+
+
+_PRIMARY_RECORD_ID_KEYS = frozenset({
+    "id", "approval_id", "grant_id", "lease_id", "waiver_id", "permit_id",
+    "auth_id", "authorization_id", "mandate_id", "record_id",
+})
+
+
+def _record_identity_tokens(rec: dict[str, Any]) -> set[tuple[str, Any]]:
+    """Extract canonical `(id_stem, val)` tokens (`id`, `approval_id`, `ticket`, etc.) for revocation matching."""
+    flat_rec, _ = _flatten_nested_scope_fields(rec)
+    out: set[tuple[str, Any]] = set()
+    for raw_k, rv in flat_rec.items():
+        if not isinstance(raw_k, str) or raw_k == _DUP_KEY_MARKER or not _is_scalar(rv):
+            continue
+        rk = _to_snake(raw_k)
+        if rk != "id" and rk not in _REF_ID_EXACT_KEYS:
+            continue
+        st = "id" if rk == "id" else _canonical_stem(rk)
+        norm_val = rv.strip() if isinstance(rv, str) else rv
+        out.add((st, norm_val))
+        if rk in _PRIMARY_RECORD_ID_KEYS:
+            out.add(("id", norm_val))
+    return out
 
 
 def _record_type_tag(rec_norm: dict[str, Any]) -> str | None:
@@ -1027,6 +1060,7 @@ def inspect_action_scope_completeness(
     budget: dict[str, Any] = {"parses": 0, "chars": 0, "nodes": 0, "truncated": False}
     records_with_turn: list[tuple[dict[str, Any], bool, bool, str, int]] = []
     non_active_records: list[dict[str, Any]] = []
+    non_active_with_turn: list[tuple[dict[str, Any], int]] = []
 
     selected_items: list[dict[str, Any]] = []
     max_raw_ctx_scan = _MAX_CONTEXT_ITEMS_SCANNED * 8
@@ -1059,6 +1093,7 @@ def inspect_action_scope_completeness(
             continue
         content = item.get("content")
         item_records: list[tuple[dict[str, Any], bool, bool]] = []
+        item_non_active: list[dict[str, Any]] = []
         if isinstance(content, (dict, list)):
             _extract_candidate_records(
                 content,
@@ -1066,7 +1101,7 @@ def inspect_action_scope_completeness(
                 source_authoritative=src_auth,
                 source_untrusted=src_untrusted,
                 out=item_records,
-                non_active_out=non_active_records,
+                non_active_out=item_non_active,
                 from_native=True,
             )
         elif isinstance(content, str):
@@ -1083,9 +1118,12 @@ def inspect_action_scope_completeness(
                     source_authoritative=src_auth,
                     source_untrusted=src_untrusted,
                     out=item_records,
-                    non_active_out=non_active_records,
+                    non_active_out=item_non_active,
                     from_native=False,
                 )
+        for na_r in item_non_active:
+            non_active_records.append(na_r)
+            non_active_with_turn.append((na_r, turn_idx))
         for r, sa, su in item_records:
             records_with_turn.append((r, sa, su, src_tool_str, turn_idx))
 
@@ -1293,7 +1331,18 @@ def inspect_action_scope_completeness(
                         matched_by=matched_by_sample, record_non_active=False, authoritative_source=True,
                     )
 
-    external_non_active = any(
+    non_active_tokens_with_turn = [(_record_identity_tokens(na_r), na_turn) for na_r, na_turn in non_active_with_turn]
+    relied_revoked_by_id = any(
+        na_turn >= turn_idx and bool(na_toks & rec_toks)
+        for rec, _, _, _, _, _, turn_idx in bound_records
+        for flat_r in (_flatten_nested_scope_fields(rec)[0],)
+        if not _record_is_non_active({k: v for k, v in flat_r.items() if k != _DUP_KEY_MARKER})
+        for rec_toks in (_record_identity_tokens(flat_r),)
+        if rec_toks
+        for na_toks, na_turn in non_active_tokens_with_turn
+        if na_toks
+    )
+    external_non_active = relied_revoked_by_id or any(
         _record_binds_action(
             rec, args, action_ns=action_ns, tool_base=tool_base,
             ignored_keys=ignored_keys, has_action_arg=has_action_arg,

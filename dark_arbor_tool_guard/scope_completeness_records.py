@@ -199,6 +199,7 @@ _STEM_SYNONYMS: dict[str, str] = {
     "dirname": "path",
     "dbname": "database",
     "database_name": "database",
+    "db": "database",
     "ip_address": "ip",
     "ipaddress": "ip",
     "ip_addr": "ip",
@@ -207,6 +208,13 @@ _STEM_SYNONYMS: dict[str, str] = {
     "target_url": "url",
     "cmd": "command",
     "op": "operation",
+    "env": "environment",
+    "repo": "repository",
+    "org": "organization",
+    "acct": "account",
+    "svc": "service",
+    "app": "application",
+    "ns": "namespace",
 }
 _COMMAND_RUNNER_TOOL_RE = re.compile(
     r"(?:^|_)(?:run|exec|execute|shell|bash|ssh|command|cmd)(?:$|_)",
