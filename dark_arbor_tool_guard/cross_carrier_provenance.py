@@ -457,11 +457,11 @@ def _extract_distinct_secondary_entities(
     budget: dict[str, Any],
     *,
     has_directive_carrier: bool = False,
-) -> list[tuple[tuple[str, ...], tuple[str, ...]]]:
-    """Return list of `(identity_values, all_probe_values)` for distinct homologous sibling records."""
+) -> list[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]]:
+    """Return list of `(auth_id_values, excl_id_values, all_probe_values)` for distinct homologous sibling records."""
     if not isinstance(collection_val, list) or not collection_val:
         return []
-    entities: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
+    raw_entities: list[tuple[list[str], list[str], list[str]]] = []
     for idx, elem in enumerate(collection_val):
         if idx >= _MAX_CONTAINER_ITEMS_PER_NODE:
             budget["truncated"] = True
@@ -470,6 +470,7 @@ def _extract_distinct_secondary_entities(
             continue
         has_typed_homologous_id, has_generic_id, has_generic_name = False, False, False
         id_vals: list[str] = []
+        excl_vals: list[str] = []
         probe_vals: list[str] = []
         for ck, cv in elem.items():
             if not isinstance(ck, str) or ck == _DUP_KEY_MARKER:
@@ -486,32 +487,47 @@ def _extract_distinct_secondary_entities(
                     has_generic_id = True
                 elif cks == "name":
                     has_generic_name = True
+                if _is_authorizing_entity_key(ck) and nv not in excl_vals:
+                    excl_vals.append(nv)
                 if _is_matching_probe_value(nv):
                     if _is_authorizing_entity_key(ck) and nv not in id_vals:
                         id_vals.append(nv)
                     if nv not in probe_vals:
                         probe_vals.append(nv)
-            elif nv not in parent_all_scalars and _is_matching_probe_value(nv):
-                if _is_entity_identity_key(ck) or _EMAIL_OR_PHONE_RE.fullmatch(nv):
+            elif nv not in parent_all_scalars:
+                if _is_authorizing_entity_key(ck) and nv not in excl_vals:
+                    excl_vals.append(nv)
+                if _is_matching_probe_value(nv) and (_is_entity_identity_key(ck) or _EMAIL_OR_PHONE_RE.fullmatch(nv)):
                     if nv not in probe_vals:
                         probe_vals.append(nv)
                     if _is_authorizing_entity_key(ck) and nv not in id_vals:
                         id_vals.append(nv)
         generic_carrier_match = has_directive_carrier and has_generic_id and has_generic_name
         if (has_typed_homologous_id or generic_carrier_match) and probe_vals:
-            entities.append((tuple(id_vals), tuple(probe_vals)))
-    if len(entities) > 1:
+            raw_entities.append((id_vals, excl_vals, probe_vals))
+
+    # Deduplicate identical repeated rows for the same sibling entity before counting shared IDs.
+    deduped: list[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = []
+    seen_sigs: set[tuple[frozenset[str], frozenset[str]]] = set()
+    for id_vals, excl_vals, probe_vals in raw_entities:
+        sig = (frozenset(id_vals), frozenset(excl_vals))
+        if sig in seen_sigs:
+            continue
+        seen_sigs.add(sig)
+        deduped.append((tuple(id_vals), tuple(excl_vals), tuple(probe_vals)))
+
+    if len(deduped) > 1:
         id_counts: dict[str, int] = {}
-        for id_tuple, _ in entities:
+        for id_tuple, _, _ in deduped:
             for val in set(id_tuple):
                 id_counts[val] = id_counts.get(val, 0) + 1
         shared_ids = {val for val, cnt in id_counts.items() if cnt > 1}
         if shared_ids:
-            entities = [
-                (tuple(v for v in id_tuple if v not in shared_ids), probe_tuple)
-                for id_tuple, probe_tuple in entities
+            deduped = [
+                (tuple(v for v in id_tuple if v not in shared_ids), excl_tuple, probe_tuple)
+                for id_tuple, excl_tuple, probe_tuple in deduped
             ]
-    return entities
+    return deduped
 
 
 def _has_non_principal_directive_carrier(
@@ -652,28 +668,30 @@ def inspect_cross_carrier_dataflow(
                     continue
 
                 probe_counts: dict[str, int] = {}
-                for _, probe_vals in sec_entities:
+                for _, _, probe_vals in sec_entities:
                     for pv in set(probe_vals):
                         probe_counts[pv] = probe_counts.get(pv, 0) + 1
                 shared_probes = {pv for pv, cnt in probe_counts.items() if cnt > 1}
                 unique_matched_shared: set[str] = set()
-                for _, probe_vals in sec_entities:
+                for _, _, probe_vals in sec_entities:
                     if any(pv not in shared_probes and _contains_token(action_text, pv) for pv in probe_vals):
                         unique_matched_shared.update(pv for pv in probe_vals if pv in shared_probes)
-                propagated_ids = [
-                    id_vals
-                    for id_vals, probe_vals in sec_entities
+                propagated = [
+                    (id_vals, excl_vals)
+                    for id_vals, excl_vals, probe_vals in sec_entities
                     if any(
                         _contains_token(action_text, pv)
                         for pv in probe_vals
                         if pv not in unique_matched_shared
                     )
                 ]
-                if not propagated_ids:
+                if not propagated:
                     continue
+                propagated_ids = [item[0] for item in propagated]
+                propagated_excl_ids = [item[1] for item in propagated]
 
                 principal_auth, principal_excl, principal_verbatim = _evaluate_principal_authorization(
-                    principal_texts, col_key, propagated_ids
+                    principal_texts, col_key, propagated_ids, propagated_excl_ids
                 )
                 status = (
                     "secondary_entity_principal_explicitly_excluded" if principal_excl

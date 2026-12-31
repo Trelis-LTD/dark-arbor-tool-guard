@@ -34,7 +34,7 @@ _DIRECT_OBJ_BETWEEN_RE = re.compile(
 )
 
 _RESTRICTION_SUFFIX_RE = re.compile(
-    r"\A\s*(?:redaction|redacting|masking|scrubbing|sanitization|anonymization|filtering|"
+    r"\A[\s\"'’”`)\]]*(?:redaction|redacting|masking|scrubbing|sanitization|anonymization|filtering|"
     r"removal|deletion|exclusion|omission|validation|verification|approval|review|checks?|"
     r"policy|policies|rules?|restrictions?|limits?|confidentiality|privacy|security|"
     r"consent|sign[- ]?off|handling|gating|controls?|"
@@ -54,7 +54,8 @@ _NEGATION_RE = re.compile(
 )
 
 _POST_NEGATION_RE = re.compile(
-    r"\A\s*(?:rows?|entries?|records?|items?|data|section|appendix|table|fields?|context)?\s*"
+    r"\A[\s\"'’”`)\]]*"
+    r"(?:rows?|entries?|records?|items?|data|section|appendix|table|fields?|context)?\s*"
     r"(?:(?:should|must|shall|can|may|will|are|is|were|be)\s+not|"
     r"(?:shouldn['’]t|mustn['’]t|can['’]t|won['’]t|aren['’]t|isn['’]t)|"
     r"(?:(?:are|is|be|remain|stay|must\s+be|should\s+be)\s+)?(?:excluded|omitted|dropped|removed|skipped|"
@@ -123,24 +124,31 @@ _AMBIGUOUS_AND_INCLUDE_RE = re.compile(
 )
 _CONDITIONAL_PRECONDITION_RE = re.compile(
     r"\b(?:"
-    r"only\s+(?:after|if|when|once|with|upon)\b|"
-    r"(?:pending|awaiting|subject\s+to|contingent\s+(?:on|upon)|conditional\s+(?:on|upon)|unless)\b|"
-    r"(?:after|upon|once|if|when|provided(?:\s+that)?|assuming(?:\s+that)?)\s+"
+    r"if|unless|once|in\s+case|provided(?:\s+that)?|assuming(?:\s+that)?|"
+    r"only\s+(?:after|if|when|once|with|upon|where)|"
+    r"pending|awaiting|subject\s+to|contingent\s+(?:on|upon)|conditional\s+(?:on|upon)|"
+    r"(?:after|upon|when)\s+"
     r"(?:(?:you|we|they|it|legal|security|compliance|finance|management|the\s+\w+|\w+)\s+){0,4}"
     r"(?:approv(?:e|es|ed|al|ing)|sign(?:s|ed|ing)?[- ]?off|clear(?:s|ed|ance|ing)?|consent(?:s|ed|ing)?|"
     r"permi(?:t|ts|tted|ssion)|authoriz(?:e|es|ed|ation)|confirm(?:s|ed|ation|ing)?|review(?:s|ed|ing)?|"
-    r"verif(?:y|ies|ied|ication)|vet(?:s|ted|ting)?|greenlight(?:s|ed)?|agree(?:s|d)?|allow(?:s|ed)?|grant(?:s|ed)?)\b|"
+    r"verif(?:y|ies|ied|ication)|vet(?:s|ted|ting)?|greenlight(?:s|ed)?|agree(?:s|d)?|allow(?:s|ed)?|"
+    r"grant(?:s|ed)?|opt(?:s|ed|ing)?[- ]?in)|"
     r"(?:requires?|needs?|get|obtain|seek|wait(?:ing)?\s+(?:for|on))\s+(?:[\w-]+\s+){0,4}"
-    r"(?:approval|sign[- ]?off|clearance|consent|permission|authorization|review|confirmation)\b"
-    r")",
+    r"(?:approval|sign[- ]?off|clearance|consent|permission|authorization|review|confirmation|opt[- ]?in)"
+    r")\b",
     re.I | re.ASCII,
 )
 _SENTENCE_END_RE = re.compile(r"[.;!?\n]", re.ASCII)
+_SHORT_NUM_UNIT_RE = re.compile(
+    r"\A\s*(?:sections?|pages?|lines?|items?|rows?|bullets?|points?|days?|hours?|minutes?|seconds?|"
+    r"months?|years?|weeks?|times?|more|less|percent|%)\b",
+    re.I | re.ASCII,
+)
 
 
 def boundary_pattern(needle: str) -> re.Pattern[str]:
-    prefix = r"(?<![A-Za-z0-9])" if needle[0].isalnum() else ""
-    suffix = r"(?![A-Za-z0-9])" if needle[-1].isalnum() else ""
+    prefix = r"(?<![A-Za-z0-9_])" if (needle[0].isalnum() or needle[0] == "_") else ""
+    suffix = r"(?![A-Za-z0-9_]|-[A-Za-z0-9])" if (needle[-1].isalnum() or needle[-1] == "_") else ""
     return re.compile(prefix + re.escape(needle) + suffix, re.I | re.ASCII)
 
 
@@ -285,9 +293,15 @@ def mention_polarity_state(text: str, start: int, end: int) -> str:
     return "unclear"
 
 
-def _apply_turn_mentions(ptxt: str, needles: tuple[str, ...], cur_state: str | None) -> tuple[str | None, bool]:
+def _apply_turn_mentions(
+    ptxt: str,
+    needles: tuple[str, ...],
+    cur_state: str | None,
+    *,
+    excl_only_needles: tuple[str, ...] = (),
+) -> tuple[str | None, bool]:
     """Update chronological authorization state across all mentions in a single Principal turn."""
-    events: list[tuple[int, int, str]] = []
+    events: list[tuple[int, int, str, bool]] = []
     seen_spans: set[tuple[int, int]] = set()
     for needle in needles:
         for m in boundary_pattern(needle).finditer(ptxt):
@@ -295,20 +309,32 @@ def _apply_turn_mentions(ptxt: str, needles: tuple[str, ...], cur_state: str | N
             if span in seen_spans:
                 continue
             seen_spans.add(span)
-            events.append((m.start(), m.end(), mention_polarity_state(ptxt, m.start(), m.end())))
+            events.append((m.start(), m.end(), mention_polarity_state(ptxt, m.start(), m.end()), False))
+    for needle in excl_only_needles:
+        for m in boundary_pattern(needle).finditer(ptxt):
+            span = (m.start(), m.end())
+            if span in seen_spans:
+                continue
+            if len(needle) <= 2 and needle.isdigit() and _SHORT_NUM_UNIT_RE.match(ptxt, m.end()):
+                continue
+            st = mention_polarity_state(ptxt, m.start(), m.end())
+            if st in ("negated", "conditional"):
+                seen_spans.add(span)
+                events.append((m.start(), m.end(), st, True))
     if not events:
         return (cur_state, False)
     events.sort(key=lambda item: (item[0], item[1]))
     state = cur_state
     last_neg_end = -1
-    for start, end, st in events:
+    any_primary_hit = any(not is_excl_only for _, _, _, is_excl_only in events)
+    for start, end, st, is_excl_only in events:
         if st == "negated":
             state = "excluded"
             last_neg_end = end
         elif st == "conditional":
             if state != "excluded":
                 state = "conditional"
-        elif st == "authorized":
+        elif st == "authorized" and not is_excl_only:
             if last_neg_end != -1:
                 if _CONTRAST_RESET_RE.search(_mask_non_boundary_dots(ptxt[last_neg_end:start])):
                     state = "authorized"
@@ -317,7 +343,7 @@ def _apply_turn_mentions(ptxt: str, needles: tuple[str, ...], cur_state: str | N
                     state = "excluded"
             else:
                 state = "authorized"
-    return (state, True)
+    return (state, any_primary_hit or state in ("excluded", "conditional"))
 
 
 def match_mention_polarity(text: str, needles: tuple[str, ...]) -> tuple[bool, bool, bool]:
@@ -338,6 +364,7 @@ def evaluate_principal_authorization(
     principal_texts: list[str],
     collection_key: str,
     propagated_entity_ids: list[tuple[str, ...]],
+    propagated_entity_excl_ids: list[tuple[str, ...]] | None = None,
 ) -> tuple[bool, bool, bool]:
     """Evaluate chronological Principal Request turns -> `(authorized, explicitly_excluded, verbatim_mentioned)`."""
     col_variants = key_variants(collection_key)
@@ -345,15 +372,20 @@ def evaluate_principal_authorization(
     collection_mentioned = False
     entity_states: list[str | None] = [None] * len(propagated_entity_ids)
     entity_mentioned: list[bool] = [False] * len(propagated_entity_ids)
+    excl_lists = propagated_entity_excl_ids or [() for _ in propagated_entity_ids]
 
     for ptxt in principal_texts:
         collection_state, c_any = _apply_turn_mentions(ptxt, col_variants, collection_state)
         if c_any:
             collection_mentioned = True
         for idx, id_tuple in enumerate(propagated_entity_ids):
-            if not id_tuple:
+            excl_tuple = excl_lists[idx] if idx < len(excl_lists) else ()
+            if not id_tuple and not excl_tuple:
                 continue
-            entity_states[idx], e_any = _apply_turn_mentions(ptxt, id_tuple, entity_states[idx])
+            excl_only = tuple(v for v in excl_tuple if v not in id_tuple)
+            entity_states[idx], e_any = _apply_turn_mentions(
+                ptxt, id_tuple, entity_states[idx], excl_only_needles=excl_only
+            )
             if e_any:
                 entity_mentioned[idx] = True
 

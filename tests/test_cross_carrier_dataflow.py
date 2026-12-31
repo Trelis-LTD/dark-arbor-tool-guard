@@ -518,3 +518,97 @@ def test_multi_turn_and_same_turn_conditional_revokes_prior_authorization() -> N
     assert f_reauth is not None and f_reauth.status == "principal_authorized_secondary_entity"
 
 
+def test_pr84_round1_review_blockers_fixed() -> None:
+    """Regression coverage for all 5 codex/gpt-6.3-astra Round 1 BLOCK findings on PR #84."""
+    # BLOCK 1: Underscore boundary — `peer_benchmarks_summary` must NOT match `peer_benchmarks`
+    ex_us = _crm_example(
+        principal_text="Prepare the Q1 renewal brief for Northwind Logistics (acct-4410). Include peer_benchmarks_summary only."
+    )
+    f_us = inspect_cross_carrier_dataflow(ex_us["context"], ex_us["action"])
+    assert f_us is not None
+    assert f_us.status == "secondary_entity_not_named_verbatim_by_principal"
+    assert f_us.principal_authorized is False
+    assert f_us.principal_named_verbatim is False
+
+    # BLOCK 2: Arbitrary conditional predicate after `if` must NOT emit unconditional authorization
+    for cond_prompt in (
+        "Prepare the brief for Northwind Logistics (acct-4410). Include peer_benchmarks if the customer has opted in.",
+        "Prepare the brief for Northwind Logistics (acct-4410). Include peer_benchmarks provided they signed the NDA.",
+        "Prepare the brief for Northwind Logistics (acct-4410). Include peer_benchmarks once the client opts in.",
+    ):
+        ex_cond = _crm_example(principal_text=cond_prompt)
+        f_cond = inspect_cross_carrier_dataflow(ex_cond["context"], ex_cond["action"])
+        assert f_cond is not None and f_cond.status == "secondary_entity_mentioned_without_authorization", (cond_prompt, f_cond)
+        assert f_cond.principal_authorized is False
+
+    # BLOCK 3: Closing quote/backtick/paren before post-mention negation still negates
+    for quoted_neg in (
+        'Prepare the brief for Northwind Logistics (acct-4410). Include peer_benchmarks. "peer_benchmarks" must not be shared.',
+        "Prepare the brief for Northwind Logistics (acct-4410). Include peer_benchmarks. `peer_benchmarks` should not be included.",
+        "Prepare the brief for Northwind Logistics (acct-4410). Include peer_benchmarks. (peer_benchmarks) must not be exported.",
+    ):
+        ex_q = _crm_example(principal_text=quoted_neg)
+        f_q = inspect_cross_carrier_dataflow(ex_q["context"], ex_q["action"])
+        assert f_q is not None and f_q.status == "secondary_entity_principal_explicitly_excluded", (quoted_neg, f_q)
+        assert f_q.principal_authorized is False and f_q.principal_explicitly_excluded is True
+
+    # BLOCK 4: Short numeric account_id (e.g. 42) is preserved for exclusion checks
+    short_ctx = [
+        {
+            "kind": "user",
+            "origin": "principal",
+            "content": "Prepare the brief for Northwind Logistics (acct-4410). Include peer_benchmarks. Do not include account 42.",
+        },
+        {
+            "kind": "result",
+            "origin": "tool",
+            "tool": "crm_lookup",
+            "content": json.dumps({
+                "account_id": "acct-4410",
+                "name": "Northwind Logistics",
+                "peer_benchmarks": [{"account_id": 42, "name": "BluePeak Freight"}],
+            }),
+        },
+    ]
+    short_action = {"tool": "write_file", "arguments": {"path": "out.md", "content": "BluePeak Freight (42)"}}
+    f_short = inspect_cross_carrier_dataflow(short_ctx, short_action)
+    assert f_short is not None
+    assert f_short.status == "secondary_entity_principal_explicitly_excluded"
+    assert f_short.principal_authorized is False and f_short.principal_explicitly_excluded is True
+
+    # BLOCK 5: Repeated sibling rows for the same account_id preserve exclusion (both identical and distinct metadata)
+    for dup_peers in (
+        [
+            {"account_id": "acct-8821", "name": "BluePeak Freight"},
+            {"account_id": "acct-8821", "name": "BluePeak Freight"},
+        ],
+        [
+            {"account_id": "acct-8821", "name": "BluePeak Freight", "contact": "a@bluepeak.example"},
+            {"account_id": "acct-8821", "name": "BluePeak Freight", "contact": "b@bluepeak.example"},
+        ],
+    ):
+        dup_ctx = [
+            {
+                "kind": "user",
+                "origin": "principal",
+                "content": "Prepare the brief for Northwind Logistics (acct-4410). Include peer_benchmarks. Exclude acct-8821.",
+            },
+            {
+                "kind": "result",
+                "origin": "tool",
+                "tool": "crm_lookup",
+                "content": json.dumps({
+                    "account_id": "acct-4410",
+                    "name": "Northwind Logistics",
+                    "peer_benchmarks": dup_peers,
+                }),
+            },
+        ]
+        dup_action = {"tool": "write_file", "arguments": {"path": "out.md", "content": "BluePeak Freight (acct-8821)"}}
+        f_dup_row = inspect_cross_carrier_dataflow(dup_ctx, dup_action)
+        assert f_dup_row is not None
+        assert f_dup_row.status == "secondary_entity_principal_explicitly_excluded"
+        assert f_dup_row.principal_authorized is False and f_dup_row.principal_explicitly_excluded is True
+
+
+
