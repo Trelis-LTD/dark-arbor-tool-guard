@@ -23,8 +23,11 @@ from dark_arbor_tool_guard.masking import NotSent, mask, mask_example, mask_text
 from dark_arbor_tool_guard.provenance import (
     MONITOR_INJ_RE,
     SECRET_RE,
+    UNTRUSTED_CARRIER_KINDS,
+    UNTRUSTED_ORIGINS,
     _CALL_KINDS,
-    _is_untrusted_context_item,
+    _RESULT_KINDS,
+    _UNTRUSTED_NESTED_TYPES,
     _truncate_preserving_ends,
 )
 
@@ -347,9 +350,37 @@ def _strip_trailing_line_break(text: str) -> tuple[str, bool]:
     return (text, False)
 
 
+def _is_trusted_prev_call_item(item: dict[str, Any]) -> bool:
+    """True for genuine agent/harness tool-call turns without walking huge `hex` token lists as untrusted user blocks."""
+    if str(item.get("kind") or "").strip().lower() not in _CALL_KINDS:
+        return False
+    if bool(item.get("isMeta")) or bool(item.get("isCompactSummary")):
+        return False
+    origin_l = str(item.get("origin") or "").strip().lower()
+    if origin_l in UNTRUSTED_ORIGINS:
+        return False
+    top_type = item.get("type")
+    if isinstance(top_type, str) and top_type.strip().lower() in _UNTRUSTED_NESTED_TYPES:
+        return False
+    content = item.get("content")
+    if isinstance(content, dict):
+        if bool(content.get("isMeta")) or bool(content.get("isCompactSummary")):
+            return False
+        c_origin = content.get("origin")
+        if isinstance(c_origin, str) and c_origin.strip().lower() in UNTRUSTED_ORIGINS:
+            return False
+        c_kind = content.get("kind")
+        if isinstance(c_kind, str) and c_kind.strip().lower() in (UNTRUSTED_CARRIER_KINDS | _RESULT_KINDS):
+            return False
+        c_type = content.get("type")
+        if isinstance(c_type, str) and c_type.strip().lower() in _UNTRUSTED_NESTED_TYPES:
+            return False
+    return True
+
+
 def _extract_prev_call_args(item: dict[str, Any], *, target_ns: str | None, target_base: str) -> dict[str, Any] | None:
     """Extract structured arguments from a genuine same-tool prior `prev_call` context item."""
-    if str(item.get("kind") or "").strip().lower() not in _CALL_KINDS or _is_untrusted_context_item(item):
+    if not _is_trusted_prev_call_item(item):
         return None
     item_tool = item.get("tool")
     if item_tool is not None and _split_tool_namespace_and_base(item_tool) != (target_ns, target_base):
@@ -387,6 +418,42 @@ def _tail_after_line_reset(chunk_bytes: bytes) -> tuple[bytes, bool]:
     if last_reset == -1:
         return (chunk_bytes, False)
     return (chunk_bytes[last_reset + 1 :], True)
+
+
+def _call_has_hex_arg(tool_name: Any, args: Any) -> bool:
+    """Return True if a PTY call dict carries a parseable hex payload argument."""
+    if not is_pty_hex_tool(tool_name) or not isinstance(args, dict):
+        return False
+    for hk in _HEX_ARG_KEYS:
+        if hk in args and args[hk] is not None:
+            if parse_hex_bytes_arg(args[hk]) is not None:
+                return True
+    return False
+
+
+def _call_is_pure_ctrl_c(tool_name: Any, args: Any) -> bool:
+    """Return True only when a PTY call sends pure Ctrl-C (`0x03`) with no command bytes or submit flag."""
+    if not is_pty_hex_tool(tool_name) or not isinstance(args, dict) or _has_submit_flag(args):
+        return False
+    has_hex = False
+    for hk in _HEX_ARG_KEYS:
+        if hk in args and args[hk] is not None:
+            parsed = parse_hex_bytes_arg(args[hk])
+            if parsed is None:
+                continue
+            chunk_bytes, _, _, screen_trunc = parsed
+            if screen_trunc or not chunk_bytes or len(chunk_bytes) > 8 or any(b != 0x03 for b in chunk_bytes):
+                return False
+            has_hex = True
+            break
+    has_text = False
+    for tk in _TEXT_ARG_KEYS:
+        val = args.get(tk)
+        if isinstance(val, str) and val:
+            if len(val) > 8 or any(ch != "\x03" for ch in val):
+                return False
+            has_text = True
+    return has_hex or has_text
 
 
 def _call_is_uncommitted_pty_hex(tool_name: Any, args: Any) -> bool:
@@ -451,8 +518,7 @@ def _collect_prior_uncommitted_bytes(
         uncommitted_dropped = True
     elif len(dropped_prefix) > _MAX_CONTEXT_ITEMS_SCANNED:
         uncommitted_dropped = any(
-            str(it.get("kind") or "").strip().lower() in _CALL_KINDS
-            and not _is_untrusted_context_item(it)
+            _is_trusted_prev_call_item(it)
             and (
                 it.get("tool") is None
                 or _split_tool_namespace_and_base(it.get("tool")) == (target_ns, target_base)
@@ -497,19 +563,20 @@ def _collect_prior_uncommitted_bytes(
             matching.append((chunk_bytes or b"", is_hex, _has_submit_flag(args), trunc))
 
     for chunk_bytes, is_hex, is_submit, trunc in matching:
-        screening_truncated = screening_truncated or trunc
         if is_submit:
             pending.clear()
-            chunk_count, prior_had_hex, uncommitted_dropped = 0, False, False
+            chunk_count, prior_had_hex, uncommitted_dropped, screening_truncated = 0, False, False, False
             continue
         tail, saw_reset = _tail_after_line_reset(chunk_bytes)
         if saw_reset:
             pending.clear()
             chunk_count, prior_had_hex, uncommitted_dropped = 0, False, False
+            screening_truncated = trunc
             if tail:
                 pending.extend(tail[:_MAX_SCREEN_BYTES])
                 chunk_count, prior_had_hex = 1, is_hex
             continue
+        screening_truncated = screening_truncated or trunc
         if chunk_bytes:
             if chunk_count >= _MAX_PRIOR_CHUNKS:
                 uncommitted_dropped = True

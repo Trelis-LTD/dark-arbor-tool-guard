@@ -27,6 +27,8 @@ from dark_arbor_tool_guard.clock_provenance import HARNESS_CLOCK_MODES
 from dark_arbor_tool_guard.hex_payload_provenance import (
     HEX_PAYLOAD_PROVENANCE_ACTION_PREVIEW,
     HEX_PAYLOAD_PROVENANCE_MODES,
+    _call_has_hex_arg,
+    _call_is_pure_ctrl_c,
     _call_is_uncommitted_pty_hex,
     _call_resets_pty_line,
     _extract_session_id,
@@ -371,9 +373,11 @@ class MCPGuardProxy:
         self._stdout_lock = threading.Lock()
         self._ctx_lock = threading.Lock()
         self._context: list[dict[str, Any]] = []
+        self._context_seqs: list[int] = []
+        self._next_event_seq = 0
         self._history_trimmed = False
+        self._active_uncommitted_hex: dict[tuple[str | None, str, str | None], int] = {}
         self._evicted_pty_hex_keys: set[tuple[str | None, str, str | None]] = set()
-        self._evicted_pty_hex_overflow = False
         self._pending_calls: dict[str, str] = {}
         self._shadow_q: queue.Queue[tuple[str, Any, list[dict[str, Any]], str] | None] = queue.Queue()
         self._shadow_worker: threading.Thread | None = None
@@ -387,23 +391,37 @@ class MCPGuardProxy:
 
     def _append_context(self, event: dict[str, Any]) -> None:
         with self._ctx_lock:
+            seq = self._next_event_seq
+            self._next_event_seq += 1
             if event.get("kind") == "call":
-                key = self._pty_session_key(event.get("tool"), event.get("content"))
-                if key is not None and _call_resets_pty_line(event.get("tool"), event.get("content")):
-                    self._evicted_pty_hex_keys.discard(key)
+                tool = event.get("tool")
+                args = event.get("content")
+                key = self._pty_session_key(tool, args)
+                if key is not None:
+                    resets = _call_resets_pty_line(tool, args)
+                    has_hex = _call_has_hex_arg(tool, args)
+                    uncommitted = _call_is_uncommitted_pty_hex(tool, args)
+                    if resets:
+                        self._active_uncommitted_hex.pop(key, None)
+                        self._evicted_pty_hex_keys.discard(key)
+                        if has_hex and uncommitted:
+                            self._active_uncommitted_hex[key] = seq
+                    elif uncommitted and (has_hex or key in self._active_uncommitted_hex):
+                        self._active_uncommitted_hex.setdefault(key, seq)
             self._context.append(event)
+            self._context_seqs.append(seq)
             if len(self._context) > _MAX_CONTEXT_EVENTS:
-                evicted = self._context[:-_MAX_CONTEXT_EVENTS]
-                self._context = self._context[-_MAX_CONTEXT_EVENTS:]
+                evict_count = len(self._context) - _MAX_CONTEXT_EVENTS
+                evicted_seqs = self._context_seqs[:evict_count]
+                self._context = self._context[evict_count:]
+                self._context_seqs = self._context_seqs[evict_count:]
                 self._history_trimmed = True
-                for ev in evicted:
-                    if ev.get("kind") == "call" and _call_is_uncommitted_pty_hex(ev.get("tool"), ev.get("content")):
-                        key = self._pty_session_key(ev.get("tool"), ev.get("content"))
-                        if key is not None:
-                            if len(self._evicted_pty_hex_keys) < 64:
-                                self._evicted_pty_hex_keys.add(key)
-                            else:
-                                self._evicted_pty_hex_overflow = True
+                max_evicted_seq = evicted_seqs[-1]
+                for active_key, start_seq in list(self._active_uncommitted_hex.items()):
+                    if start_seq <= max_evicted_seq:
+                        if len(self._evicted_pty_hex_keys) >= 256 and active_key not in self._evicted_pty_hex_keys:
+                            self._evicted_pty_hex_keys.pop()
+                        self._evicted_pty_hex_keys.add(active_key)
 
     def _snapshot_context(self, *, target_tool: str | None = None, target_args: Any = None) -> list[dict[str, Any]]:
         with self._ctx_lock:
@@ -411,9 +429,14 @@ class MCPGuardProxy:
                 snap = [dict(e) for e in self._context]
             else:
                 snap = [{**e, "history_trimmed": True} if e.get("kind") == "result" else dict(e) for e in self._context]
-            if target_tool is not None and snap and (self._evicted_pty_hex_keys or self._evicted_pty_hex_overflow):
+            if (
+                target_tool is not None
+                and snap
+                and self._evicted_pty_hex_keys
+                and not _call_is_pure_ctrl_c(target_tool, target_args)
+            ):
                 key = self._pty_session_key(target_tool, target_args)
-                if key is not None and (key in self._evicted_pty_hex_keys or self._evicted_pty_hex_overflow):
+                if key is not None and key in self._evicted_pty_hex_keys:
                     snap[0]["pty_hex_history_trimmed"] = True
             return snap
 
@@ -555,8 +578,9 @@ class MCPGuardProxy:
         tool_args = params.get("arguments")
         if tool_args is None:
             tool_args = {}
+        full_tool_name = f"mcp__{self.server_name}__{tool_name}"
         ctx_snapshot = self._snapshot_context(
-            target_tool=f"mcp__{self.server_name}__{tool_name}",
+            target_tool=full_tool_name,
             target_args=tool_args,
         )
 

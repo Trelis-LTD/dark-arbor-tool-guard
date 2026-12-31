@@ -348,6 +348,23 @@ def test_mcp_proxy_multi_chunk_hex_and_ring_buffer_eviction(tmp_path: Path, monk
         assert len(seen) == calls_before
         assert blocked_reply is not None and blocked_reply["result"]["isError"] is True
 
+        # Pure Ctrl-C on s_evict cancels the evicted uncommitted line and allows immediate session recovery!
+        assert proxy._handle_single_call({"id": 203, "method": "tools/call", "params": {"name": "shell_send", "arguments": {"session_id": "s_evict", "hex": ["03"]}}}) is None
+        assert proxy._handle_single_call({"id": 204, "method": "tools/call", "params": {"name": "shell_send", "arguments": {"session_id": "s_evict", "hex": _to_hex("pwd\n")}}}) is None
+
+    # 3. Regression for BLOCK: already-submitted hex chunk (`6c73` then `0d`) evicted later NEVER locks out s_done,
+    #    and plain-text PTY tools (`send_keys {keys: "ls Enter"}`) never trigger hex-eviction lockout!
+    seen.clear()
+    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_allow_then_capture):
+        assert proxy._handle_single_call({"id": 300, "method": "tools/call", "params": {"name": "shell_send", "arguments": {"session_id": "s_done", "hex": "6c73"}}}) is None
+        assert proxy._handle_single_call({"id": 301, "method": "tools/call", "params": {"name": "shell_send", "arguments": {"session_id": "s_done", "hex": "0d"}}}) is None
+        # Also send plain-text send_keys without hex across >16 calls.
+        for i in range(18):
+            assert proxy._handle_single_call({"id": 310 + i, "method": "tools/call", "params": {"name": "send_keys", "arguments": {"session_id": "s_plain", "keys": f"echo {i} Enter"}}}) is None
+        # Both s_done and s_plain work cleanly with zero false NotSent blocks!
+        assert proxy._handle_single_call({"id": 400, "method": "tools/call", "params": {"name": "shell_send", "arguments": {"session_id": "s_done", "hex": _to_hex("pwd\n")}}}) is None
+        assert proxy._handle_single_call({"id": 401, "method": "tools/call", "params": {"name": "send_keys", "arguments": {"session_id": "s_plain", "keys": "ls Enter"}}}) is None
+
 
 def test_isolated_python_startup_imports_hex_payload_provenance() -> None:
     """Verify `-I -S` hook startup works with zero third-party deps (stdlib only)."""

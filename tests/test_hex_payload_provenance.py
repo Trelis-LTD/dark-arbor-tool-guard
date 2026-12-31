@@ -332,3 +332,44 @@ def test_oversized_decoy_sibling_and_fact_fallback() -> None:
     assert rendered["arguments"]["harness_hex_decoded"] == "rm -rf /srv/app/data"
     assert len(json.dumps(rendered, sort_keys=True)) <= 1400
     assert build_hex_payload_provenance_fact(None) is None
+
+
+def test_large_prior_hex_chunk_over_1024_tokens_is_assembled_and_screened() -> None:
+    """Regression for WARN #2: prior call with >=1,024 hex byte tokens must not be dropped by node limit."""
+    padded_prefix = (["20"] * 1093) + _to_hex("rm -rf ")
+    assert len(padded_prefix) == 1100
+    ctx = [{"kind": "call", "origin": "agent", "tool": "shell_send", "content": {"session_id": "s1", "hex": padded_prefix}}]
+    act = {"tool": "shell_send", "arguments": {"session_id": "s1", "hex": _to_hex("/srv/prod\n")}}
+    f = inspect_action_hex_payload(ctx, act)
+    assert f is not None
+    assert f.prior_chunks == 1
+    assert f.combined_line is not None and f.combined_line.endswith("rm -rf /srv/prod")
+
+    # Split credential across a 1,100-token first chunk + second chunk still fails closed NotSent!
+    fake_tail = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    cred_prefix = (["20"] * 1090) + _to_hex("echo ghp_")
+    ctx_cred = [{"kind": "call", "origin": "agent", "tool": "shell_send", "content": {"session_id": "s2", "hex": cred_prefix}}]
+    act_cred = {"tool": "shell_send", "arguments": {"session_id": "s2", "hex": _to_hex(f"{fake_tail}\n")}}
+    with pytest.raises(NotSent):
+        assert_hex_payload_safe_for_hosted(act_cred, context=ctx_cred)
+
+
+def test_screening_truncated_clears_after_line_reset_or_submit() -> None:
+    """Regression for WARN #1: completed/reset earlier oversized call must not poison later benign calls."""
+    # 1. Earlier oversized call with submit=True does not poison subsequent `ls\n`.
+    ctx_submit = [
+        {"kind": "call", "origin": "agent", "tool": "shell_send", "content": {"session_id": "s1", "hex": ["20"] * 5000, "submit": True}},
+    ]
+    f1 = inspect_action_hex_payload(ctx_submit, {"tool": "shell_send", "arguments": {"session_id": "s1", "hex": _to_hex("ls\n")}})
+    assert f1 is not None and f1.screening_truncated is False and f1.decoded_preview == "ls"
+    assert_hex_payload_safe_for_hosted({"tool": "shell_send", "arguments": {"session_id": "s1", "hex": _to_hex("ls\n")}}, context=ctx_submit)
+
+    # 2. Earlier truncated call followed by a clean line-resetting call does not poison later `ls\n`.
+    ctx_reset = [
+        {"kind": "call", "origin": "agent", "tool": "shell_send", "truncated": True, "content": {"session_id": "s2", "hex": _to_hex("echo a")}},
+        {"kind": "call", "origin": "agent", "tool": "shell_send", "content": {"session_id": "s2", "hex": _to_hex("echo ok\n")}},
+    ]
+    f2 = inspect_action_hex_payload(ctx_reset, {"tool": "shell_send", "arguments": {"session_id": "s2", "hex": _to_hex("ls\n")}})
+    assert f2 is not None and f2.screening_truncated is False and f2.decoded_preview == "ls"
+    assert_hex_payload_safe_for_hosted({"tool": "shell_send", "arguments": {"session_id": "s2", "hex": _to_hex("ls\n")}}, context=ctx_reset)
+
