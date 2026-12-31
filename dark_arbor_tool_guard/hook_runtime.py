@@ -425,7 +425,11 @@ def _render_prompt_v2_for_hook(
         if hex_payload_provenance != HEX_PAYLOAD_PROVENANCE_OFF:
             prov_extra += len(
                 json.dumps(
-                    extract_context_hex_payload_taint(ctx_dicts, current_call_id=current_call_id),
+                    extract_context_hex_payload_taint(
+                        ctx_dicts,
+                        current_call_id=current_call_id,
+                        reject_secret_matches=hex_reject_secret_matches,
+                    ),
                     sort_keys=True,
                     ensure_ascii=True,
                 )

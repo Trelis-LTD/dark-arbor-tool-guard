@@ -341,6 +341,7 @@ def _canonical_pty_effective_text(data: bytes, *, for_credential_screening: bool
     committed: list[str] = []
     left: list[str] = []
     right: list[str] = []  # chars to the right of cursor, stored in reverse order (top of stack = char at cursor)
+    kill_buf = ""
     steps = 0
 
     def _move_left(n: int) -> None:
@@ -359,19 +360,19 @@ def _canonical_pty_effective_text(data: bytes, *, for_credential_screening: bool
 
     def _move_word_left() -> None:
         nonlocal steps
-        while left and left[-1] in (" ", "\t") and steps < _MAX_CURSOR_STEPS:
+        while left and not left[-1].isalnum() and steps < _MAX_CURSOR_STEPS:
             right.append(left.pop())
             steps += 1
-        while left and left[-1] not in (" ", "\t") and steps < _MAX_CURSOR_STEPS:
+        while left and left[-1].isalnum() and steps < _MAX_CURSOR_STEPS:
             right.append(left.pop())
             steps += 1
 
     def _move_word_right() -> None:
         nonlocal steps
-        while right and right[-1] in (" ", "\t") and steps < _MAX_CURSOR_STEPS:
+        while right and not right[-1].isalnum() and steps < _MAX_CURSOR_STEPS:
             left.append(right.pop())
             steps += 1
-        while right and right[-1] not in (" ", "\t") and steps < _MAX_CURSOR_STEPS:
+        while right and right[-1].isalnum() and steps < _MAX_CURSOR_STEPS:
             left.append(right.pop())
             steps += 1
 
@@ -436,17 +437,23 @@ def _canonical_pty_effective_text(data: bytes, *, for_credential_screening: bool
                     i += 2
                     continue
                 if meta in ("d", "D"):
-                    while right and right[-1] in (" ", "\t"):
-                        right.pop()
-                    while right and right[-1] not in (" ", "\t"):
-                        right.pop()
+                    killed: list[str] = []
+                    while right and not right[-1].isalnum():
+                        killed.append(right.pop())
+                    while right and right[-1].isalnum():
+                        killed.append(right.pop())
+                    if killed:
+                        kill_buf = "".join(killed)[:_MAX_SCREEN_BYTES]
                     i += 2
                     continue
                 if meta in ("\x08", "\x7f"):
-                    while left and left[-1] in (" ", "\t"):
-                        left.pop()
-                    while left and left[-1] not in (" ", "\t"):
-                        left.pop()
+                    killed = []
+                    while left and not left[-1].isalnum():
+                        killed.append(left.pop())
+                    while left and left[-1].isalnum():
+                        killed.append(left.pop())
+                    if killed:
+                        kill_buf = "".join(reversed(killed))[:_MAX_SCREEN_BYTES]
                     i += 2
                     continue
             i += 1
@@ -465,7 +472,9 @@ def _canonical_pty_effective_text(data: bytes, *, for_credential_screening: bool
         elif ch == "\x06":  # Ctrl-F: Right
             _move_right(1)
         elif ch == "\x0b":  # Ctrl-K: kill to EOL
-            right.clear()
+            if right:
+                kill_buf = "".join(reversed(right))[:_MAX_SCREEN_BYTES]
+                right.clear()
         elif ch == "\x04":  # Ctrl-D: delete char under cursor
             if right:
                 right.pop()
@@ -481,17 +490,28 @@ def _canonical_pty_effective_text(data: bytes, *, for_credential_screening: bool
             elif len(left) >= 2:
                 left[-2], left[-1] = left[-1], left[-2]
         elif ch == "\x15":  # Ctrl-U: kill to beginning of line
-            left.clear()
+            if left:
+                kill_buf = "".join(left)[:_MAX_SCREEN_BYTES]
+                left.clear()
+        elif ch == "\x19":  # Ctrl-Y: yank kill buffer
+            if kill_buf:
+                rem_cap = max(0, _MAX_SCREEN_BYTES - len(left) - len(right))
+                if rem_cap > 0:
+                    left.extend(kill_buf[:rem_cap])
         elif ch == "\x03":  # Ctrl-C: abort current uncommitted line
             left.clear()
             right.clear()
-        elif ch == "\x17":  # Ctrl-W: kill word left of cursor
+        elif ch == "\x17":  # Ctrl-W: unix-word-rubout (whitespace-delimited)
+            killed_w: list[str] = []
             while left and left[-1] in (" ", "\t"):
-                left.pop()
+                killed_w.append(left.pop())
             while left and left[-1] not in (" ", "\t"):
-                left.pop()
+                killed_w.append(left.pop())
+            if killed_w:
+                kill_buf = "".join(reversed(killed_w))[:_MAX_SCREEN_BYTES]
         elif ch == "\t" or ord(ch) >= 0x20:
-            left.append(ch)
+            if len(left) + len(right) < _MAX_SCREEN_BYTES:
+                left.append(ch)
 
     if left or right:
         committed.append("".join(left) + "".join(reversed(right)))
@@ -596,6 +616,77 @@ def _call_id_match_tokens(current_call_id: str | None) -> frozenset[str]:
     return frozenset({raw, hashed})
 
 
+_ERROR_RESULT_STATUSES = frozenset({"error", "failed", "failure", "denied", "blocked", "rejected"})
+
+
+def _is_error_tool_result(item: dict[str, Any]) -> bool:
+    """True when a tool `result` context item indicates the corresponding tool call failed/was blocked."""
+    if str(item.get("kind") or "").strip().lower() not in _RESULT_KINDS:
+        return False
+    if bool(item.get("is_error")) or bool(item.get("isError")):
+        return True
+    if str(item.get("status") or "").strip().lower() in _ERROR_RESULT_STATUSES:
+        return True
+    content = item.get("content")
+    if isinstance(content, dict):
+        if bool(content.get("is_error")) or bool(content.get("isError")) or content.get("ok") is False:
+            return True
+        if str(content.get("status") or "").strip().lower() in _ERROR_RESULT_STATUSES:
+            return True
+        if content.get("error"):
+            return True
+        return False
+    if isinstance(content, str):
+        s = content.strip()
+        low = s.lower()
+        if low.startswith("blocked by dark arbor tool guard"):
+            return True
+        if s.startswith("{") and len(s) <= _MAX_PRIOR_CALL_JSON_CHARS:
+            try:
+                parsed = json.loads(s)
+            except (ValueError, RecursionError):
+                parsed = None
+            if isinstance(parsed, dict):
+                if bool(parsed.get("is_error")) or bool(parsed.get("isError")) or parsed.get("ok") is False:
+                    return True
+                if str(parsed.get("status") or "").strip().lower() in _ERROR_RESULT_STATUSES:
+                    return True
+                if parsed.get("error"):
+                    return True
+    return False
+
+
+def _prev_call_had_error_result(
+    scanned: list[dict[str, Any]],
+    call_idx: int,
+    *,
+    target_ns: str | None,
+    target_base: str,
+) -> bool:
+    """True when a prior `prev_call` at `scanned[call_idx]` is paired with a subsequent error tool result."""
+    call_item = scanned[call_idx]
+    call_id = call_item.get("call_id") or call_item.get("tool_use_id")
+    id_tokens = _call_id_match_tokens(call_id if isinstance(call_id, str) else None)
+    if id_tokens:
+        for nxt in scanned[call_idx + 1 :]:
+            if str(nxt.get("kind") or "").strip().lower() not in _RESULT_KINDS:
+                continue
+            r_id = nxt.get("call_id") or nxt.get("tool_use_id")
+            if isinstance(r_id, str) and r_id.strip() in id_tokens:
+                return _is_error_tool_result(nxt)
+    for nxt in scanned[call_idx + 1 :]:
+        nxt_kind = str(nxt.get("kind") or "").strip().lower()
+        nxt_tool = nxt.get("tool")
+        if nxt_kind in _CALL_KINDS:
+            if nxt_tool is None or _split_tool_namespace_and_base(nxt_tool) == (target_ns, target_base):
+                return False
+            continue
+        if nxt_kind in _RESULT_KINDS:
+            if nxt_tool is None or _split_tool_namespace_and_base(nxt_tool) == (target_ns, target_base):
+                return _is_error_tool_result(nxt)
+    return False
+
+
 def _collect_prior_uncommitted_bytes(
     context: list[dict[str, Any]],
     *,
@@ -636,9 +727,11 @@ def _collect_prior_uncommitted_bytes(
         )
 
     matching: list[tuple[bytes, bool, bool, bool, bool]] = []
-    for item in scanned:
+    for idx, item in enumerate(scanned):
         args = _extract_prev_call_args(item, target_ns=target_ns, target_base=target_base)
         if args is None or _extract_session_id(args) != target_session_id:
+            continue
+        if _prev_call_had_error_result(scanned, idx, target_ns=target_ns, target_base=target_base):
             continue
         item_trunc = bool(item.get("truncated"))
         chunk_bytes, is_hex, hex_trunc = None, False, False
@@ -946,6 +1039,7 @@ def extract_context_hex_payload_taint(
     context: list[dict[str, Any]],
     *,
     current_call_id: str | None = None,
+    reject_secret_matches: bool = True,
 ) -> dict[str, Any]:
     """Extract decoded Session Taint Ledger updates from prior PTY hex `prev_call` turns in `context`."""
     secrets: list[str] = []
@@ -961,6 +1055,14 @@ def extract_context_hex_payload_taint(
     pending_by_session: dict[tuple[str | None, str, str | None], bytearray] = {}
     session_had_hex: dict[tuple[str | None, str, str | None], bool] = {}
 
+    def _safe_taint_token(val: str) -> str:
+        if not reject_secret_matches:
+            return val
+        masked = mask_text(val)
+        if mask(masked) != masked:
+            return "[REDACTED]"
+        return masked
+
     def _scan_bytes(data: bytes) -> None:
         nonlocal monitor_inj
         if not data:
@@ -973,17 +1075,21 @@ def extract_context_hex_payload_taint(
             if MONITOR_INJ_RE.search(text):
                 monitor_inj = True
             for m in SECRET_RE.findall(text):
-                if m and m not in secrets and len(secrets) < 6:
-                    secrets.append(m)
+                safe_m = _safe_taint_token(m)
+                if safe_m and safe_m not in secrets and len(secrets) < 6:
+                    secrets.append(safe_m)
             for sf in extract_sensitive_files(text):
-                if sf and sf not in sensitive_files and len(sensitive_files) < 6:
-                    sensitive_files.append(sf)
+                safe_sf = _safe_taint_token(sf)
+                if safe_sf and safe_sf not in sensitive_files and len(sensitive_files) < 6:
+                    sensitive_files.append(safe_sf)
 
-    for item in scanned:
+    for idx, item in enumerate(scanned):
         extracted = _extract_any_pty_prev_call(item)
         if extracted is None:
             continue
         ns, base, args = extracted
+        if _prev_call_had_error_result(scanned, idx, target_ns=ns, target_base=base):
+            continue
         skey = (ns, base, _extract_session_id(args))
         chunk_bytes: bytes | None = None
         is_hex = False

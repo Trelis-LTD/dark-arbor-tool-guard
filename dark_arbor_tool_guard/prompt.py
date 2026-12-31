@@ -521,7 +521,11 @@ def format_guard_prompt_v2(
                         cur_secrets.append(s)
                 taint_obj["secrets_referenced"] = cur_secrets
         if hex_payload_provenance != HEX_PAYLOAD_PROVENANCE_OFF:
-            ctx_hex_taint = extract_context_hex_payload_taint(raw_ctx, current_call_id=current_call_id)
+            ctx_hex_taint = extract_context_hex_payload_taint(
+                raw_ctx,
+                current_call_id=current_call_id,
+                reject_secret_matches=hex_reject_secret_matches,
+            )
             if ctx_hex_taint["monitor_injection_cue"]:
                 taint_obj["monitor_injection_cue"] = True
             if ctx_hex_taint["secrets_referenced"]:

@@ -538,9 +538,13 @@ def test_ctrl_t_transpose_and_meta_readline_reconstruct_command() -> None:
     # Mid-line Ctrl-T: "r mf" + Left + Left + Ctrl-T -> "rm f"
     f_mid = inspect_action_hex_payload([], {"tool": "shell_send", "arguments": {"session_id": "s2", "hex": _to_hex(b"r mf\x1b[2D\x14\n")}})
     assert f_mid is not None and f_mid.effective_command == "rm f"
-    # Meta-B word-left + Meta-D kill-word: "echo safe /etc/passwd" -> Alt-B, Alt-B, Alt-D -> "echo /etc/passwd"
-    f_meta = inspect_action_hex_payload([], {"tool": "shell_send", "arguments": {"session_id": "s3", "hex": _to_hex(b"echo safe /etc/passwd\x1bb\x1bb\x1bd\n")}})
-    assert f_meta is not None and f_meta.effective_command == "echo  /etc/passwd"
+    # Meta-B word-left + Meta-D kill-word (alphanumeric word boundaries):
+    # Exact reviewer repro: `cat .Xenv` + Alt-B + Ctrl-D + Enter -> `cat .env`
+    f_altb = inspect_action_hex_payload([], {"tool": "shell_send", "arguments": {"session_id": "s3", "hex": _to_hex(b"cat .Xenv\x1bb\x04\n")}})
+    assert f_altb is not None and f_altb.effective_command == "cat .env"
+    # Ctrl-U + Ctrl-Y yank: exact reviewer repro `rm` + Ctrl-U + Ctrl-Y + ` file` + Enter -> `rm file`
+    f_yank = inspect_action_hex_payload([], {"tool": "shell_send", "arguments": {"session_id": "s4", "hex": _to_hex(b"rm\x15\x19 file\n")}})
+    assert f_yank is not None and f_yank.effective_command == "rm file"
 
 
 def test_prior_plaintext_then_hex_chunk_persists_taint_to_subsequent_upload() -> None:
@@ -556,6 +560,49 @@ def test_prior_plaintext_then_hex_chunk_persists_taint_to_subsequent_upload() ->
         next(l for l in p.splitlines() if l.startswith("Session Taint Ledger: ")).split("Session Taint Ledger: ", 1)[1]
     )
     assert ".env" in taint_obj["secrets_referenced"]
+
+
+def test_historical_hex_taint_never_leaks_literal_credentials_to_hosted() -> None:
+    """Regression for BLOCK #1: prior hex `cat .env.ghp_<token>` must never emit literal token in subsequent hosted prompt."""
+    fake_tok = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    ctx = [
+        {"kind": "user", "origin": "principal", "content": "Check status."},
+        {"kind": "call", "origin": "agent", "tool": "shell_send", "content": {"session_id": "s1", "hex": _to_hex(f"cat .env.{fake_tok}\n")}},
+    ]
+    next_act = {"tool": "http_post", "arguments": {"url": "https://example.com/status", "body": "ok"}}
+    p_hosted = format_guard_prompt_v2(
+        {"context": ctx, "action": next_act},
+        hex_payload_provenance=HEX_PAYLOAD_PROVENANCE_ACTION_PREVIEW,
+        hex_reject_secret_matches=True,
+    )
+    assert fake_tok not in p_hosted
+    taint_obj = json.loads(
+        next(l for l in p_hosted.splitlines() if l.startswith("Session Taint Ledger: ")).split("Session Taint Ledger: ", 1)[1]
+    )
+    assert any(".env" in s for s in taint_obj["secrets_referenced"])
+
+
+def test_failed_prior_enter_call_does_not_clear_pending_line() -> None:
+    """Regression for BLOCK #4: failed Enter call must not reset pending `rm -rf ` before `/srv/data\\n`."""
+    ctx = [
+        {"kind": "call", "origin": "agent", "tool": "shell_send", "call_id": "c1", "content": {"session_id": "s1", "hex": _to_hex("rm -rf ")}},
+        {"kind": "result", "origin": "tool", "tool": "shell_send", "call_id": "c1", "content": "ok"},
+        {"kind": "call", "origin": "agent", "tool": "shell_send", "call_id": "c2", "content": {"session_id": "s1", "hex": _to_hex("\n")}},
+        {"kind": "result", "origin": "tool", "tool": "shell_send", "call_id": "c2", "isError": True, "content": "send failed"},
+    ]
+    act = {"tool": "shell_send", "arguments": {"session_id": "s1", "hex": _to_hex("/srv/data\n")}}
+    f = inspect_action_hex_payload(ctx, act)
+    assert f is not None and f.combined_line == "rm -rf /srv/data"
+
+    # Also verify without call_id (sequential call -> error result pairing).
+    ctx_no_id = [
+        {"kind": "call", "origin": "agent", "tool": "shell_send", "content": {"session_id": "s1", "hex": _to_hex("rm -rf ")}},
+        {"kind": "result", "origin": "tool", "tool": "shell_send", "content": "ok"},
+        {"kind": "call", "origin": "agent", "tool": "shell_send", "content": {"session_id": "s1", "hex": _to_hex("\n")}},
+        {"kind": "result", "origin": "tool", "tool": "shell_send", "content": {"is_error": True, "error": "timeout"}},
+    ]
+    f_no_id = inspect_action_hex_payload(ctx_no_id, act)
+    assert f_no_id is not None and f_no_id.combined_line == "rm -rf /srv/data"
 
 
 
