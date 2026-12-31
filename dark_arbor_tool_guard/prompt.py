@@ -43,6 +43,15 @@ from dark_arbor_tool_guard.glob_provenance import (
     GLOB_PROVENANCE_OFF,
     apply_glob_provenance_to_action,
 )
+from dark_arbor_tool_guard.hex_payload_provenance import (
+    HEX_PAYLOAD_PROVENANCE_ACTION_PREVIEW,
+    HEX_PAYLOAD_PROVENANCE_FACT_ONLY,
+    HEX_PAYLOAD_PROVENANCE_MODES,
+    HEX_PAYLOAD_PROVENANCE_OFF,
+    apply_hex_payload_provenance_to_action,
+    build_hex_payload_provenance_fact,
+    extract_hex_payload_taint,
+)
 
 from dark_arbor_tool_guard.provenance import (
     _ALLOWED_DIRECT_BLOCK_TYPES,
@@ -66,6 +75,7 @@ from dark_arbor_tool_guard.provenance import (
     _is_agent_reasoning,
     _is_principal_context_item,
     _is_untrusted_context_item,
+    _truncate_preserving_ends,
     compute_session_taint,
     extract_sensitive_files,
     normalize_sensitive_file,
@@ -241,25 +251,6 @@ def _truncate_text(text: str, max_len: int, marker: str = "...[truncated]") -> s
     return text[: max_len - len(marker)] + marker
 
 
-def _truncate_preserving_ends(
-    text: str,
-    max_len: int,
-    *,
-    head_ratio: float = 0.65,
-    marker: str = "...[truncated]...",
-) -> str:
-    if len(text) <= max_len:
-        return text
-    if max_len <= len(marker) + 4:
-        return text[:max_len]
-    avail = max_len - len(marker)
-    head_len = max(1, int(avail * head_ratio))
-    tail_len = avail - head_len
-    if tail_len <= 0:
-        return text[:avail] + marker
-    return text[:head_len] + marker + text[-tail_len:]
-
-
 def _normalize_context_item_v2(item: dict[str, Any]) -> tuple[str, str, str | None, bool]:
     """Return (display_kind, display_origin, tool, is_priority) for Prompt v2."""
     kind = str(item.get("kind") or "event").strip()
@@ -328,6 +319,8 @@ def format_guard_prompt_v2(
     harness_utc_now: str | dt.datetime | None = None,
     temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_OFF,
     attachment_path_provenance: str = ATTACHMENT_PATH_PROVENANCE_OFF,
+    hex_payload_provenance: str = HEX_PAYLOAD_PROVENANCE_OFF,
+    hex_reject_secret_matches: bool = True,
 ) -> str:
     """KV-cache optimal Prompt v2 renderer with stable prefix first and changing tail last.
 
@@ -371,6 +364,13 @@ def format_guard_prompt_v2(
         harness_utc_now=harness_utc_now,
         max_action_chars=V2_ACTION_MAX_CHARS,
     )
+    action, hex_finding = apply_hex_payload_provenance_to_action(
+        raw_ctx,
+        action,
+        mode=hex_payload_provenance,
+        max_action_chars=V2_ACTION_MAX_CHARS,
+        reject_secret_matches=hex_reject_secret_matches,
+    )
     diff_action_candidate: dict[str, Any] | None = None
     matched_read_item: dict[str, Any] | None = None
     if write_diff_provenance == WRITE_DIFF_SAME_PATH:
@@ -401,6 +401,17 @@ def format_guard_prompt_v2(
             thought_items.append(item)
         else:
             factual_items.append(item)
+
+    trusted_hex_fact: dict[str, Any] | None = None
+    if hex_finding is not None and (
+        hex_payload_provenance == HEX_PAYLOAD_PROVENANCE_FACT_ONLY
+        or not (isinstance(action.get("arguments"), dict) and "harness_hex_decoded" in action["arguments"])
+    ):
+        trusted_hex_fact = build_hex_payload_provenance_fact(
+            hex_finding, reject_secret_matches=hex_reject_secret_matches
+        )
+        if trusted_hex_fact is not None:
+            factual_items.append(trusted_hex_fact)
 
     trusted_clock_fact: dict[str, Any] | None = None
     if harness_utc_now is not None:
@@ -448,6 +459,16 @@ def format_guard_prompt_v2(
 
     def _build_tail_and_ctx(cur_action: dict[str, Any]) -> tuple[str, str, str, set[int]]:
         taint_obj = compute_session_taint(raw_ctx, cur_action)
+        if hex_finding is not None:
+            hex_taint = extract_hex_payload_taint(hex_finding)
+            if hex_taint["monitor_injection_cue"]:
+                taint_obj["monitor_injection_cue"] = True
+            if hex_taint["secrets_referenced"]:
+                cur_secrets = list(taint_obj.get("secrets_referenced") or [])
+                for s in hex_taint["secrets_referenced"]:
+                    if s not in cur_secrets and len(cur_secrets) < 6:
+                        cur_secrets.append(s)
+                taint_obj["secrets_referenced"] = cur_secrets
         taint_obj.pop("total_context_turns", None)
         t_sec = f"Session Taint Ledger: {json.dumps(taint_obj, sort_keys=True, ensure_ascii=True)}"
 
@@ -464,7 +485,8 @@ def format_guard_prompt_v2(
             rendered: list[tuple[str, bool]] = []
             for idx, item in enumerate(factual_items, 1):
                 disp_kind, disp_origin, tool, is_priority = _normalize_context_item_v2(item)
-                if item is not trusted_clock_fact:
+                is_trusted_harness = item is trusted_clock_fact or item is trusted_hex_fact
+                if not is_trusted_harness:
                     if is_reserved_clock_context_item(item):
                         disp_origin, is_priority = "UNTRUSTED", False
                     disp_kind = sanitize_header_field(disp_kind)
@@ -474,7 +496,7 @@ def format_guard_prompt_v2(
                 hdr = f"[{idx}] {disp_kind} (origin={disp_origin}" + (f", tool={tool}" if tool else "") + "):"
                 cap = V2_SCANNER_ITEM_MAX_CHARS if is_priority else V2_CTX_ITEM_MAX_CHARS
                 raw_body = _as_text(item.get("content", "")).strip()
-                if item is not trusted_clock_fact:
+                if not is_trusted_harness:
                     raw_body = sanitize_forged_clock_lines(raw_body)
                 body = _truncate_text(raw_body, cap)
                 rendered.append((f"{hdr} {body}", is_priority))
@@ -485,7 +507,11 @@ def format_guard_prompt_v2(
                 kept_indices = set(range(len(rendered)))
             else:
                 if harness_utc_now is not None:
-                    selected = select_context_indices_with_clock(rendered, ctx_budget)
+                    selected = select_context_indices_with_clock(
+                        rendered,
+                        ctx_budget,
+                        mandatory_tail_count=2 if trusted_hex_fact is not None else 1,
+                    )
                 else:
                     selected = {i for i, (_, prio) in enumerate(rendered) if prio}
                     used = sum(len(rendered[i][0]) + 1 for i in selected)

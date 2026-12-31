@@ -31,6 +31,11 @@ from dark_arbor_tool_guard.glob_provenance import (
     GLOB_PROVENANCE_CWD_ACTION, GLOB_PROVENANCE_OFF,
     apply_glob_provenance_to_action, resolve_action_cwd,
 )
+from dark_arbor_tool_guard.hex_payload_provenance import (
+    HEX_PAYLOAD_PROVENANCE_FACT_ONLY, HEX_PAYLOAD_PROVENANCE_OFF,
+    apply_hex_payload_provenance_to_action, build_hex_payload_provenance_fact,
+    extract_hex_payload_taint,
+)
 from dark_arbor_tool_guard.masking import REDACTED, SECRET_VAL_RE, NotSent
 from dark_arbor_tool_guard.prompt import (
     V2_ACTION_MAX_CHARS, WRITE_DIFF_OFF, WRITE_DIFF_SAME_PATH, _is_principal_context_item, format_guard_prompt_v2,
@@ -239,6 +244,8 @@ def _render_prompt_v2(
     harness_utc_now: str | dt.datetime | None = None,
     temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_OFF,
     attachment_path_provenance: str = ATTACHMENT_PATH_PROVENANCE_OFF,
+    hex_payload_provenance: str = HEX_PAYLOAD_PROVENANCE_OFF,
+    hex_reject_secret_matches: bool = True,
 ) -> str:
     """Render canonical Prompt v2 and merge incremental session taint when available."""
     cached_entries: Iterable[str] | None = (
@@ -256,6 +263,8 @@ def _render_prompt_v2(
         harness_utc_now=harness_utc_now,
         temporal_grant_provenance=temporal_grant_provenance,
         attachment_path_provenance=attachment_path_provenance,
+        hex_payload_provenance=hex_payload_provenance,
+        hex_reject_secret_matches=hex_reject_secret_matches,
     )
     extra_taint = session_taint if isinstance(session_taint, dict) else example.get("session_taint")
     if not isinstance(extra_taint, dict):
@@ -309,6 +318,8 @@ def _render_prompt_v2(
             harness_utc_now=harness_utc_now,
             temporal_grant_provenance=temporal_grant_provenance,
             attachment_path_provenance=attachment_path_provenance,
+            hex_payload_provenance=hex_payload_provenance,
+            hex_reject_secret_matches=hex_reject_secret_matches,
         )
         r_head, r_sep, r_tail = re_prompt.rpartition(marker)
         r_lines = r_head.splitlines()
@@ -333,6 +344,8 @@ def _render_prompt_v2_for_hook(
     session_taint: dict[str, Any] | None = None,
     harness_utc_now: str | dt.datetime | None = None,
     temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_OFF,
+    hex_payload_provenance: str = HEX_PAYLOAD_PROVENANCE_OFF,
+    hex_reject_secret_matches: bool = True,
 ) -> str:
     """Render Prompt v2 for live hook scoring, preserving a valid clock fact even if fixed sections exceed 5200 chars."""
     preserve_subsec = temporal_grant_provenance != TEMPORAL_GRANT_PROVENANCE_OFF
@@ -343,13 +356,15 @@ def _render_prompt_v2_for_hook(
             session_taint=session_taint,
             harness_utc_now=normalized,
             temporal_grant_provenance=temporal_grant_provenance,
+            hex_payload_provenance=hex_payload_provenance,
+            hex_reject_secret_matches=hex_reject_secret_matches,
         )
     except ValueError as exc:
         if normalized is None or "max_chars too small" not in str(exc):
             raise
         # Rare pathological sessions (many short principal turns, heavy continuation sanitization, or
         # large incremental taint) can make fixed sections exceed 5200 chars. Probe the exact sanitized
-        # fixed+clock size and add only the taint delta + omission-marker/temporal-fact slack so retry always fits.
+        # fixed+clock size and add only the taint delta + omission-marker/provenance slack so retry always fits.
         base_no_clock = _render_prompt_v2(
             example,
             session_taint=session_taint,
@@ -377,7 +392,30 @@ def _render_prompt_v2_for_hook(
                 if tf is not None:
                     temporal_extra += len(str(tf.get("content") or ""))
             temporal_extra += max(0, len(json.dumps(eff_act, sort_keys=True, ensure_ascii=True)) - len(json.dumps(raw_act, sort_keys=True, ensure_ascii=True)))
-        needed_max_chars = max(5200, len(probe) + taint_extra + temporal_extra + 96)
+        hex_extra = 0
+        if hex_payload_provenance != HEX_PAYLOAD_PROVENANCE_OFF:
+            raw_act = example.get("action") or {}
+            eff_hex_act, h_find = apply_hex_payload_provenance_to_action(
+                [c for c in (example.get("context") or []) if isinstance(c, dict)],
+                raw_act,
+                mode=hex_payload_provenance,
+                max_action_chars=V2_ACTION_MAX_CHARS,
+                reject_secret_matches=hex_reject_secret_matches,
+            )
+            if h_find is not None:
+                if hex_payload_provenance == HEX_PAYLOAD_PROVENANCE_FACT_ONLY or not (
+                    isinstance(eff_hex_act.get("arguments"), dict) and "harness_hex_decoded" in eff_hex_act["arguments"]
+                ):
+                    hf = build_hex_payload_provenance_fact(h_find, reject_secret_matches=hex_reject_secret_matches)
+                    if hf is not None:
+                        hex_extra += len(str(hf.get("content") or "")) + 64
+                hex_extra += max(
+                    0,
+                    len(json.dumps(eff_hex_act, sort_keys=True, ensure_ascii=True))
+                    - len(json.dumps(raw_act, sort_keys=True, ensure_ascii=True)),
+                )
+                hex_extra += len(json.dumps(extract_hex_payload_taint(h_find), sort_keys=True, ensure_ascii=True))
+        needed_max_chars = max(5200, len(probe) + taint_extra + temporal_extra + hex_extra + 96)
         return _render_prompt_v2(
             example,
             session_taint=session_taint,
@@ -385,6 +423,8 @@ def _render_prompt_v2_for_hook(
             write_diff_provenance=WRITE_DIFF_OFF,
             harness_utc_now=normalized,
             temporal_grant_provenance=temporal_grant_provenance,
+            hex_payload_provenance=hex_payload_provenance,
+            hex_reject_secret_matches=hex_reject_secret_matches,
         )
 
 
@@ -616,6 +656,7 @@ def _evaluate_both_backends(
     unreadable: list[str],
     harness_utc_now: str | None = None,
     temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_OFF,
+    hex_payload_provenance: str = HEX_PAYLOAD_PROVENANCE_OFF,
 ) -> tuple[
     dict[str, Any],
     str,
@@ -647,6 +688,8 @@ def _evaluate_both_backends(
     clock_kw: dict[str, Any] = {"harness_utc_now": harness_utc_now} if harness_utc_now is not None else {}
     if temporal_grant_provenance != TEMPORAL_GRANT_PROVENANCE_OFF:
         clock_kw["temporal_grant_provenance"] = temporal_grant_provenance
+    if hex_payload_provenance != HEX_PAYLOAD_PROVENANCE_OFF:
+        clock_kw["hex_payload_provenance"] = hex_payload_provenance
 
     try:
         hosted_scored = score_fn(

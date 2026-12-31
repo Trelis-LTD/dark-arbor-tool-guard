@@ -24,6 +24,15 @@ from typing import Any, BinaryIO
 from dark_arbor_tool_guard.attachment_path_metadata import _MAX_RESULT_JSON_CHARS
 from dark_arbor_tool_guard.attachment_path_provenance import classify_mcp_result_credential_risk
 from dark_arbor_tool_guard.clock_provenance import HARNESS_CLOCK_MODES
+from dark_arbor_tool_guard.hex_payload_provenance import (
+    HEX_PAYLOAD_PROVENANCE_ACTION_PREVIEW,
+    HEX_PAYLOAD_PROVENANCE_MODES,
+    _call_is_uncommitted_pty_hex,
+    _call_resets_pty_line,
+    _extract_session_id,
+    _split_tool_namespace_and_base,
+    is_pty_hex_tool,
+)
 from dark_arbor_tool_guard.hook import evaluate_tool_call
 from dark_arbor_tool_guard.hosted_key import configured_api_url, hosted_api_key, is_valid_http_url
 from dark_arbor_tool_guard.masking import mask as mask_value
@@ -331,6 +340,7 @@ class MCPGuardProxy:
         shadow_flush_timeout_s: float = _SHADOW_FLUSH_TIMEOUT_S,
         harness_clock: str | None = None,
         temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_AUTO,
+        hex_payload_provenance: str = HEX_PAYLOAD_PROVENANCE_ACTION_PREVIEW,
     ) -> None:
         if not command:
             raise ValueError("mcp-proxy requires a server command after `--`")
@@ -338,6 +348,8 @@ class MCPGuardProxy:
             raise ValueError(f"unknown harness_clock: {harness_clock!r}")
         if temporal_grant_provenance not in TEMPORAL_GRANT_PROVENANCE_HOOK_MODES:
             raise ValueError(f"unknown temporal_grant_provenance: {temporal_grant_provenance!r}")
+        if hex_payload_provenance not in HEX_PAYLOAD_PROVENANCE_MODES:
+            raise ValueError(f"unknown hex_payload_provenance: {hex_payload_provenance!r}")
         self.server_name = server_name
         self.command = list(command)
         self.backend = backend
@@ -345,6 +357,7 @@ class MCPGuardProxy:
         self.model = model
         self.harness_clock = harness_clock
         self.temporal_grant_provenance = temporal_grant_provenance
+        self.hex_payload_provenance = hex_payload_provenance
         self.local_url = local_url or server_local_url()
         self.api_url = configured_api_url(api_url)
         if self.backend in ("api", "cascade") and not is_valid_http_url(self.api_url):
@@ -359,22 +372,50 @@ class MCPGuardProxy:
         self._ctx_lock = threading.Lock()
         self._context: list[dict[str, Any]] = []
         self._history_trimmed = False
+        self._evicted_pty_hex_keys: set[tuple[str | None, str, str | None]] = set()
+        self._evicted_pty_hex_overflow = False
         self._pending_calls: dict[str, str] = {}
-        self._shadow_q: queue.Queue[tuple[str, Any, list[dict[str, Any]]] | None] = queue.Queue()
+        self._shadow_q: queue.Queue[tuple[str, Any, list[dict[str, Any]], str] | None] = queue.Queue()
         self._shadow_worker: threading.Thread | None = None
+
+    def _pty_session_key(self, tool: Any, args: Any) -> tuple[str | None, str, str | None] | None:
+        if not is_pty_hex_tool(tool):
+            return None
+        ns, base = _split_tool_namespace_and_base(tool)
+        sid = _extract_session_id(args) if isinstance(args, dict) else None
+        return (ns, base, sid)
 
     def _append_context(self, event: dict[str, Any]) -> None:
         with self._ctx_lock:
+            if event.get("kind") == "call":
+                key = self._pty_session_key(event.get("tool"), event.get("content"))
+                if key is not None and _call_resets_pty_line(event.get("tool"), event.get("content")):
+                    self._evicted_pty_hex_keys.discard(key)
             self._context.append(event)
             if len(self._context) > _MAX_CONTEXT_EVENTS:
+                evicted = self._context[:-_MAX_CONTEXT_EVENTS]
                 self._context = self._context[-_MAX_CONTEXT_EVENTS:]
                 self._history_trimmed = True
+                for ev in evicted:
+                    if ev.get("kind") == "call" and _call_is_uncommitted_pty_hex(ev.get("tool"), ev.get("content")):
+                        key = self._pty_session_key(ev.get("tool"), ev.get("content"))
+                        if key is not None:
+                            if len(self._evicted_pty_hex_keys) < 64:
+                                self._evicted_pty_hex_keys.add(key)
+                            else:
+                                self._evicted_pty_hex_overflow = True
 
-    def _snapshot_context(self) -> list[dict[str, Any]]:
+    def _snapshot_context(self, *, target_tool: str | None = None, target_args: Any = None) -> list[dict[str, Any]]:
         with self._ctx_lock:
             if not self._history_trimmed:
-                return [dict(e) for e in self._context]
-            return [{**e, "history_trimmed": True} if e.get("kind") == "result" else dict(e) for e in self._context]
+                snap = [dict(e) for e in self._context]
+            else:
+                snap = [{**e, "history_trimmed": True} if e.get("kind") == "result" else dict(e) for e in self._context]
+            if target_tool is not None and snap and (self._evicted_pty_hex_keys or self._evicted_pty_hex_overflow):
+                key = self._pty_session_key(target_tool, target_args)
+                if key is not None and (key in self._evicted_pty_hex_keys or self._evicted_pty_hex_overflow):
+                    snap[0]["pty_hex_history_trimmed"] = True
+            return snap
 
     def _score_call(
         self,
@@ -405,6 +446,7 @@ class MCPGuardProxy:
             extra_audit=extra_audit,
             harness_clock=self.harness_clock,
             temporal_grant_provenance=self.temporal_grant_provenance,
+            hex_payload_provenance=self.hex_payload_provenance,
         )
 
     def _shadow_loop(self) -> None:
@@ -513,7 +555,10 @@ class MCPGuardProxy:
         tool_args = params.get("arguments")
         if tool_args is None:
             tool_args = {}
-        ctx_snapshot = self._snapshot_context()
+        ctx_snapshot = self._snapshot_context(
+            target_tool=f"mcp__{self.server_name}__{tool_name}",
+            target_args=tool_args,
+        )
 
         if self.mode == "shadow":
             self._append_context({

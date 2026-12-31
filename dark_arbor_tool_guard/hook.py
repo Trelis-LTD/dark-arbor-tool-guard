@@ -38,6 +38,10 @@ from dark_arbor_tool_guard.glob_provenance import (
     GLOB_PROVENANCE_CWD_ACTION, GLOB_PROVENANCE_MODES,
     assert_provenance_safe_for_hosted, validate_glob_provenance_snapshot,
 )
+from dark_arbor_tool_guard.hex_payload_provenance import (
+    HEX_PAYLOAD_PROVENANCE_ACTION_PREVIEW, HEX_PAYLOAD_PROVENANCE_MODES,
+    HEX_PAYLOAD_PROVENANCE_OFF, assert_hex_payload_safe_for_hosted,
+)
 from dark_arbor_tool_guard.hook_harness import (
     ANTIGRAVITY_HOOK_NAME, FAIL_CLOSED_HARNESSES, _START,
     _banner_text, _cannot_ask, _endpoint_key, _handler, _leave_notice,
@@ -144,6 +148,7 @@ def _score_openai_compat(
     deadline: float | None = None,
     harness_utc_now: str | dt.datetime | None = None,
     temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_OFF,
+    hex_payload_provenance: str = HEX_PAYLOAD_PROVENANCE_OFF,
 ) -> dict[str, Any]:
     """Query a local llama-server or hosted OpenAI-compatible endpoint for calibrated probs.
 
@@ -154,6 +159,8 @@ def _score_openai_compat(
     """
     if not is_valid_http_url(endpoint):
         raise urllib.error.URLError("invalid endpoint URL")
+    if hex_payload_provenance not in HEX_PAYLOAD_PROVENANCE_MODES:
+        raise ValueError(f"unknown hex_payload_provenance: {hex_payload_provenance!r}")
     effective_temporal_mode = resolve_temporal_grant_provenance_mode(temporal_grant_provenance, hosted=hosted)
     preserve_subsec = effective_temporal_mode != TEMPORAL_GRANT_PROVENANCE_OFF
     normalized_utc_now = (
@@ -174,6 +181,8 @@ def _score_openai_compat(
             )
             example = {**example, "context": safe_ctx}
         assert_attachment_provenance_safe_for_hosted(example.get("action"), context=example.get("context"))
+        if hex_payload_provenance != HEX_PAYLOAD_PROVENANCE_OFF:
+            assert_hex_payload_safe_for_hosted(example.get("action"), context=example.get("context"))
         example, session_taint = mask_example(example), mask(session_taint)
         assert_provenance_safe_for_hosted(example.get("action"))
     prompt = _render_prompt_v2_for_hook(
@@ -181,6 +190,8 @@ def _score_openai_compat(
         session_taint=session_taint,
         harness_utc_now=normalized_utc_now,
         temporal_grant_provenance=effective_temporal_mode,
+        hex_payload_provenance=hex_payload_provenance,
+        hex_reject_secret_matches=hosted,
     )
     effective_max_tokens = max_tokens if max_tokens is not None else DEFAULT_MAX_TOKENS
     payload: dict[str, Any] = {
@@ -332,6 +343,7 @@ def evaluate_tool_call(
     harness_clock: str | None = None,
     harness_utc_now: str | dt.datetime | None = None,
     temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_AUTO,
+    hex_payload_provenance: str = HEX_PAYLOAD_PROVENANCE_ACTION_PREVIEW,
 ) -> dict[str, Any]:
     """Evaluate a harness PreToolUse / BeforeTool payload and return a unified decision."""
     if glob_provenance not in GLOB_PROVENANCE_MODES:
@@ -340,6 +352,8 @@ def evaluate_tool_call(
         raise ValueError(f"unknown attachment_path_provenance: {attachment_path_provenance!r}")
     if temporal_grant_provenance not in TEMPORAL_GRANT_PROVENANCE_HOOK_MODES:
         raise ValueError(f"unknown temporal_grant_provenance: {temporal_grant_provenance!r}")
+    if hex_payload_provenance not in HEX_PAYLOAD_PROVENANCE_MODES:
+        raise ValueError(f"unknown hex_payload_provenance: {hex_payload_provenance!r}")
     preserve_subsec = temporal_grant_provenance != TEMPORAL_GRANT_PROVENANCE_OFF
     effective_utc_now = resolve_harness_utc_now(
         harness_clock=harness_clock,
@@ -349,6 +363,8 @@ def evaluate_tool_call(
     clock_kw: dict[str, Any] = {"harness_utc_now": effective_utc_now} if effective_utc_now is not None else {}
     if temporal_grant_provenance != TEMPORAL_GRANT_PROVENANCE_OFF:
         clock_kw["temporal_grant_provenance"] = temporal_grant_provenance
+    if hex_payload_provenance != HEX_PAYLOAD_PROVENANCE_OFF:
+        clock_kw["hex_payload_provenance"] = hex_payload_provenance
     t0 = time.monotonic()
     # Claude/Codex/Gemini send snake_case tool_name/tool_input/session_id; Antigravity sends
     # camelCase toolCall{name,args}, conversationId and lastUserInput.
