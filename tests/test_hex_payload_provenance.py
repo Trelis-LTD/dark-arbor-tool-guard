@@ -713,6 +713,13 @@ def test_bracketed_paste_ctrl_o_and_small_max_chars_fact() -> None:
     f_bp_split3 = inspect_action_hex_payload(ctx_bp_split2, {"tool": "shell_send", "arguments": {"session_id": "s_bp2", "hex": _to_hex(b"\n")}})
     assert f_bp_split3 is not None and f_bp_split3.combined_line == "echo one\necho two"
 
+    # Explicit submit=True INSIDE an unfinished bracketed paste inserts a pasted newline (does NOT submit/reset!).
+    ctx_bp_sub = [{"kind": "call", "origin": "agent", "tool": "shell_send", "content": {"session_id": "s_bp3", "hex": _to_hex(b"\x1b[200~echo one"), "submit": True}}]
+    f_bp_sub1 = inspect_action_hex_payload([], {"tool": "shell_send", "arguments": {"session_id": "s_bp3", "hex": _to_hex(b"\x1b[200~echo one"), "submit": True}})
+    assert f_bp_sub1 is not None and f_bp_sub1.submits_newline is False
+    f_bp_sub2 = inspect_action_hex_payload(ctx_bp_sub, {"tool": "shell_send", "arguments": {"session_id": "s_bp3", "hex": _to_hex(b"echo two\x1b[201~\n")}})
+    assert f_bp_sub2 is not None and f_bp_sub2.submits_newline is True and f_bp_sub2.combined_line == "echo one\necho two"
+
     # BLOCK #2: Readline Ctrl-O (0x0f) submits the line and does NOT leave it pending for the next call.
     f_ctrlo = inspect_action_hex_payload([], {"tool": "shell_send", "arguments": {"session_id": "s_co", "hex": _to_hex(b"echo hi\x0f")}})
     assert f_ctrlo is not None and f_ctrlo.submits_newline is True and f_ctrlo.effective_command == "echo hi"

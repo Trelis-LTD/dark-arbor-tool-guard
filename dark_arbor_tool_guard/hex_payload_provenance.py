@@ -1018,17 +1018,10 @@ def _collect_prior_uncommitted_bytes(
 
     for chunk_bytes, is_hex, is_submit, hex_trunc, item_trunc in matching:
         trunc = hex_trunc or item_trunc
-        if is_submit:
-            submitted = bytes(pending) + chunk_bytes
-            if submitted:
-                prev_kill = prior_kill_buf
-                _, prior_kill_buf, _ = _simulate_pty_readline(submitted[:_MAX_SCREEN_BYTES], initial_kill_buf=prior_kill_buf)
-                if prior_kill_buf and (prior_kill_buf != prev_kill) and (prior_had_hex or is_hex):
-                    prior_kill_from_hex = True
-            pending.clear()
-            chunk_count, prior_had_hex, uncommitted_dropped, screening_truncated, in_paste = 0, False, False, False, False
-            continue
-        combined_chunk = (bytes(pending) + chunk_bytes)[:_MAX_SCREEN_BYTES]
+        eff_chunk = chunk_bytes
+        if is_submit and not eff_chunk.endswith((b"\n", b"\r")):
+            eff_chunk = eff_chunk + b"\n"
+        combined_chunk = (bytes(pending) + eff_chunk)[:_MAX_SCREEN_BYTES]
         _, last_reset, in_paste = _scan_bracketed_paste_resets(combined_chunk, in_paste=False)
         if last_reset != -1:
             submitted = combined_chunk[: last_reset + 1]
@@ -1045,16 +1038,16 @@ def _collect_prior_uncommitted_bytes(
                 chunk_count, prior_had_hex = 1, is_hex
                 screening_truncated = trunc
             else:
-                screening_truncated = hex_trunc
+                screening_truncated = False if is_submit else hex_trunc
             continue
         screening_truncated = screening_truncated or trunc
-        if chunk_bytes:
+        if eff_chunk:
             if chunk_count >= _MAX_PRIOR_CHUNKS:
                 uncommitted_dropped = True
             rem = _MAX_SCREEN_BYTES - len(pending)
             if rem > 0:
-                pending.extend(chunk_bytes[:rem])
-            if len(chunk_bytes) > rem:
+                pending.extend(eff_chunk[:rem])
+            if len(eff_chunk) > rem:
                 uncommitted_dropped = True
             chunk_count += 1
             prior_had_hex = prior_had_hex or is_hex
@@ -1124,8 +1117,13 @@ def inspect_action_hex_payload(
         screen_trunc = cur_screen_trunc or prior_screen_trunc
 
     submits_flag = _has_submit_flag(args)
+    effective_cur_for_submit = (
+        cur_screen_bytes + b"\n"
+        if submits_flag and not cur_screen_bytes.endswith((b"\n", b"\r"))
+        else cur_screen_bytes
+    )
     has_line_break, _, _ = _scan_bracketed_paste_resets(
-        (pending_bytes + cur_screen_bytes)[:_MAX_SCREEN_BYTES] if pending_bytes else cur_screen_bytes,
+        (pending_bytes + effective_cur_for_submit)[:_MAX_SCREEN_BYTES] if pending_bytes else effective_cur_for_submit,
         in_paste=False,
     )
     pure_ansi = _match_pure_ansi_control_keys(cur_screen_bytes) if not screen_trunc else None
@@ -1142,12 +1140,12 @@ def inspect_action_hex_payload(
         preview_truncated = (decoded_preview != preview_src) or (len(pure_ansi) > 8)
         action_preview_truncated = (action_decoded_preview != preview_src) or (len(pure_ansi) > 8)
         effective_command, action_effective_command, payload_kind, control_keys = None, None, "ansi_control", pure_ansi[:8]
-        submits_newline = has_line_break or submits_flag or ("ENTER" in pure_ansi)
+        submits_newline = has_line_break or ("ENTER" in pure_ansi)
         raw_decoded_screen = raw_escaped
     else:
         raw_escaped, invalid_utf8, saw_control = _decode_utf8_walk(cur_screen_bytes)
         raw_clean, _ = _strip_trailing_line_break(raw_escaped)
-        submits_newline = has_line_break or submits_flag
+        submits_newline = has_line_break
         effective_full, _, cur_opaque = _simulate_pty_readline(cur_screen_bytes, initial_kill_buf=prior_kill_buf)
         effective_screen_stripped = _canonical_pty_effective_text(
             cur_screen_bytes, for_credential_screening=True, initial_kill_buf=prior_kill_buf
@@ -1210,7 +1208,10 @@ def inspect_action_hex_payload(
             comb_escaped, comb_eff, comb_eff_screen_stripped, comb_utf8, comb_utf8_spaced, comb_no_ansi
         )
     else:
-        base_trunc = decode_trunc or screen_trunc
+        history_trimmed_in_ctx = any(
+            isinstance(c, dict) and bool(c.get("history_trimmed")) for c in (context or [])
+        )
+        base_trunc = decode_trunc or screen_trunc or history_trimmed_in_ctx
         decode_trunc = base_trunc or preview_truncated
         action_trunc = base_trunc or action_preview_truncated
 
@@ -1407,30 +1408,17 @@ def extract_context_hex_payload_taint(
         if chunk_bytes is None and not _has_submit_flag(args):
             continue
         buf = pending_by_session.setdefault(skey, bytearray())
-        if is_hex or (chunk_bytes and b"\x19" in chunk_bytes and kill_from_hex_by_session.get(skey) and kill_buf_by_session.get(skey)):
+        eff_chunk = chunk_bytes or b""
+        if _has_submit_flag(args) and not eff_chunk.endswith((b"\n", b"\r")):
+            eff_chunk = eff_chunk + b"\n"
+        if is_hex or (eff_chunk and b"\x19" in eff_chunk and kill_from_hex_by_session.get(skey) and kill_buf_by_session.get(skey)):
             session_had_hex[skey] = True
-            if chunk_bytes:
-                _scan_bytes(chunk_bytes, init_kill=kill_buf_by_session.get(skey, ""))
-        if chunk_bytes:
+            if eff_chunk:
+                _scan_bytes(eff_chunk, init_kill=kill_buf_by_session.get(skey, ""))
+        if eff_chunk:
             rem = _MAX_SCREEN_BYTES - len(buf)
             if rem > 0:
-                buf.extend(chunk_bytes[:rem])
-        if _has_submit_flag(args):
-            if buf:
-                init_k = kill_buf_by_session.get(skey, "")
-                if session_had_hex.get(skey):
-                    new_k = _scan_bytes(bytes(buf), init_kill=init_k)
-                    kill_buf_by_session[skey] = new_k
-                    if new_k and new_k != init_k:
-                        kill_from_hex_by_session[skey] = True
-                else:
-                    _, new_k, _ = _simulate_pty_readline(bytes(buf), initial_kill_buf=init_k)
-                    kill_buf_by_session[skey] = new_k
-            buf.clear()
-            session_had_hex[skey] = False
-            in_paste_by_session[skey] = False
-            continue
-        if chunk_bytes:
+                buf.extend(eff_chunk[:rem])
             _, last_reset, next_paste = _scan_bracketed_paste_resets(bytes(buf), in_paste=False)
             in_paste_by_session[skey] = next_paste
             if last_reset != -1:

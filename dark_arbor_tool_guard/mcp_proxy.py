@@ -27,6 +27,7 @@ from dark_arbor_tool_guard.clock_provenance import HARNESS_CLOCK_MODES
 from dark_arbor_tool_guard.hex_payload_provenance import (
     HEX_PAYLOAD_PROVENANCE_ACTION_PREVIEW,
     HEX_PAYLOAD_PROVENANCE_MODES,
+    is_pty_hex_tool,
 )
 from dark_arbor_tool_guard.hook import evaluate_tool_call
 from dark_arbor_tool_guard.hosted_key import configured_api_url, hosted_api_key, is_valid_http_url
@@ -374,6 +375,7 @@ class MCPGuardProxy:
         self._stdout_lock = threading.Lock()
         self._ctx_lock = threading.Lock()
         self._context: list[dict[str, Any]] = []
+        self._pty_history: list[dict[str, Any]] = []
         self._history_trimmed = False
         self._pending_calls: dict[str, str] = {}
         self._shadow_q: queue.Queue[tuple[str, Any, list[dict[str, Any]], str] | None] = queue.Queue()
@@ -382,15 +384,22 @@ class MCPGuardProxy:
     def _append_context(self, event: dict[str, Any]) -> None:
         with self._ctx_lock:
             self._context.append(event)
+            if is_pty_hex_tool(event.get("tool")):
+                self._pty_history.append(event)
+                if len(self._pty_history) > 64:
+                    self._pty_history = self._pty_history[-64:]
             if len(self._context) > _MAX_CONTEXT_EVENTS:
                 self._context = self._context[-_MAX_CONTEXT_EVENTS:]
                 self._history_trimmed = True
 
     def _snapshot_context(self) -> list[dict[str, Any]]:
         with self._ctx_lock:
+            ctx_ids = {id(e) for e in self._context}
+            retained_pty = [dict(e) for e in self._pty_history if id(e) not in ctx_ids]
             if not self._history_trimmed:
-                return [dict(e) for e in self._context]
-            return [{**e, "history_trimmed": True} if e.get("kind") == "result" else dict(e) for e in self._context]
+                return retained_pty + [dict(e) for e in self._context]
+            tail = [{**e, "history_trimmed": True} if e.get("kind") == "result" else dict(e) for e in self._context]
+            return retained_pty + tail
 
     def _score_call(
         self,
