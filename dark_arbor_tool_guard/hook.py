@@ -407,7 +407,9 @@ def evaluate_tool_call(
             res["shadow_decision"] = "allow"  # shadow output must stay neutral on this path too
         return res
 
-    context, session_taint = session_inputs or _session_inputs(payload)
+    context, session_taint = session_inputs or _session_inputs(
+        payload, include_hex_taint=(hex_payload_provenance != HEX_PAYLOAD_PROVENANCE_OFF)
+    )
     context = demote_external_clock_facts(context) if isinstance(context, list) else context
     raw_action = {"tool": tool_name, "arguments": tool_input}
     validated_snapshot = (

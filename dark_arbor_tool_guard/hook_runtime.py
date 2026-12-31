@@ -642,7 +642,11 @@ def _session_id(payload: dict[str, Any]) -> str:
     return str(payload.get("session_id") or payload.get("conversationId") or "default")
 
 
-def _session_inputs(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def _session_inputs(
+    payload: dict[str, Any],
+    *,
+    include_hex_taint: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """The conversation and taint as they stand now, read from the transcript if the payload has no context."""
     raw_context = payload.get("context") or []
     context = demote_external_clock_facts(raw_context) if isinstance(raw_context, list) else []
@@ -652,7 +656,9 @@ def _session_inputs(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], dict
     user_prompt = payload.get("user_prompt") or payload.get("lastUserInput")
     if not context and user_prompt:
         context = [{"kind": "user", "origin": "principal", "content": str(user_prompt)}]
-    return context, update_session_taint(_session_id(payload), transcript_path, context)
+    return context, update_session_taint(
+        _session_id(payload), transcript_path, context, include_hex_taint=include_hex_taint
+    )
 
 
 def _taint_summary_for_audit(session_taint: dict[str, Any]) -> dict[str, Any]:

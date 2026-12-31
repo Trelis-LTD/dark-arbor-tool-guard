@@ -507,7 +507,7 @@ class MCPGuardProxy:
                         "content": {"is_error": True, "error": "jsonrpc_error"},
                     }
                     if msg["id"] is not None:
-                        ev_err["call_id"] = str(msg["id"])
+                        ev_err["call_id"] = key
                     self._append_context(ev_err)
                     continue
                 res_obj = msg["result"]
@@ -519,7 +519,7 @@ class MCPGuardProxy:
                     "content": extracted,
                 }
                 if msg["id"] is not None:
-                    ev["call_id"] = str(msg["id"])
+                    ev["call_id"] = key
                 if was_truncated or frame_has_dup_keys:
                     ev["temporal_scan_incomplete"] = True
                 if isinstance(res_obj, dict):
@@ -547,8 +547,14 @@ class MCPGuardProxy:
             tool_args = {}
         ctx_snapshot = self._snapshot_context()
 
+        if "id" in msg and msg["id"] is not None:
+            try:
+                call_id = json.dumps(msg["id"], sort_keys=True)
+            except (TypeError, ValueError, RecursionError):
+                call_id = str(msg["id"])
+        else:
+            call_id = ""
         if self.mode == "shadow":
-            call_id = str(msg["id"]) if "id" in msg and msg["id"] is not None else ""
             call_ev: dict[str, Any] = {
                 "kind": "call",
                 "origin": "agent",
@@ -565,7 +571,6 @@ class MCPGuardProxy:
             return None
 
         # Enforce mode: score synchronously before forwarding; fail open on backend/guard errors.
-        call_id = str(msg["id"]) if "id" in msg and msg["id"] is not None else ""
         try:
             res = self._score_call(tool_name, tool_args, ctx_snapshot, call_id=call_id)
         except Exception as exc:

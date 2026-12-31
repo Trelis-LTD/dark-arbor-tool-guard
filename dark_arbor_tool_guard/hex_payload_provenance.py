@@ -365,6 +365,7 @@ def _simulate_pty_readline(
     kill_buf = initial_kill_buf[:_MAX_SCREEN_BYTES]
     last_was_kill = False
     in_insert_group = False
+    in_paste = False
     opaque_edit = False
     undo_stack: list[tuple[list[str], list[str]]] = []
     undo_chars = 0
@@ -426,11 +427,33 @@ def _simulate_pty_readline(
     i, n_text = 0, len(text)
     while i < n_text:
         ch = text[i]
+        if in_paste:
+            if text.startswith("\x1b[201~", i):
+                in_paste = False
+                i += 6
+                continue
+            i += 1
+            if ch in ("\n", "\t") or ord(ch) >= 0x20:
+                last_was_kill = False
+                if not in_insert_group:
+                    _push_undo()
+                    in_insert_group = True
+                if total_out_chars + len(left) + len(right) < _MAX_SCREEN_BYTES:
+                    left.append(ch)
+            continue
         if ch == "\x1b":
             csi = _ANSI_CSI_RE.match(text, i)
             if csi is not None:
                 seq = csi.group(0)
                 i = csi.end()
+                if seq == "\x1b[200~":
+                    in_paste = True
+                    last_was_kill = False
+                    in_insert_group = False
+                    continue
+                if seq == "\x1b[201~":
+                    in_paste = False
+                    continue
                 final = seq[-1]
                 params = seq[2:-1]
                 first_param = params.split(";", 1)[0] if params else ""
@@ -620,7 +643,7 @@ def _simulate_pty_readline(
         if ch == "\x18" and i < n_text and text[i] == "\x15":  # Ctrl-X Ctrl-U: Readline undo
             i += 1
             ch = "\x1f"
-        if ch == "\n":
+        if ch in ("\n", "\x0f"):  # Enter or Ctrl-O (operate-and-get-next): commit line
             last_was_kill = False
             in_insert_group = False
             undo_stack.clear()
@@ -829,12 +852,40 @@ def _extract_prev_call_args(item: dict[str, Any], *, target_ns: str | None, targ
     return parsed["arguments"] if isinstance(parsed.get("arguments"), dict) else parsed
 
 
-def _tail_after_line_reset(chunk_bytes: bytes) -> tuple[bytes, bool]:
-    """Return `(trailing_uncommitted_bytes, saw_reset)` after the last newline, CR, or Ctrl-C (`0x03`)."""
-    last_reset = max(chunk_bytes.rfind(b"\n"), chunk_bytes.rfind(b"\r"), chunk_bytes.rfind(b"\x03"))
+def _scan_bracketed_paste_resets(chunk_bytes: bytes, *, in_paste: bool = False) -> tuple[bool, int, bool]:
+    """Scan `chunk_bytes` for line submissions/resets outside bracketed paste (`\\x1b[200~`..`\\x1b[201~`).
+
+    Returns `(has_submit_outside_paste, last_reset_index, next_in_paste)`.
+    """
+    has_submit = False
+    last_reset = -1
+    i, n = 0, len(chunk_bytes)
+    while i < n:
+        if chunk_bytes.startswith(b"\x1b[200~", i):
+            in_paste = True
+            i += 6
+            continue
+        if chunk_bytes.startswith(b"\x1b[201~", i):
+            in_paste = False
+            i += 6
+            continue
+        if not in_paste:
+            b = chunk_bytes[i]
+            if b in (0x0A, 0x0D, 0x0F):  # LF, CR, Ctrl-O (operate-and-get-next)
+                has_submit = True
+                last_reset = i
+            elif b == 0x03:  # Ctrl-C aborts current uncommitted line
+                last_reset = i
+        i += 1
+    return (has_submit, last_reset, in_paste)
+
+
+def _tail_after_line_reset(chunk_bytes: bytes, *, in_paste: bool = False) -> tuple[bytes, bool, bool]:
+    """Return `(trailing_uncommitted_bytes, saw_reset, next_in_paste)` after the last submit/reset outside paste."""
+    _, last_reset, next_in_paste = _scan_bracketed_paste_resets(chunk_bytes, in_paste=in_paste)
     if last_reset == -1:
-        return (chunk_bytes, False)
-    return (chunk_bytes[last_reset + 1 :], True)
+        return (chunk_bytes, False, next_in_paste)
+    return (chunk_bytes[last_reset + 1 :], True, next_in_paste)
 
 
 def _call_id_match_tokens(current_call_id: str | None) -> frozenset[str]:
@@ -907,10 +958,10 @@ def _collect_prior_uncommitted_bytes(
     target_base: str,
     target_session_id: tuple[tuple[str, str], ...] | None,
     current_call_id: str | None = None,
-) -> tuple[bytes, int, bool, bool, str, bool]:
-    """Assemble uncommitted trailing PTY bytes and persistent Readline kill buffer from prior same-session `prev_call` turns."""
+) -> tuple[bytes, int, bool, bool, str, bool, bool]:
+    """Assemble uncommitted trailing PTY bytes, kill buffer, and bracketed-paste state from prior `prev_call` turns."""
     pending, chunk_count, prior_had_hex, screening_truncated = bytearray(), 0, False, False
-    prior_kill_buf, prior_kill_from_hex = "", False
+    prior_kill_buf, prior_kill_from_hex, in_paste = "", False, False
     cur_id_tokens = _call_id_match_tokens(current_call_id)
     all_dicts = [
         c for c in (context or [])
@@ -975,9 +1026,9 @@ def _collect_prior_uncommitted_bytes(
                 if prior_kill_buf and (prior_kill_buf != prev_kill) and (prior_had_hex or is_hex):
                     prior_kill_from_hex = True
             pending.clear()
-            chunk_count, prior_had_hex, uncommitted_dropped, screening_truncated = 0, False, False, False
+            chunk_count, prior_had_hex, uncommitted_dropped, screening_truncated, in_paste = 0, False, False, False, False
             continue
-        tail, saw_reset = _tail_after_line_reset(chunk_bytes)
+        tail, saw_reset, in_paste = _tail_after_line_reset(chunk_bytes, in_paste=in_paste)
         if saw_reset:
             head_part = chunk_bytes[: len(chunk_bytes) - len(tail)] if tail else chunk_bytes
             submitted = bytes(pending) + head_part
@@ -1008,7 +1059,7 @@ def _collect_prior_uncommitted_bytes(
             prior_had_hex = prior_had_hex or is_hex
     if uncommitted_dropped:
         screening_truncated = True
-    return (bytes(pending), chunk_count, prior_had_hex, screening_truncated, prior_kill_buf, prior_kill_from_hex)
+    return (bytes(pending), chunk_count, prior_had_hex, screening_truncated, prior_kill_buf, prior_kill_from_hex, in_paste)
 
 
 def _sanitize_reserved_args(action: dict[str, Any]) -> dict[str, Any]:
@@ -1047,7 +1098,7 @@ def inspect_action_hex_payload(
                 hex_key, parsed_hex = hk, parsed
                 break
 
-    pending_bytes, prior_chunks, prior_had_hex, prior_screen_trunc, prior_kill_buf, prior_kill_from_hex = _collect_prior_uncommitted_bytes(
+    pending_bytes, prior_chunks, prior_had_hex, prior_screen_trunc, prior_kill_buf, prior_kill_from_hex, prior_in_paste = _collect_prior_uncommitted_bytes(
         context,
         target_ns=target_ns,
         target_base=target_base,
@@ -1072,7 +1123,7 @@ def inspect_action_hex_payload(
         screen_trunc = cur_screen_trunc or prior_screen_trunc
 
     submits_flag = _has_submit_flag(args)
-    has_line_break = (b"\n" in cur_screen_bytes) or (b"\r" in cur_screen_bytes)
+    has_line_break, _, _ = _scan_bracketed_paste_resets(cur_screen_bytes, in_paste=prior_in_paste)
     pure_ansi = _match_pure_ansi_control_keys(cur_screen_bytes) if not screen_trunc else None
     preview_truncated = False
     action_preview_truncated = False
@@ -1295,6 +1346,7 @@ def extract_context_hex_payload_taint(
     session_had_hex: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], bool] = {}
     kill_buf_by_session: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], str] = {}
     kill_from_hex_by_session: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], bool] = {}
+    in_paste_by_session: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], bool] = {}
 
     def _safe_taint_token(val: str) -> str:
         if not reject_secret_matches:
@@ -1371,9 +1423,11 @@ def extract_context_hex_payload_taint(
                     kill_buf_by_session[skey] = new_k
             buf.clear()
             session_had_hex[skey] = False
+            in_paste_by_session[skey] = False
             continue
         if chunk_bytes:
-            tail, saw_reset = _tail_after_line_reset(chunk_bytes)
+            tail, saw_reset, next_paste = _tail_after_line_reset(chunk_bytes, in_paste=in_paste_by_session.get(skey, False))
+            in_paste_by_session[skey] = next_paste
             if saw_reset:
                 if buf:
                     init_k = kill_buf_by_session.get(skey, "")
@@ -1475,6 +1529,18 @@ def build_hex_payload_provenance_fact(
                 content = cand
                 if len(cand) <= max_chars:
                     break
+        if len(content) > max_chars:
+            minimal_candidates = (
+                json.dumps({"provenance": "pty_hex_payload_decode", "tool": _truncate_preserving_ends(finding.tool, 16), "byte_count": finding.byte_count, "truncated": True}, separators=(",", ":"), ensure_ascii=True),
+                json.dumps({"provenance": "pty_hex_payload_decode", "byte_count": finding.byte_count, "truncated": True}, separators=(",", ":"), ensure_ascii=True),
+                json.dumps({"provenance": "pty_hex_payload_decode", "truncated": True}, separators=(",", ":"), ensure_ascii=True),
+            )
+            for cand in minimal_candidates:
+                if len(cand) <= max_chars:
+                    content = cand
+                    break
+            else:
+                return None
     return {"kind": "facts", "origin": "harness", "content": content}
 
 

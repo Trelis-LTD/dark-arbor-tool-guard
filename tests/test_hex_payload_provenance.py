@@ -695,4 +695,29 @@ def test_multi_pane_same_session_isolation_alt_t_and_erased_combined_line() -> N
     assert f_undo_clr is not None and f_undo_clr.combined_line is None
 
 
+def test_bracketed_paste_ctrl_o_and_small_max_chars_fact() -> None:
+    """Regressions for PR #77 Round 1 BLOCKs #1, #2 and WARN #5."""
+    # BLOCK #1: Bracketed paste leaves multi-line paste pending; subsequent Enter combines both lines!
+    paste_bytes = b"\x1b[200~echo one\necho two\x1b[201~"
+    f_paste = inspect_action_hex_payload([], {"tool": "shell_send", "arguments": {"session_id": "s_bp", "hex": _to_hex(paste_bytes)}})
+    assert f_paste is not None and f_paste.submits_newline is False
+    ctx_bp = [{"kind": "call", "origin": "agent", "tool": "shell_send", "content": {"session_id": "s_bp", "hex": _to_hex(paste_bytes)}}]
+    f_bp_enter = inspect_action_hex_payload(ctx_bp, {"tool": "shell_send", "arguments": {"session_id": "s_bp", "hex": _to_hex(b"\n")}})
+    assert f_bp_enter is not None and f_bp_enter.combined_line == "echo one\necho two"
+
+    # BLOCK #2: Readline Ctrl-O (0x0f) submits the line and does NOT leave it pending for the next call.
+    f_ctrlo = inspect_action_hex_payload([], {"tool": "shell_send", "arguments": {"session_id": "s_co", "hex": _to_hex(b"echo hi\x0f")}})
+    assert f_ctrlo is not None and f_ctrlo.submits_newline is True and f_ctrlo.effective_command == "echo hi"
+    ctx_co = [{"kind": "call", "origin": "agent", "tool": "shell_send", "content": {"session_id": "s_co", "hex": _to_hex(b"echo hi\x0f")}}]
+    f_co_next = inspect_action_hex_payload(ctx_co, {"tool": "shell_send", "arguments": {"session_id": "s_co", "hex": _to_hex(b"pwd\n")}})
+    assert f_co_next is not None and f_co_next.combined_line is None and f_co_next.prior_chunks == 0
+
+    # WARN #5: Small max_chars=128 strictly bounds returned fact JSON.
+    f_small = inspect_action_hex_payload([], {"tool": "shell_send", "arguments": {"session_id": "s_sm", "hex": _to_hex("ls\n")}})
+    fact_128 = build_hex_payload_provenance_fact(f_small, max_chars=128)
+    assert fact_128 is not None and len(fact_128["content"]) <= 128
+    parsed_128 = json.loads(fact_128["content"])
+    assert parsed_128["provenance"] == "pty_hex_payload_decode" and parsed_128["truncated"] is True
+
+
 

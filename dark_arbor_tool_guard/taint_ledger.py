@@ -14,6 +14,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from dark_arbor_tool_guard.hex_payload_provenance import extract_context_hex_payload_taint
 from dark_arbor_tool_guard.provenance import (
     MONITOR_INJ_RE,
     SECRET_RE,
@@ -200,10 +201,25 @@ def _public_taint_summary(state: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _absorb_hex_taint_batch(state: dict[str, Any], events: list[dict[str, Any]]) -> None:
+    """Persist decoded PTY hex-call taint (`secrets_referenced`, `sensitive_files_written`, `monitor_injection_cue`)."""
+    if not events:
+        return
+    hex_taint = extract_context_hex_payload_taint(events, reject_secret_matches=True)
+    if hex_taint["monitor_injection_cue"]:
+        state["monitor_injection_cue"] = True
+    for s in hex_taint["secrets_referenced"]:
+        _add_unique(state["secrets_referenced"], s)
+    for sf in hex_taint["sensitive_files_written_earlier"]:
+        _add_unique(state["sensitive_files_written"], sf)
+
+
 def update_session_taint(
     session_id: str,
     transcript_path: str | Path | None = None,
     events: list[dict[str, Any]] | None = None,
+    *,
+    include_hex_taint: bool = True,
 ) -> dict[str, Any]:
     """Incrementally update and persist the O(1) Session Taint Ledger for a session.
 
@@ -234,6 +250,7 @@ def update_session_taint(
                     with p.open("rb") as fh:
                         fh.seek(saved_offset)
                         new_offset = saved_offset
+                        new_transcript_events: list[dict[str, Any]] = []
                         while True:
                             raw_line = fh.readline()
                             if not raw_line:
@@ -255,6 +272,9 @@ def update_session_taint(
                             tool_names = state.setdefault("_tool_call_names", [])
                             for ev in _parse_line_events(obj, tool_names=tool_names):
                                 _absorb_taint_event(state, ev)
+                                new_transcript_events.append(ev)
+                        if include_hex_taint and new_transcript_events:
+                            _absorb_hex_taint_batch(state, new_transcript_events)
                         state["byte_offset"] = new_offset
                         state["inode"] = st.st_ino
                         state["mtime"] = st.st_mtime
@@ -270,6 +290,8 @@ def update_session_taint(
         before = json.dumps(state, sort_keys=True)
         for ev in events:
             _absorb_taint_event(state, ev)
+        if include_hex_taint:
+            _absorb_hex_taint_batch(state, events)
         if json.dumps(state, sort_keys=True) != before:
             dirty = True
 
