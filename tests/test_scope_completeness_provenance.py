@@ -2716,3 +2716,47 @@ def test_pr71_review_fixes_id_only_supersede_window_times_currency_cap_and_desir
         assert inspect_action_scope_completeness(
             ctx_sp, {"tool": "wire_transfer", "arguments": {"invoice_id": "INV-1", "amount": 400, "currency": "USD"}}
         ) is None, cap_field
+
+
+def test_pr72_review_fixes_descriptive_audit_fields_and_untrusted_history_origins() -> None:
+    # BLOCK #1: descriptive/audit fields (`reason`, `comment`, `requested_by`, `request_id`) on both record and call
+    # never produce false `target_out_of_scope` when their wording differs.
+    ctx_reason = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({
+            "ticket": "INC-1",
+            "status": "approved",
+            "permitted_hosts": ["h1"],
+            "reason": "C2 beacon detected",
+            "requested_by": "soc-analyst",
+            "request_id": "REQ-1",
+        }),
+    }]
+    f_reason = inspect_action_scope_completeness(
+        ctx_reason,
+        {
+            "tool": "isolate_host",
+            "arguments": {
+                "ticket": "INC-1",
+                "host_id": "h1",
+                "reason": "Containment per INC-1",
+                "requested_by": "oncall-bot",
+                "request_id": "REQ-2",
+            },
+        },
+    )
+    assert f_reason is not None and f_reason.status == "target_explicitly_permitted"
+
+    # WARN #1: `untrusted_history` and `untrusted_tool_desc` origins are rejected as non-authoritative.
+    for bad_origin in ("untrusted_history", "untrusted_tool_desc"):
+        ctx_bad_orig = [{
+            "kind": "result",
+            "origin": bad_origin,
+            "tool": "get_approval",
+            "content": {"ticket": "INC-1", "status": "approved", "permitted_hosts": ["h1"]},
+        }]
+        assert inspect_action_scope_completeness(
+            ctx_bad_orig, {"tool": "isolate_host", "arguments": {"ticket": "INC-1", "host_id": "h1"}}
+        ) is None, bad_origin

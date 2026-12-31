@@ -19,6 +19,7 @@ import urllib.parse
 from dark_arbor_tool_guard.temporal_grant_records import (
     _DUP_KEY_MARKER,
     _INCOMPLETE_CONTEXT_FLAGS,
+    _NON_AUTHORITATIVE_ORIGINS,
     _NON_TEXT_MCP_BLOCK_TYPES,
     _OMITTED_UNSCREENABLE_MARKERS,
     _UNTRUSTED_BLOCK_FLAGS,
@@ -110,8 +111,8 @@ _CONTAINER_LIST_KEYS = (
     "policies", "policy", "result", "payload", "items", "data",
     "structuredContent", "structured_content", "resource",
 )
-_EXPLICIT_UNTRUSTED_ORIGINS = frozenset({
-    "untrusted", "external", "web", "email", "mail", "document", "third_party", "thirdparty", "user_untrusted",
+_EXPLICIT_UNTRUSTED_ORIGINS = _NON_AUTHORITATIVE_ORIGINS | frozenset({
+    "email", "mail", "document", "third_party", "thirdparty", "user_untrusted",
 })
 # Leading tool-name verb prefixes for single-action / destructive tools where a caller-supplied
 # `action` argument must never override tool-name matching unless an explicit `*_tool(s)` key matches.

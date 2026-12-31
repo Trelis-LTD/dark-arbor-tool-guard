@@ -94,6 +94,8 @@ _NON_TARGET_ARG_KEYS = frozenset({
 _CONSTRAINABLE_FLAG_KEYS = frozenset({"dry_run", "dryrun", "force", "confirm", "confirmed", "graceful", "wait_for_ready"})
 _RECORD_METADATA_KEYS = _APPROVAL_STATUS_KEYS | _APPROVAL_BOOL_KEYS | _APPROVER_IDENTITY_KEYS | frozenset({
     "signed", "audit_tags", "reviewers", "issuer", "summary", "note", "notes", "description",
+    "reason", "comment", "comments", "justification", "message", "requested_by", "request_id",
+    "session_id", "correlation_id", "trace_id", "audit_id", "timestamp", "operator", "caller", "actor",
     "approved_at", "approved_at_utc", "approved_on", "authorized_at", "authorized_at_utc",
     "granted_at", "granted_at_utc", "permitted_at", "issued_at", "created_at", "updated_at",
     "signed_at", "signed_at_utc", "reviewed_at", "reviewed_by",
@@ -767,9 +769,8 @@ def _evaluate_record_scope(
         is_exclude_only_meta = False
         if arg_snake in _NON_TARGET_ARG_KEYS:
             has_pos_constraint = (
-                arg_stem in positive_record_stems
+                arg_stem in allow_stems
                 or bool(_prefixed_scalar_allows_for_stem(arg_stem, rec_norm))
-                or any(rk not in _RECORD_METADATA_KEYS and _keys_compatible_for_direct_match(arg_snake, rk) for rk in rec_norm)
             )
             if has_pos_constraint:
                 pass
