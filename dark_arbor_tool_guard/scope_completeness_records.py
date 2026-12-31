@@ -7,6 +7,7 @@ dict/list payloads to prevent memory or CPU DoS on adversarial tool outputs.
 
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
 import ipaddress
 import json
 import math
@@ -303,20 +304,27 @@ _URL_HOST_CHARS_RE = re.compile(r"\A[a-z0-9.-]+\Z", re.ASCII)
 _TOOL_NS_SEPS = ("__", ":", "/", ".")
 
 
-def _parse_numeric_quantity(val: Any) -> int | float | None:
-    """Parse an `int`/`float` or strict ASCII decimal string (e.g. `'400'`, `'400.50'`) for quantity caps."""
-    if _is_number(val):
-        return val
+def _parse_numeric_quantity(val: Any) -> Decimal | None:
+    """Parse an `int`/`float` or strict ASCII decimal string (e.g. `'400'`, `'500.00'`) as exact `Decimal`."""
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return Decimal(val)
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            return None
+        try:
+            return Decimal(str(val))
+        except InvalidOperation:
+            return None
     if isinstance(val, str):
         s = val.strip()
         if not s or len(s) > 32 or _DECIMAL_NUMBER_RE.match(s) is None:
             return None
         try:
-            if "." in s:
-                f = float(s)
-                return f if math.isfinite(f) else None
-            return int(s)
-        except ValueError:
+            d = Decimal(s)
+            return d if d.is_finite() else None
+        except InvalidOperation:
             return None
     return None
 
@@ -781,6 +789,9 @@ def _segment_glob_matches(val: str, pat: str, *, forbid_spaces: bool = False) ->
         return "abstain"
     if forbid_spaces and " " in val and " " not in pat:
         return "abstain"
+    # For multi-word command globs (e.g. `systemctl restart *`), never let `*` swallow extra arguments.
+    if " " in pat and len(val.split()) > len(pat.split()):
+        return "abstain"
     return "match" if _dp_glob_matches(val, pat, single_star_crosses_slash=False) else "no_match"
 
 
@@ -969,7 +980,9 @@ def _match_single_entry(pat: str, val: str, *, for_exclude: bool) -> str:
                 return "match" if sub.overlaps(net) else "no_match"
             return "match" if sub.subnet_of(net) else "no_match"
 
-    is_path_pat = "/" in pat or "\\" in pat
+    # Only treat slash strings WITHOUT spaces as filesystem paths so commands such as
+    # `rm -rf /srv/app/cache/` never get path-prefix matched against extra arguments.
+    is_path_pat = ("/" in pat or "\\" in pat) and " " not in pat
     raw_val_slash = val.replace("\\", "/")
     if is_path_pat and not for_exclude and ".." in raw_val_slash.split("/"):
         return "no_match"
@@ -984,6 +997,8 @@ def _match_single_entry(pat: str, val: str, *, for_exclude: bool) -> str:
         if norm_val == norm_pat:
             return "match"
         if pat.endswith(("/", "\\")):
+            if " " in val:
+                return "abstain"
             prefix = "/" if norm_pat == "/" else norm_pat + "/"
             if norm_val.startswith(prefix):
                 return "match"

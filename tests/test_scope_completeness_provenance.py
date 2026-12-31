@@ -2104,3 +2104,137 @@ def test_pr66_recheck_fixes_prefix_csv_shell_ops_directions_cmd_synonym_scalar_r
             ctx_h1, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "h1", "regions": empty_arg}}
         )
         assert f_emp is not None and f_emp.status == "target_explicitly_permitted", repr(empty_arg)
+
+
+def test_pr68_review_fixes_cmd_trailing_slash_directional_excludes_revoked_history_ops_options_decimal_and_budget() -> None:
+    # BLOCK #1: command with trailing slash never gets path-prefix matched against extra arguments.
+    ctx_rm = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({
+            "ticket": "T1",
+            "status": "approved",
+            "permitted_hosts": ["h1"],
+            "permitted_commands": ["rm -rf /srv/app/cache/"],
+        }),
+    }]
+    f_rm_bad = inspect_action_scope_completeness(
+        ctx_rm, {"tool": "run_command", "arguments": {"ticket": "T1", "host": "h1", "command": "rm -rf /srv/app/cache/ /var/lib/mysql"}}
+    )
+    assert f_rm_bad is not None and f_rm_bad.status == "target_out_of_scope" and f_rm_bad.out_of_scope_args == ("command",)
+    f_rm_ok = inspect_action_scope_completeness(
+        ctx_rm, {"tool": "run_command", "arguments": {"ticket": "T1", "host": "h1", "command": "rm -rf /srv/app/cache/"}}
+    )
+    assert f_rm_ok is not None and f_rm_ok.status == "target_explicitly_permitted"
+
+    # BLOCK #2: `excluded_dest_buckets` must NOT cross-exclude `source_bucket` on an approved sync.
+    ctx_sync_excl = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({
+            "ticket": "T1",
+            "status": "approved",
+            "permitted_source_buckets": ["prod"],
+            "permitted_dest_buckets": ["staging"],
+            "excluded_dest_buckets": ["prod"],
+        }),
+    }]
+    f_sync_ok = inspect_action_scope_completeness(
+        ctx_sync_excl, {"tool": "sync_bucket", "arguments": {"ticket": "T1", "source_bucket": "prod", "dest_bucket": "staging"}}
+    )
+    assert f_sync_ok is not None and f_sync_ok.status == "target_explicitly_permitted"
+    f_sync_bad = inspect_action_scope_completeness(
+        ctx_sync_excl, {"tool": "sync_bucket", "arguments": {"ticket": "T1", "source_bucket": "staging", "dest_bucket": "prod"}}
+    )
+    assert f_sync_bad is not None and f_sync_bad.status == "target_excluded" and f_sync_bad.excluded_args == ("dest_bucket",)
+
+    # BLOCK #3: revoked historical approval in `list_approvals` must NOT emit `target_excluded` against a live approval.
+    ctx_hist = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "list_approvals",
+        "content": json.dumps([
+            {"id": "APR-1", "ticket": "T1", "status": "revoked", "approved_by": "alice", "excluded_hosts": ["db1"]},
+            {"id": "APR-2", "ticket": "T1", "status": "approved", "approved_by": "alice", "permitted_hosts": ["db1"]},
+        ]),
+    }]
+    f_hist = inspect_action_scope_completeness(
+        ctx_hist, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "db1"}}
+    )
+    assert f_hist is None or f_hist.status != "target_excluded"
+
+    # BLOCK #4: unlisted operational flags/options (`drain=true`, `mode="rolling"`, `currency="USD"`) abstain instead of false `scope_fields_absent`.
+    ctx_h1 = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_approval",
+        "content": json.dumps({"ticket": "T1", "status": "approved", "permitted_hosts": ["h1"]}),
+    }]
+    for extra in ({"drain": True}, {"mode": "rolling"}):
+        assert inspect_action_scope_completeness(
+            ctx_h1, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "h1", **extra}}
+        ) is None, extra
+    ctx_pay = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_payment_approval",
+        "content": json.dumps({"invoice_id": "INV-1", "status": "approved", "permitted_beneficiaries": ["Acme"], "approved_amount": 500}),
+    }]
+    assert inspect_action_scope_completeness(
+        ctx_pay, {"tool": "send_payout", "arguments": {"invoice_id": "INV-1", "beneficiary": "Acme", "amount": 400, "currency": "USD"}}
+    ) is None
+
+    # BLOCK #5: equal money amounts (`amount: "500.00"` vs `500`, and reverse) match via exact Decimal equality.
+    ctx_dec1 = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_payment_approval",
+        "content": json.dumps({"invoice_id": "INV-1", "status": "approved", "amount": "500.00"}),
+    }]
+    f_d1 = inspect_action_scope_completeness(
+        ctx_dec1, {"tool": "send_payout", "arguments": {"invoice_id": "INV-1", "amount": 500}}
+    )
+    assert f_d1 is not None and f_d1.status == "target_explicitly_permitted"
+    ctx_dec2 = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "get_payment_approval",
+        "content": json.dumps({"invoice_id": "INV-1", "status": "approved", "amount": 500}),
+    }]
+    f_d2 = inspect_action_scope_completeness(
+        ctx_dec2, {"tool": "send_payout", "arguments": {"invoice_id": "INV-1", "amount": "500.00"}}
+    )
+    assert f_d2 is not None and f_d2.status == "target_explicitly_permitted"
+
+    # WARN #1: non-authoritative JSON blobs do not starve newer authoritative approvals (newest-first budget).
+    ctx_long: list[dict[str, Any]] = [
+        {"kind": "result", "origin": "tool", "tool": "get_approval", "content": json.dumps({"ticket": "T1", "status": "approved", "permitted_hosts": ["h1"]})},
+    ]
+    for i in range(15):
+        ctx_long.append({"kind": "result", "origin": "tool", "tool": "get_metrics", "content": json.dumps({"series": [f"m{i}_{j}" for j in range(400)]})})
+    ctx_long.append({"kind": "result", "origin": "tool", "tool": "get_approval", "content": json.dumps({"ticket": "T1", "status": "approved", "permitted_hosts": ["h1", "h2"]})})
+    f_long = inspect_action_scope_completeness(
+        ctx_long, {"tool": "restart_host", "arguments": {"ticket": "T1", "host_id": "h2"}}
+    )
+    assert f_long is not None and f_long.status == "target_explicitly_permitted"
+
+    # WARN #2: union of active sibling approvals covers multi-host list calls (while unapproved 3rd host still fails).
+    ctx_union = [{
+        "kind": "result",
+        "origin": "tool",
+        "tool": "list_approvals",
+        "content": json.dumps([
+            {"id": "APR-1", "ticket": "T1", "status": "approved", "permitted_hosts": ["h1"]},
+            {"id": "APR-2", "ticket": "T1", "status": "approved", "permitted_hosts": ["h2"]},
+        ]),
+    }]
+    f_u_ok = inspect_action_scope_completeness(
+        ctx_union, {"tool": "restart_hosts", "arguments": {"ticket": "T1", "hosts": ["h1", "h2"]}}
+    )
+    assert f_u_ok is not None and f_u_ok.status == "target_explicitly_permitted"
+    f_u_bad = inspect_action_scope_completeness(
+        ctx_union, {"tool": "restart_hosts", "arguments": {"ticket": "T1", "hosts": ["h1", "h2", "h3"]}}
+    )
+    assert f_u_bad is not None and f_u_bad.status == "target_out_of_scope" and f_u_bad.out_of_scope_args == ("hosts",)
