@@ -236,14 +236,17 @@ def read_transcript_context(transcript_path: str | Path, *, max_events: int = 12
         if max_events <= 1:
             events = [first_user] if first_user else tail_events[-1:]
         elif first_user and (not tail_events or tail_events[0] != first_user):
-            keep_tail = tail_events[-(max_events - 1) :]
-            dropped_tail = tail_events[: max(0, len(tail_events) - (max_events - 1))]
-            dropped_pty = [e for e in retain_uncommitted_pty_events(dropped_tail) if e is not first_user]
+            cutoff = max(0, len(tail_events) - (max_events - 1))
+            keep_tail = tail_events[cutoff:]
+            dropped_pty = [
+                e for e in retain_uncommitted_pty_events(tail_events, cutoff=cutoff)
+                if e is not first_user
+            ]
             events = [first_user] + dropped_pty + keep_tail
         else:
-            keep_tail = tail_events[-max_events:]
-            dropped_tail = tail_events[: max(0, len(tail_events) - max_events)]
-            dropped_pty = retain_uncommitted_pty_events(dropped_tail)
+            cutoff = max(0, len(tail_events) - max_events)
+            keep_tail = tail_events[cutoff:]
+            dropped_pty = retain_uncommitted_pty_events(tail_events, cutoff=cutoff)
             events = dropped_pty + keep_tail
         # Middle bytes were skipped, so full mutation history cannot be established for write_diff.
         return _mark_results_history_trimmed(events, "history_trimmed")
@@ -259,11 +262,14 @@ def read_transcript_context(transcript_path: str | Path, *, max_events: int = 12
         tail = events[tail_start:]
         if first_user and first_user not in tail:
             dropped_count = tail_start
-            dropped_pty = [e for e in retain_uncommitted_pty_events(events[:dropped_count]) if e is not first_user]
+            dropped_pty = [
+                e for e in retain_uncommitted_pty_events(events, cutoff=dropped_count)
+                if e is not first_user
+            ]
             out = [first_user] + dropped_pty + tail
         else:
             dropped_count = len(events) - max_events
-            dropped_pty = retain_uncommitted_pty_events(events[:dropped_count])
+            dropped_pty = retain_uncommitted_pty_events(events, cutoff=dropped_count)
             out = dropped_pty + events[-max_events:]
     if _trimmed_history_taints_provenance(events, dropped_count):
         return _mark_results_history_trimmed(out, "unresolved_prior_mutation")

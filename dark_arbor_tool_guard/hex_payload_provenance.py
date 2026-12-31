@@ -1386,12 +1386,12 @@ def extract_context_hex_payload_taint(
             skey = (str(parsed_k[0]) if parsed_k[0] is not None else None, parsed_k[1], sid_tup or None)
             pend_s = entry.get("pending")
             if isinstance(pend_s, str) and pend_s:
-                pending_by_session[skey] = bytearray(pend_s.encode("utf-8", errors="ignore")[:1024])
+                pending_by_session[skey] = bytearray(pend_s.encode("utf-8", errors="ignore")[:_MAX_SCREEN_BYTES])
             if entry.get("had_hex"):
                 session_had_hex[skey] = True
             kb_s = entry.get("kill_buf")
             if isinstance(kb_s, str) and kb_s:
-                kill_buf_by_session[skey] = kb_s[:1024]
+                kill_buf_by_session[skey] = kb_s[:_MAX_SCREEN_BYTES]
             if entry.get("kill_from_hex"):
                 kill_from_hex_by_session[skey] = True
 
@@ -1496,13 +1496,21 @@ def extract_context_hex_payload_taint(
             if not buf_b and not kb_s:
                 continue
             pend_txt = buf_b.decode("utf-8", errors="ignore")
+            save_skey = skey
             if reject_secret_matches:
                 pend_txt = _safe_taint_token(pend_txt)
+                if _raw_bytes_contain_credential(pend_txt.encode("utf-8", errors="ignore")):
+                    pend_txt = "[REDACTED]"
                 kb_s = _safe_taint_token(kb_s)
-            next_carry[_serialize_skey(skey)] = {
-                "pending": pend_txt[:1024],
+                if _raw_bytes_contain_credential(kb_s.encode("utf-8", errors="ignore")):
+                    kb_s = "[REDACTED]"
+                if skey[2]:
+                    safe_sid = tuple((k, _safe_taint_token(v)) for k, v in skey[2])
+                    save_skey = (skey[0], skey[1], safe_sid)
+            next_carry[_serialize_skey(save_skey)] = {
+                "pending": pend_txt[:_MAX_SCREEN_BYTES],
                 "had_hex": had_h,
-                "kill_buf": kb_s[:1024],
+                "kill_buf": kb_s[:_MAX_SCREEN_BYTES],
                 "kill_from_hex": k_hex,
             }
         carry_state.clear()
@@ -1595,16 +1603,32 @@ def redact_credential_hex_in_hosted_context(context: list[dict[str, Any]]) -> li
     return out
 
 
-def retain_uncommitted_pty_events(events: list[dict[str, Any]], *, max_events: int = 32) -> list[dict[str, Any]]:
-    """Return only prior PTY call/result events that belong to still-uncommitted pending lines (never submitted history)."""
+def retain_uncommitted_pty_events(
+    events: list[dict[str, Any]],
+    *,
+    max_events: int = 32,
+    cutoff: int | None = None,
+) -> list[dict[str, Any]]:
+    """Return only prior PTY call events in `events[:cutoff]` belonging to still-uncommitted pending lines.
+
+    Error-result pairing consults the full `events` list (including any retained tail at or after `cutoff`)
+    so a failed submit just before `cutoff` whose error result lands in the retained tail never clears
+    the pending command prefix.
+    """
     if not events:
         return []
-    pty_indices = [i for i, e in enumerate(events) if isinstance(e, dict) and is_pty_hex_tool(e.get("tool"))]
+    scan_end = len(events) if cutoff is None else max(0, min(cutoff, len(events)))
+    if scan_end <= 0:
+        return []
+    pty_indices = [
+        i for i in range(scan_end) if isinstance(events[i], dict) and is_pty_hex_tool(events[i].get("tool"))
+    ]
     if not pty_indices:
         return []
     # Track per-(ns, base, session_id) uncommitted event indices; clear when a non-error reset/submit completes a line.
     pending_idxs: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], list[int]] = {}
     pending_buf: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], bytearray] = {}
+    unkeyed_tail_err_separators: dict[tuple[str | None, str, tuple[tuple[str, str], ...] | None], list[int]] = {}
     for idx in pty_indices:
         ev = events[idx]
         kind = str(ev.get("kind") or "").strip().lower()
@@ -1614,9 +1638,30 @@ def retain_uncommitted_pty_events(events: list[dict[str, Any]], *, max_events: i
         if extracted is None:
             continue
         ns, base, args = extracted
-        if _prev_call_had_error_result(events, idx, target_ns=ns, target_base=base):
-            continue
         skey = (ns, base, _extract_session_id(args))
+        if _prev_call_had_error_result(events, idx, target_ns=ns, target_base=base):
+            # If an unkeyed failed call sits before `scan_end` while its error result sits in the retained
+            # tail (`>= scan_end`), keep the failed call as a separator when prior pending calls exist so
+            # downstream scanning does not mis-attach the tail error result to an earlier unkeyed pending call.
+            cid = ev.get("call_id") or ev.get("tool_use_id")
+            if not (isinstance(cid, str) and cid.strip()) and pending_idxs.get(skey):
+                for nxt_i in range(idx + 1, len(events)):
+                    nxt = events[nxt_i]
+                    if not isinstance(nxt, dict):
+                        continue
+                    nk = str(nxt.get("kind") or "").strip().lower()
+                    nt = nxt.get("tool")
+                    if nk in _CALL_KINDS and (nt is None or _split_tool_namespace_and_base(nt) == (ns, base)):
+                        break
+                    if nk in _RESULT_KINDS:
+                        r_id = nxt.get("call_id") or nxt.get("tool_use_id")
+                        if isinstance(r_id, str) and r_id.strip():
+                            continue
+                        if nt is None or _split_tool_namespace_and_base(nt) == (ns, base):
+                            if nxt_i >= scan_end and _is_error_tool_result(nxt):
+                                unkeyed_tail_err_separators.setdefault(skey, []).append(idx)
+                            break
+            continue
         chunk_bytes: bytes | None = None
         for hk in _HEX_ARG_KEYS:
             if hk in args and args[hk] is not None:
@@ -1641,12 +1686,16 @@ def retain_uncommitted_pty_events(events: list[dict[str, Any]], *, max_events: i
             tail = bytes(buf)[last_reset + 1 :]
             buf.clear()
             pending_idxs[skey] = []
+            unkeyed_tail_err_separators.pop(skey, None)
             if tail:
                 buf.extend(tail)
                 pending_idxs[skey].append(idx)
         else:
             pending_idxs.setdefault(skey, []).append(idx)
     kept_set = {i for idxs in pending_idxs.values() for i in idxs}
+    for skey, sep_idxs in unkeyed_tail_err_separators.items():
+        if pending_idxs.get(skey):
+            kept_set.update(sep_idxs)
     if not kept_set:
         return []
     ordered = sorted(kept_set)[-max_events:]

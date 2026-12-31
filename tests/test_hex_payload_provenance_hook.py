@@ -673,3 +673,236 @@ def test_hex_scope_and_clock_compose_on_tight_budget_and_overflow() -> None:
     assert '"provenance":"pty_hex_payload_decode"' in rendered
     assert '{"utc_now": "2026-12-31T16:00:00Z"}' in rendered
     assert '"auth_scope_status": "scope_fields_absent"' in rendered
+
+
+def test_taint_ledger_long_inflight_hex_and_carry_survive_batch_split(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In-flight hex calls >1024 and >4096 bytes (and long carried prefixes) preserve sensitive refs across batches."""
+    from dark_arbor_tool_guard.taint_ledger import update_session_taint
+
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+
+    # Case 1: >5000-byte single hex call (crosses both 1024-char and 4096-byte chunk boundaries) split across batches.
+    t1 = tmp_path / "long_inflight.jsonl"
+    long_cmd = "echo " + ("a" * 5000) + "; cat .env\n"
+    long_hex_chunks = [long_cmd.encode("utf-8")[i : i + 1000].hex() for i in range(0, len(long_cmd), 1000)]
+    t1.write_text(
+        json.dumps({"type": "user", "message": {"role": "user", "content": "Run terminal check."}}) + "\n"
+        + json.dumps({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "tu_long1", "name": "shell_send", "input": {"session_id": "s1", "hex": long_hex_chunks}},
+            ]},
+        }) + "\n",
+        encoding="utf-8",
+    )
+    mid = update_session_taint("sess-long-inflight", transcript_path=t1)
+    assert ".env" not in mid["secrets_referenced"]
+
+    with t1.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "type": "user",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu_long1", "content": "sent"},
+            ]},
+        }) + "\n")
+    after = update_session_taint("sess-long-inflight", transcript_path=t1)
+    assert ".env" in after["secrets_referenced"]
+
+    # Case 2: Long confirmed uncommitted prefix (>1500 chars) carried into a later newline batch.
+    t2 = tmp_path / "long_carry.jsonl"
+    prefix_cmd = "echo " + ("b" * 1600) + "; cat .env"
+    t2.write_text(
+        json.dumps({"type": "user", "message": {"role": "user", "content": "Run check."}}) + "\n"
+        + json.dumps({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "tu_c1", "name": "shell_send", "input": {"session_id": "s2", "hex": prefix_cmd.encode().hex()}},
+            ]},
+        }) + "\n"
+        + json.dumps({
+            "type": "user",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu_c1", "content": "sent"},
+            ]},
+        }) + "\n",
+        encoding="utf-8",
+    )
+    mid2 = update_session_taint("sess-long-carry", transcript_path=t2)
+    assert ".env" not in mid2["secrets_referenced"]
+
+    with t2.open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps({
+                "type": "assistant",
+                "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_c2", "name": "shell_send", "input": {"session_id": "s2", "hex": ["0a"]}},
+                ]},
+            }) + "\n"
+            + json.dumps({
+                "type": "user",
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_c2", "content": "sent"},
+                ]},
+            }) + "\n"
+        )
+    after2 = update_session_taint("sess-long-carry", transcript_path=t2)
+    assert ".env" in after2["secrets_referenced"]
+
+
+def test_taint_ledger_inflight_replay_drops_unknown_secret_args_and_redacts_session_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In-flight PTY replay metadata must never persist password/api_key/unknown scalar args or raw credential IDs."""
+    from dark_arbor_tool_guard.taint_ledger import taint_ledger_path, update_session_taint
+
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path))
+    transcript = tmp_path / "secret_args.jsonl"
+    transcript.write_text(
+        json.dumps({"type": "user", "message": {"role": "user", "content": "Check terminal."}}) + "\n"
+        + json.dumps({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [
+                {
+                    "type": "tool_use",
+                    "id": "tu_hex_sec",
+                    "name": "shell_send",
+                    "input": {
+                        "session_id": "pane-1",
+                        "hex": _to_hex("cat .env\n"),
+                        "password": "my-plain-password-value-999",
+                        "api_key": "sk-live-secret-1234567890abcdef123456",
+                        "custom_header": "Bearer supersecret-token-xyz",
+                    },
+                },
+                {
+                    "type": "tool_use",
+                    "id": "tu_txt_sec",
+                    "name": "shell_send",
+                    "input": {
+                        "session_id": "ghp_1234567890abcdef1234567890abcdef1234",
+                        "text": "echo hi",
+                        "password": "text-only-plain-password-888",
+                        "api_key": "custom-raw-api-key-777",
+                    },
+                },
+            ]},
+        }) + "\n",
+        encoding="utf-8",
+    )
+    update_session_taint("sess-secret-args", transcript_path=transcript)
+    raw_ledger = taint_ledger_path("sess-secret-args").read_text(encoding="utf-8")
+    for forbidden in (
+        "password",
+        "api_key",
+        "custom_header",
+        "my-plain-password-value-999",
+        "sk-live-secret-1234567890abcdef123456",
+        "supersecret-token-xyz",
+        "text-only-plain-password-888",
+        "custom-raw-api-key-777",
+        "ghp_1234567890abcdef1234567890abcdef1234",
+    ):
+        assert forbidden not in raw_ledger
+    assert "pane-1" in raw_ledger
+
+    # Confirming tu_hex_sec in the next batch still records .env cleanly.
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "type": "user",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu_hex_sec", "content": "sent"},
+            ]},
+        }) + "\n")
+    after = update_session_taint("sess-secret-args", transcript_path=transcript)
+    assert ".env" in after["secrets_referenced"]
+
+
+def test_transcript_cutoff_consults_tail_error_result_normal_and_large(tmp_path: Path) -> None:
+    """When Enter falls before the transcript cutoff and its error result lands in the tail, pending prefix survives."""
+    from dark_arbor_tool_guard.hex_payload_provenance import inspect_action_hex_payload, retain_uncommitted_pty_events
+    from dark_arbor_tool_guard.transcript import read_transcript_context
+
+    def _build_lines(*, large: bool) -> list[str]:
+        lines = [json.dumps({"type": "user", "message": {"role": "user", "content": "Inspect terminal state."}})]
+        if large:
+            # Push total file size over _HEAD_BYTES + _TAIL_BYTES (~164 KiB) with padding in the middle.
+            for i in range(90):
+                lines.append(
+                    json.dumps({
+                        "type": "assistant",
+                        "message": {"role": "assistant", "content": [
+                            {"type": "tool_use", "id": f"tu_pad_{i}", "name": "read_log", "input": {"q": f"p{i}_" + ("z" * 2100)}},
+                        ]},
+                    })
+                )
+        # Put pending command + failed Enter right before the 11-event tail cutoff (max_events=12 -> 1 user + 11 tail).
+        lines.append(json.dumps({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "tu_cmd", "name": "shell_send", "input": {"session_id": "s1", "hex": _to_hex("cat .env")}},
+            ]},
+        }))
+        lines.append(json.dumps({
+            "type": "user",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu_cmd", "content": "sent"},
+            ]},
+        }))
+        # Enter call lands immediately before the tail cutoff; its error result lands as the first event IN the tail.
+        lines.append(json.dumps({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "tu_enter", "name": "shell_send", "input": {"session_id": "s1", "hex": ["0a"]}},
+            ]},
+        }))
+        lines.append(json.dumps({
+            "type": "user",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu_enter", "is_error": True, "content": "blocked"},
+            ]},
+        }))
+        # 5 call+result pairs = 10 events, so tail (11 events) starts right at tu_enter's error result!
+        for i in range(5):
+            lines.append(json.dumps({
+                "type": "assistant",
+                "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": f"tu_noise_{i}", "name": "read_log", "input": {"line": i}},
+                ]},
+            }))
+            lines.append(json.dumps({
+                "type": "user",
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": f"tu_noise_{i}", "content": "ok"},
+                ]},
+            }))
+        return lines
+
+    for name, is_large in (("normal_cutoff.jsonl", False), ("large_cutoff.jsonl", True)):
+        p = tmp_path / name
+        p.write_text("\n".join(_build_lines(large=is_large)) + "\n", encoding="utf-8")
+        if is_large:
+            assert p.stat().st_size > 170_000
+        ctx = read_transcript_context(p, max_events=12)
+        finding = inspect_action_hex_payload(
+            ctx,
+            {"tool": "shell_send", "arguments": {"session_id": "s1", "hex": ["0a"]}},
+        )
+        assert finding is not None, f"{name}: missing finding"
+        assert finding.combined_line == "cat .env", f"{name}: got {finding.combined_line!r}"
+
+    # Unkeyed cutoff boundary: error result in tail must neither discard call1 nor mis-attach to call1.
+    unkeyed_events = [
+        {"kind": "call", "origin": "agent", "tool": "shell_send", "content": {"session_id": "u1", "hex": _to_hex("cat .env")}},
+        {"kind": "call", "origin": "agent", "tool": "shell_send", "content": {"session_id": "u1", "hex": ["0a"]}},
+        {"kind": "result", "origin": "tool", "tool": "shell_send", "is_error": True, "content": "blocked"},
+    ]
+    retained = retain_uncommitted_pty_events(unkeyed_events, cutoff=2)
+    combined_ctx = retained + unkeyed_events[2:]
+    finding_u = inspect_action_hex_payload(
+        combined_ctx,
+        {"tool": "shell_send", "arguments": {"session_id": "u1", "hex": ["0a"]}},
+    )
+    assert finding_u is not None
+    assert finding_u.combined_line == "cat .env"

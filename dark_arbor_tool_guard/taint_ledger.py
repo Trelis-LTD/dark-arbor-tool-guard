@@ -16,10 +16,15 @@ from typing import Any
 
 from dark_arbor_tool_guard.hex_payload_provenance import (
     _HEX_ARG_KEYS,
+    _MAX_SCREEN_BYTES,
+    _SESSION_ID_KEYS,
+    _SUBMIT_FLAG_KEYS,
     _TEXT_ARG_KEYS,
+    _canonical_pty_effective_text,
     _extract_any_pty_prev_call,
     _has_submit_flag,
     _is_error_tool_result,
+    _raw_bytes_contain_credential,
     extract_context_hex_payload_taint,
     is_pty_hex_tool,
     parse_hex_bytes_arg,
@@ -196,8 +201,11 @@ def _load_taint_state(path: Path) -> dict[str, Any]:
                     "files": [str(x).strip() for x in (entry.get("files") or []) if str(x).strip()][:6],
                     "inj": bool(entry.get("inj", False)),
                 }
-                if isinstance(entry.get("call_ev"), dict):
-                    item_clean["call_ev"] = entry["call_ev"]
+                raw_ev = entry.get("call_ev")
+                if isinstance(raw_ev, dict):
+                    sanitized_ev = _sanitize_pending_pty_call_ev(raw_ev)
+                    if sanitized_ev is not None:
+                        item_clean["call_ev"] = sanitized_ev
                 cleaned[cid.strip()[:64]] = item_clean
         state["_pending_hex_taint"] = cleaned
     phl = raw.get("_pending_hex_lines")
@@ -206,9 +214,9 @@ def _load_taint_state(path: Path) -> dict[str, Any]:
         for k, entry in list(phl.items())[-8:]:
             if isinstance(k, str) and isinstance(entry, dict):
                 cleaned_lines[k[:256]] = {
-                    "pending": str(entry.get("pending") or "")[:1024],
+                    "pending": str(entry.get("pending") or "")[:_MAX_SCREEN_BYTES],
                     "had_hex": bool(entry.get("had_hex", False)),
-                    "kill_buf": str(entry.get("kill_buf") or "")[:1024],
+                    "kill_buf": str(entry.get("kill_buf") or "")[:_MAX_SCREEN_BYTES],
                     "kill_from_hex": bool(entry.get("kill_from_hex", False)),
                 }
         state["_pending_hex_lines"] = cleaned_lines
@@ -246,6 +254,87 @@ def _merge_hex_taint_into_state(state: dict[str, Any], hex_taint: dict[str, Any]
         _add_unique(state["secrets_referenced"], str(s))
     for sf in hex_taint.get("sensitive_files_written_earlier") or hex_taint.get("files") or ():
         _add_unique(state["sensitive_files_written"], str(sf))
+
+
+def _sanitize_ledger_scalar(val: str, *, max_len: int = 256) -> str:
+    mv = mask_text(val)
+    if mask(mv) != mv or mask_text(mv) != mv or _raw_bytes_contain_credential(mv.encode("utf-8", errors="ignore")):
+        return "[REDACTED]"
+    return mv[:max_len]
+
+
+def _sanitize_pending_pty_call_ev(ev: dict[str, Any]) -> dict[str, Any] | None:
+    """Build a minimal, secret-free PTY replay event keeping only payload, session IDs, and submit flags."""
+    extracted = _extract_any_pty_prev_call(ev)
+    if extracted is None:
+        return None
+    _, _, p_args = extracted
+    raw_bytes = b""
+    is_hex_call = False
+    for hk in _HEX_ARG_KEYS:
+        if hk in p_args and p_args[hk] is not None:
+            parsed_h = parse_hex_bytes_arg(p_args[hk])
+            if parsed_h is not None:
+                raw_bytes = parsed_h[0]
+                is_hex_call = True
+                break
+    if not is_hex_call:
+        for tk in _TEXT_ARG_KEYS:
+            if isinstance(p_args.get(tk), str) and p_args[tk]:
+                raw_bytes = p_args[tk].encode("utf-8", errors="ignore")[:_MAX_SCREEN_BYTES]
+                break
+    has_submit = _has_submit_flag(p_args)
+    if not raw_bytes and not has_submit:
+        return None
+
+    safe_args: dict[str, Any] = {}
+    for sk in _SESSION_ID_KEYS:
+        if sk in p_args:
+            sv = p_args[sk]
+            if isinstance(sv, bool):
+                continue
+            if isinstance(sv, int):
+                safe_args[sk] = sv
+            elif isinstance(sv, str) and sv.strip():
+                safe_args[sk] = _sanitize_ledger_scalar(sv.strip(), max_len=256)
+    for fk in _SUBMIT_FLAG_KEYS:
+        if fk in p_args and isinstance(p_args[fk], bool):
+            safe_args[fk] = p_args[fk]
+
+    if raw_bytes:
+        decoded_text = raw_bytes.decode("utf-8", errors="ignore")
+        safe_txt = mask_text(decoded_text)
+        safe_enc = safe_txt.encode("utf-8", errors="ignore")
+        if mask(safe_txt) != safe_txt or mask_text(safe_txt) != safe_txt or _raw_bytes_contain_credential(safe_enc):
+            eff_txt = _canonical_pty_effective_text(raw_bytes)
+            safe_eff = mask_text(eff_txt)
+            eff_enc = safe_eff.encode("utf-8", errors="ignore")
+            ends_nl = raw_bytes.endswith((b"\n", b"\r"))
+            if (
+                not safe_eff
+                or mask(safe_eff) != safe_eff
+                or mask_text(safe_eff) != safe_eff
+                or _raw_bytes_contain_credential(eff_enc)
+            ):
+                safe_txt = "[REDACTED]\n" if ends_nl else "[REDACTED]"
+            else:
+                safe_txt = safe_eff + ("\n" if ends_nl and not safe_eff.endswith(("\n", "\r")) else "")
+        safe_bytes = safe_txt.encode("utf-8", errors="ignore")[:_MAX_SCREEN_BYTES]
+        if is_hex_call:
+            if len(safe_bytes) <= 4096:
+                safe_args["hex"] = safe_bytes.hex()
+            else:
+                safe_args["hex"] = [safe_bytes[i : i + 4096].hex() for i in range(0, len(safe_bytes), 4096)]
+        else:
+            safe_args["text"] = safe_bytes.decode("utf-8", errors="ignore")
+
+    safe_tool = _sanitize_ledger_scalar(str(ev.get("tool") or "shell_send"), max_len=_MAX_TOOL_NAME_LEN)
+    return {
+        "kind": "call",
+        "origin": "agent",
+        "tool": safe_tool or "shell_send",
+        "content": safe_args,
+    }
 
 
 def _absorb_hex_taint_batch(
@@ -293,50 +382,14 @@ def _absorb_hex_taint_batch(
                 if not _is_error_tool_result(res_ev):
                     confirmed_events.append(ev)
             else:
-                # In-flight call (no result yet): stash a masked replay event so split multi-batch commands
-                # (`cat .e` -> ok -> `nv\n` -> ok) assemble cleanly once confirmed without persisting raw secrets.
-                extracted = _extract_any_pty_prev_call(ev)
-                if extracted is not None:
-                    _, _, p_args = extracted
-                    decoded_text = ""
-                    is_hex_call = False
-                    for hk in _HEX_ARG_KEYS:
-                        if hk in p_args and p_args[hk] is not None:
-                            parsed_h = parse_hex_bytes_arg(p_args[hk])
-                            if parsed_h is not None:
-                                decoded_text = parsed_h[0].decode("utf-8", errors="ignore")
-                                is_hex_call = True
-                                break
-                    if not is_hex_call:
-                        for tk in _TEXT_ARG_KEYS:
-                            if isinstance(p_args.get(tk), str) and p_args[tk]:
-                                decoded_text = p_args[tk]
-                                break
-                    if _has_submit_flag(p_args) and not decoded_text.endswith(("\n", "\r")):
-                        decoded_text += "\n"
-                    if decoded_text:
-                        safe_txt = mask_text(decoded_text)
-                        if mask(safe_txt) != safe_txt or mask_text(safe_txt) != safe_txt:
-                            safe_txt = "[REDACTED]"
-                        safe_args = {
-                            k: v for k, v in p_args.items()
-                            if k not in _HEX_ARG_KEYS and k not in _TEXT_ARG_KEYS and isinstance(v, (str, int, bool))
-                        }
-                        if is_hex_call:
-                            safe_args["hex"] = safe_txt[:1024].encode("utf-8", errors="ignore").hex()
-                        else:
-                            safe_args["text"] = safe_txt[:1024]
-                        pending_map[cid_s] = {
-                            "call_ev": {
-                                "kind": "call",
-                                "origin": "agent",
-                                "tool": str(ev.get("tool") or "shell_send"),
-                                "content": safe_args,
-                            }
-                        }
-                        if len(pending_map) > 32:
-                            oldest = next(iter(pending_map))
-                            pending_map.pop(oldest, None)
+                # In-flight call (no result yet): stash a minimal masked replay event (payload + session IDs +
+                # submit flags only) so multi-batch commands assemble once confirmed without persisting raw secrets.
+                replay_ev = _sanitize_pending_pty_call_ev(ev)
+                if replay_ev is not None:
+                    pending_map[cid_s] = {"call_ev": replay_ev}
+                    if len(pending_map) > 32:
+                        oldest = next(iter(pending_map))
+                        pending_map.pop(oldest, None)
             continue
         # Unkeyed call: only confirm if a subsequent non-error result for the same tool exists in this batch.
         found_ok = False
