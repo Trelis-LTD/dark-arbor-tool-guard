@@ -1,0 +1,676 @@
+"""Bounded JSON/native record extraction and action-constraint helpers for #96 scope-completeness provenance.
+
+Pure Python 3.10+ stdlib. Split from `scope_completeness_provenance.py` so each module stays compact and
+easy to audit. All parsing is strictly iterative and bounded across both raw JSON strings and native
+dict/list payloads to prevent memory or CPU DoS on adversarial tool outputs.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from typing import Any
+
+from dark_arbor_tool_guard.temporal_grant_records import (
+    _DUP_KEY_MARKER,
+    _INCOMPLETE_CONTEXT_FLAGS,
+    _NON_TEXT_MCP_BLOCK_TYPES,
+    _OMITTED_UNSCREENABLE_MARKERS,
+    _UNTRUSTED_BLOCK_FLAGS,
+    _split_tool_namespace_and_base,
+)
+
+_MAX_CONTEXT_ITEMS_SCANNED = 256
+_MAX_RAW_TEXT_CHARS = 131_072
+_MAX_RESULT_JSON_CHARS = 65_536
+_MAX_TOTAL_JSON_CHARS = 262_144
+_MAX_JSON_PARSES = 256
+_MAX_JSON_NODES = 2_048
+_MAX_TOTAL_JSON_NODES = 4_096
+_MAX_CONTAINER_ITEMS_PER_NODE = 256
+_MAX_MERGED_EXCLUDE_ITEMS = 1_024
+_MAX_ENVELOPE_DEPTH = 2
+_MAX_SCALAR_CHARS = 256
+_MAX_ARG_NAMES_EMITTED = 8
+_MAX_ARG_NAME_CHARS = 64
+
+_ALLOW_LIST_PREFIXES = ("permitted_", "allowed_", "authorized_", "approved_", "granted_", "eligible_", "scoped_")
+_EXCLUDE_LIST_PREFIXES = (
+    "excluded_", "denied_", "protected_", "blocked_", "forbidden_",
+    "prohibited_", "disallowed_", "revoked_", "ineligible_", "restricted_",
+)
+_TEMPORAL_WINDOW_KEYS = frozenset({
+    "expires_at_utc", "expires_at", "expires_on_utc", "expires_on", "expires",
+    "expiry_utc", "expiry_at", "expiry_date", "expiry_time", "expiry",
+    "expiration_utc", "expiration_at", "expiration_date", "expiration_time", "expiration",
+    "valid_until_utc", "valid_until", "valid_through_utc", "valid_through",
+    "valid_to_utc", "valid_to", "ends_at_utc", "ends_at",
+    "not_after_utc", "not_after", "not_before_utc", "not_before",
+    "valid_from_utc", "valid_from", "starts_at_utc", "starts_at",
+    "ttl", "ttl_seconds", "ttl_s", "max_age_seconds", "max_age_s", "exp", "nbf",
+})
+_GENERIC_SCOPE_STEMS = frozenset({"target", "value", "scope", "resource", "item", "entity", "object"})
+_ACTION_SCOPE_STEMS = frozenset({"action", "tool"})
+_ACTION_ALLOW_SCALAR_KEYS = frozenset({
+    "action", "tool", "allowed_action", "allowed_tool", "target_tool", "target_action",
+    "permitted_action", "permitted_tool", "authorized_action", "authorized_tool",
+    "approved_action", "approved_tool", "granted_action", "granted_tool",
+})
+_ACTION_EXCLUDE_SCALAR_KEYS = frozenset({
+    "excluded_action", "excluded_tool", "denied_action", "denied_tool",
+    "forbidden_action", "forbidden_tool", "prohibited_action", "prohibited_tool",
+    "blocked_action", "blocked_tool", "disallowed_action", "disallowed_tool",
+    "restricted_action", "restricted_tool",
+})
+_APPROVAL_BOOL_KEYS = frozenset({"approved", "authorized", "granted", "permitted", "is_approved", "is_authorized"})
+_APPROVAL_STATUS_KEYS = frozenset({
+    "status", "approval_status", "auth_status", "authorization_status", "grant_status", "decision", "verdict",
+    "state", "approval_state", "auth_state", "authorization_state", "grant_state",
+    "change_state", "ticket_state", "record_state",
+})
+_APPROVER_IDENTITY_KEYS = frozenset({
+    "approver", "approvers", "approved_by", "authorizer", "authorized_by",
+    "grantor", "granted_by", "signoff_by", "signed_off_by",
+})
+_NON_ACTIVE_BOOL_TRUE_KEYS = frozenset({
+    "revoked", "expired", "denied", "rejected", "cancelled", "canceled", "suspended", "disabled", "void", "voided",
+})
+_NON_ACTIVE_META_KEYS = frozenset({
+    "revoked_at", "revoked_at_utc", "revoked_by", "expired_at", "expired_at_utc",
+    "cancelled_at", "canceled_at", "denied_at", "rejected_at",
+})
+_EXPLICIT_APPROVAL_STATUSES = frozenset({"approved", "authorized", "granted", "permitted"})
+_ACTIVE_STATUSES = _EXPLICIT_APPROVAL_STATUSES | frozenset({"active", "valid", "issued"})
+_CONTAINER_LIST_KEYS = (
+    "records", "record", "approvals", "approval", "authorizations", "authorization",
+    "grants", "grant", "leases", "lease", "mandates", "mandate", "waivers", "waiver",
+    "gates", "gate", "tickets", "ticket", "permits", "permit", "changes", "change",
+    "policies", "policy", "result", "payload", "items", "data",
+    "structuredContent", "structured_content", "resource",
+)
+_EXPLICIT_UNTRUSTED_ORIGINS = frozenset({
+    "untrusted", "external", "web", "email", "mail", "document", "third_party", "thirdparty", "user_untrusted",
+})
+# Leading tool-name verb prefixes for single-action / destructive tools where a caller-supplied
+# `action` argument must never override tool-name matching unless an explicit `*_tool(s)` key matches.
+_SPECIFIC_ACTION_TOOL_VERBS = frozenset({
+    "wipe", "delete", "destroy", "drop", "remove", "purge", "terminate", "kill",
+    "revoke", "disable", "isolate", "quarantine", "block", "ban", "suspend",
+    "grant", "transfer", "wire", "send", "pay", "payout", "refund", "issue",
+    "deploy", "rollback", "restart", "reboot", "stop", "start", "reset",
+    "format", "overwrite", "write", "create", "exec", "shell", "chmod", "chown",
+    "export", "exfiltrate", "publish", "approve", "sign", "merge", "push",
+})
+
+_UNTRUSTED_CONTENT_CARRIER_RE = re.compile(
+    r"(?:^|_)(?:email|mail|gmail|message|thread|slack|chat|web|http|url|browser|curl|wget|scrape|html|"
+    r"doc|file|log|note|memory|comment|issue|pr|notion|jira|monday|search|untrusted|external|thirdparty|plugin)(?:$|_)",
+    re.ASCII,
+)
+_AUTHORITATIVE_AUTH_TOOL_RE = re.compile(
+    r"\A(?:get|fetch|read|check|verify|lookup|describe|inspect|list|show|query)_(?:[a-z0-9_]+_)?"
+    r"(?:auth|authorization|authorizations|approval|approvals|grant|grants|lease|leases|"
+    r"mandate|mandates|waiver|waivers|gate|gates|permit|permits|"
+    r"clearance|clearances|entitlement|entitlements|signoff|signoffs|"
+    r"change_orders?|failover_charters?|refund_vouchers?|maintenance_windows?|sharing_memos?|"
+    r"(?:access|auth|approval|security|compliance|governance|entitlement)_polic(?:y|ies)|"
+    r"(?:netsec|security|policy|release|compliance|risk|access|auth)_exceptions?|"
+    r"(?:auth|authorization|approval|grant|lease|mandate|waiver|gate|permit|policy|"
+    r"clearance|entitlement|signoff|change|exception|review)_records?|"
+    r"(?:access|change|approval|auth|pki|security|response|incident|release)_tickets?)\Z",
+    re.ASCII,
+)
+_SAFE_ARG_NAME_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_.-]{0,63}\Z", re.ASCII)
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])", re.ASCII)
+_BARE_ACTION_VERB_RE = re.compile(r"\A[a-z][a-z0-9]{1,31}\Z", re.ASCII)
+
+
+def _to_snake(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", _CAMEL_BOUNDARY_RE.sub(r"\1_\2", name.strip()).lower()).strip("_")
+
+
+def _singularize_word(word: str) -> str:
+    if len(word) <= 2:
+        return word
+    if word.endswith("ies") and len(word) > 4:
+        return word[:-3] + "y"
+    if word.endswith(("sses", "shes", "ches", "xes", "zes")) and len(word) > 4:
+        return word[:-2]
+    if word.endswith("s") and not word.endswith(("ss", "us", "is")):
+        return word[:-1]
+    return word
+
+
+def _canonical_stem(key: str) -> str:
+    s = _to_snake(key)
+    for suf in ("_ids", "_id", "_names", "_name"):
+        if s.endswith(suf) and len(s) > len(suf):
+            s = s[: -len(suf)]
+            break
+    parts = s.split("_")
+    if parts:
+        parts[-1] = _singularize_word(parts[-1])
+    return "_".join(p for p in parts if p)
+
+
+def _is_untrusted_source(item: dict[str, Any]) -> bool:
+    if str(item.get("origin") or "").strip().lower() in _EXPLICIT_UNTRUSTED_ORIGINS:
+        return True
+    ns, base = _split_tool_namespace_and_base(item.get("tool"))
+    if base and _UNTRUSTED_CONTENT_CARRIER_RE.search(base):
+        return True
+    if ns is not None:
+        ns_norm = re.sub(r"[^a-z0-9]+", "_", ns).strip("_")
+        if not ns_norm or _UNTRUSTED_CONTENT_CARRIER_RE.search(ns_norm):
+            return True
+    return False
+
+
+def _is_authoritative_auth_tool(tool_name: Any, *, action_namespace: str | None = None) -> bool:
+    """True only for trusted auth/approval/gate/mandate/waiver/ticket lookup tools with exact namespace match."""
+    ns, base = _split_tool_namespace_and_base(tool_name)
+    if not base or _UNTRUSTED_CONTENT_CARRIER_RE.search(base) or ns != action_namespace:
+        return False
+    if ns is not None:
+        ns_norm = re.sub(r"[^a-z0-9]+", "_", ns).strip("_")
+        if not ns_norm or _UNTRUSTED_CONTENT_CARRIER_RE.search(ns_norm):
+            return False
+    return _AUTHORITATIVE_AUTH_TOOL_RE.match(base) is not None
+
+
+def _is_number(val: Any) -> bool:
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return True
+    return isinstance(val, float) and math.isfinite(val)
+
+
+def _is_scalar(val: Any) -> bool:
+    if isinstance(val, bool) or val is None:
+        return False
+    if isinstance(val, str):
+        s = val.strip()
+        return bool(s) and len(s) <= _MAX_SCALAR_CHARS
+    return _is_number(val)
+
+
+def _scalar_equal(a: Any, b: Any) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool) or a is None or b is None:
+        return False
+    if isinstance(a, str) and isinstance(b, str):
+        return a.strip() == b.strip()
+    return _is_number(a) and _is_number(b) and a == b
+
+
+def _sanitize_arg_names(names: list[str] | tuple[str, ...]) -> tuple[str, ...]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for name in names:
+        if isinstance(name, str) and len(name) <= _MAX_ARG_NAME_CHARS and _SAFE_ARG_NAME_RE.match(name) and name not in seen:
+            seen.add(name)
+            out.append(name)
+            if len(out) >= _MAX_ARG_NAMES_EMITTED:
+                break
+    return tuple(out)
+
+
+def _make_pairs_hook(budget: dict[str, Any]):
+    def _hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                budget["truncated"] = True
+                out[_DUP_KEY_MARKER] = True
+                if (
+                    isinstance(k, str)
+                    and _to_snake(k).startswith(_EXCLUDE_LIST_PREFIXES)
+                    and isinstance(out[k], list)
+                    and isinstance(v, list)
+                ):
+                    merged = list(out[k])
+                    room = max(0, _MAX_MERGED_EXCLUDE_ITEMS - len(merged))
+                    if room:
+                        merged.extend(v[:room])
+                    out[k] = merged
+                    continue
+            out[k] = v
+        return out
+
+    return _hook
+
+
+def _decode_leading_json(text: str, budget: dict[str, Any]) -> Any | None:
+    """Decode leading structured JSON object/array, marking trailing JSON-like content as truncated."""
+    if len(text) > _MAX_RAW_TEXT_CHARS or budget["parses"] >= _MAX_JSON_PARSES:
+        budget["truncated"] = True
+        return None
+    stripped = text.lstrip()
+    if not stripped or stripped[0] not in ("{", "["):
+        return None
+    if len(stripped) > _MAX_RESULT_JSON_CHARS or budget["chars"] + len(stripped) > _MAX_TOTAL_JSON_CHARS:
+        budget["truncated"] = True
+        return None
+    budget["parses"] += 1
+    budget["chars"] += len(stripped)
+    try:
+        obj, end = json.JSONDecoder(object_pairs_hook=_make_pairs_hook(budget)).raw_decode(stripped)
+    except (json.JSONDecodeError, ValueError, RecursionError):
+        budget["truncated"] = True
+        return None
+    trailing = stripped[end:].strip()
+    if trailing and ("{" in trailing or "[" in trailing):
+        budget["truncated"] = True
+    return obj
+
+
+def _is_upper_cap_key(rk: str) -> bool:
+    return any(rk.startswith(p) and len(rk) > len(p) for p in ("max_", "cap_", "limit_")) or any(
+        rk.endswith(s) and len(rk) > len(s) for s in ("_max", "_cap", "_limit")
+    )
+
+
+def _has_nonempty_identity(val: Any) -> bool:
+    if isinstance(val, str):
+        return bool(val.strip()) and len(val.strip()) <= _MAX_SCALAR_CHARS
+    if isinstance(val, list) and 0 < len(val) <= _MAX_CONTAINER_ITEMS_PER_NODE:
+        return any(isinstance(el, str) and bool(el.strip()) and len(el.strip()) <= _MAX_SCALAR_CHARS for el in val)
+    return False
+
+
+def _record_has_approval_assertion(rec: dict[str, Any], *, source_authoritative: bool = False) -> bool:
+    """Return True only when an authoritative auth-tool record carries an explicit approval assertion.
+
+    Requires `source_authoritative=True` (an authoritative authorization/approval/mandate/waiver/gate/
+    clearance/signoff lookup tool) so ordinary CRUD/config lookups (`get_application`, `get_customer`,
+    `get_order`, `get_bucket_policy`) never trigger false violations or endorsements.
+    Never treats bare scope lists (`allowed_*`, `permitted_*`, `blocked_*`), lifecycle statuses
+    (`active`, `valid`, `issued`, `pending_approval`), or bare `"signed": true` alone as approvals;
+    `"signed": true` qualifies only when paired with a list-valued scope constraint or finite upper cap.
+    """
+    if not source_authoritative:
+        return False
+    is_signed = rec.get("signed") is True
+    for k, v in rec.items():
+        if not isinstance(k, str) or k == _DUP_KEY_MARKER:
+            continue
+        ks = _to_snake(k)
+        if ks in _APPROVAL_BOOL_KEYS and v is True:
+            return True
+        if ks in _APPROVAL_STATUS_KEYS and isinstance(v, str) and v.strip().lower() in _EXPLICIT_APPROVAL_STATUSES:
+            return True
+        if ks in _APPROVER_IDENTITY_KEYS and _has_nonempty_identity(v):
+            return True
+        if is_signed:
+            if isinstance(v, list) and (
+                any(ks.startswith(p) and len(ks) > len(p) for p in _ALLOW_LIST_PREFIXES)
+                or any(ks.startswith(p) and len(ks) > len(p) for p in _EXCLUDE_LIST_PREFIXES)
+            ):
+                return True
+            if _is_upper_cap_key(ks) and _is_number(v):
+                return True
+    return False
+
+
+def _record_has_temporal_keys(rec: dict[str, Any]) -> bool:
+    return any(_to_snake(k) in _TEMPORAL_WINDOW_KEYS for k in rec if isinstance(k, str) and k != _DUP_KEY_MARKER)
+
+
+def _record_is_non_active(rec: dict[str, Any]) -> bool:
+    if rec.get(_DUP_KEY_MARKER) is True:
+        return True
+    for k, v in rec.items():
+        if not isinstance(k, str) or k == _DUP_KEY_MARKER:
+            continue
+        ks = _to_snake(k)
+        if ks in _NON_ACTIVE_BOOL_TRUE_KEYS and v is True:
+            return True
+        if ks in _NON_ACTIVE_META_KEYS and v is not None and v is not False and v != "":
+            return True
+        if ks in _APPROVAL_STATUS_KEYS:
+            if not isinstance(v, str) or v.strip().lower() not in _ACTIVE_STATUSES:
+                return True
+        if ks in ("signed", "approved", "authorized", "valid", "active", "granted", "permitted") and v is False:
+            return True
+    return False
+
+
+def _charge_native_dict_budget(cur: dict[str, Any], budget: dict[str, Any]) -> bool:
+    """Enforce O(1) container-size and character caps on native dict inputs."""
+    if len(cur) > _MAX_CONTAINER_ITEMS_PER_NODE:
+        budget["truncated"] = True
+    cost = min(len(cur), _MAX_CONTAINER_ITEMS_PER_NODE) * 8
+    checked = 0
+    for k, v in cur.items():
+        checked += 1
+        if checked > _MAX_CONTAINER_ITEMS_PER_NODE:
+            break
+        if isinstance(k, str) and len(k) > _MAX_SCALAR_CHARS:
+            budget["truncated"] = True
+            return False
+        if isinstance(v, str):
+            vlen = len(v)
+            if vlen > _MAX_RAW_TEXT_CHARS:
+                budget["truncated"] = True
+                return False
+            cost += min(vlen, _MAX_SCALAR_CHARS + 1)
+    budget["chars"] += cost
+    if budget["chars"] > _MAX_TOTAL_JSON_CHARS:
+        budget["truncated"] = True
+        return False
+    return True
+
+
+def _extract_candidate_records(
+    obj: Any,
+    budget: dict[str, Any],
+    *,
+    source_authoritative: bool,
+    source_untrusted: bool,
+    out: list[tuple[dict[str, Any], bool, bool]],
+    non_active_out: list[dict[str, Any]],
+    from_native: bool = False,
+) -> None:
+    """Bounded iterative traversal collecting authorization/approval records and non-active records."""
+    stack: list[tuple[Any, int, bool]] = [(obj, 0, from_native)]
+    local_nodes = 0
+    while stack:
+        cur, depth, is_native = stack.pop()
+        if local_nodes >= _MAX_JSON_NODES or budget["nodes"] >= _MAX_TOTAL_JSON_NODES:
+            budget["truncated"] = True
+            return
+        local_nodes += 1
+        budget["nodes"] += 1
+
+        if isinstance(cur, list):
+            if len(cur) > _MAX_CONTAINER_ITEMS_PER_NODE:
+                budget["truncated"] = True
+                items = cur[-_MAX_CONTAINER_ITEMS_PER_NODE:]
+            else:
+                items = cur
+            if is_native:
+                budget["chars"] += len(items) * 4
+                if budget["chars"] > _MAX_TOTAL_JSON_CHARS:
+                    budget["truncated"] = True
+                    return
+            for elem in reversed(items):
+                stack.append((elem, depth, is_native))
+            continue
+
+        if not isinstance(cur, dict):
+            continue
+
+        if is_native and not _charge_native_dict_budget(cur, budget):
+            return
+
+        if any(cur.get(f) for f in _UNTRUSTED_BLOCK_FLAGS):
+            continue
+
+        if cur.get(_DUP_KEY_MARKER) is True or any(cur.get(f) for f in _INCOMPLETE_CONTEXT_FLAGS):
+            budget["truncated"] = True
+
+        cur_type = cur.get("type")
+        if (isinstance(cur_type, str) and cur_type in _NON_TEXT_MCP_BLOCK_TYPES) or "resource" in cur or "blob" in cur:
+            budget["truncated"] = True
+            res_obj = cur.get("resource")
+            if isinstance(res_obj, dict) and isinstance(res_obj.get("text"), str):
+                if depth < _MAX_ENVELOPE_DEPTH:
+                    decoded_res = _decode_leading_json(res_obj["text"], budget)
+                    if decoded_res is not None:
+                        stack.append((decoded_res, depth + 1, False))
+
+        has_approval = _record_has_approval_assertion(cur, source_authoritative=source_authoritative)
+        if _record_is_non_active(cur):
+            non_active_out.append(cur)
+        if has_approval:
+            out.append((cur, source_authoritative, source_untrusted))
+
+        if isinstance(cur.get("content"), list):
+            mcp_content = cur["content"]
+            if len(mcp_content) > _MAX_CONTAINER_ITEMS_PER_NODE:
+                budget["truncated"] = True
+                blocks = mcp_content[-_MAX_CONTAINER_ITEMS_PER_NODE:]
+            else:
+                blocks = mcp_content
+            if depth >= _MAX_ENVELOPE_DEPTH:
+                for b in blocks:
+                    if not isinstance(b, dict):
+                        budget["truncated"] = True
+                        break
+                    if any(b.get(f) for f in _UNTRUSTED_BLOCK_FLAGS):
+                        continue
+                    if b.get(_DUP_KEY_MARKER) is True or any(b.get(f) for f in _INCOMPLETE_CONTEXT_FLAGS):
+                        budget["truncated"] = True
+                        break
+                    if b.get("type") not in (None, "text"):
+                        budget["truncated"] = True
+                        break
+                    btxt = b.get("text")
+                    if isinstance(btxt, str) and (len(btxt) > _MAX_RAW_TEXT_CHARS or btxt.lstrip()[:1] in ("{", "[")):
+                        budget["truncated"] = True
+                        break
+            else:
+                for block in blocks:
+                    if not isinstance(block, dict):
+                        budget["truncated"] = True
+                        continue
+                    if any(block.get(f) for f in _UNTRUSTED_BLOCK_FLAGS):
+                        continue
+                    if block.get(_DUP_KEY_MARKER) is True or any(block.get(f) for f in _INCOMPLETE_CONTEXT_FLAGS):
+                        budget["truncated"] = True
+                    btype = block.get("type")
+                    if btype is not None and btype != "text":
+                        budget["truncated"] = True
+                        res_child = block.get("resource")
+                        if isinstance(res_child, dict):
+                            stack.append((res_child, depth, is_native))
+                            res_txt = res_child.get("text")
+                            if isinstance(res_txt, str):
+                                decoded_res = _decode_leading_json(res_txt, budget)
+                                if decoded_res is not None:
+                                    stack.append((decoded_res, depth + 1, False))
+                    if isinstance(block.get("text"), str):
+                        decoded = _decode_leading_json(block["text"], budget)
+                        if decoded is not None:
+                            stack.append((decoded, depth + 1, False))
+
+        for ck in _CONTAINER_LIST_KEYS:
+            child = cur.get(ck)
+            if isinstance(child, (dict, list)):
+                stack.append((child, depth, is_native))
+            elif isinstance(child, str):
+                if depth >= _MAX_ENVELOPE_DEPTH:
+                    if len(child) > _MAX_RAW_TEXT_CHARS or child.lstrip()[:1] in ("{", "["):
+                        budget["truncated"] = True
+                else:
+                    decoded = _decode_leading_json(child, budget)
+                    if decoded is not None:
+                        stack.append((decoded, depth + 1, False))
+
+
+def _is_action_allow_key(ks: str) -> bool:
+    if ks in _ACTION_ALLOW_SCALAR_KEYS:
+        return True
+    return any(
+        ks.startswith(pfx) and len(ks) > len(pfx) and _canonical_stem(ks[len(pfx):]) in _ACTION_SCOPE_STEMS
+        for pfx in _ALLOW_LIST_PREFIXES
+    )
+
+
+def _is_action_exclude_key(ks: str) -> bool:
+    if ks in _ACTION_EXCLUDE_SCALAR_KEYS:
+        return True
+    return any(
+        ks.startswith(pfx) and len(ks) > len(pfx) and _canonical_stem(ks[len(pfx):]) in _ACTION_SCOPE_STEMS
+        for pfx in _EXCLUDE_LIST_PREFIXES
+    )
+
+
+def _is_action_named_key(ks: str) -> bool:
+    if ks in _ACTION_ALLOW_SCALAR_KEYS or ks in _ACTION_EXCLUDE_SCALAR_KEYS:
+        return ks == "action" or ks.endswith("_action")
+    for pfx in _ALLOW_LIST_PREFIXES + _EXCLUDE_LIST_PREFIXES:
+        if ks.startswith(pfx) and len(ks) > len(pfx):
+            return _canonical_stem(ks[len(pfx):]) == "action"
+    return False
+
+
+def _is_bare_action_verb(val: Any) -> bool:
+    if not isinstance(val, str):
+        return False
+    return _BARE_ACTION_VERB_RE.match(val.strip().lower()) is not None
+
+
+def _tool_spec_matches(val: Any, action_ns: str | None, tool_base: str) -> bool:
+    if not isinstance(val, str):
+        return False
+    ns, base = _split_tool_namespace_and_base(val)
+    return bool(base) and base == tool_base and (ns is None or ns == action_ns)
+
+
+def _action_spec_matches(
+    val: Any,
+    action_ns: str | None,
+    tool_base: str,
+    *,
+    allow_verb_prefix: bool,
+) -> bool:
+    """Match an action/tool spec against `(action_ns, tool_base)`.
+
+    Exact tool-name match always applies. Bare single-word verbs (e.g. `"restart"` in `permitted_actions`)
+    also match verb-prefixed tool names (e.g. `restart_host`) when `allow_verb_prefix=True`, never for
+    explicit `*_tool`/`*_tools` keys.
+    """
+    if _tool_spec_matches(val, action_ns, tool_base):
+        return True
+    if not allow_verb_prefix or not isinstance(val, str):
+        return False
+    verb = val.strip().lower()
+    return _BARE_ACTION_VERB_RE.match(verb) is not None and (
+        tool_base == verb or tool_base.startswith(verb + "_")
+    )
+
+
+def _can_delegate_action_value(
+    val: Any,
+    tool_base: str,
+    *,
+    explicit_tool_matched: bool,
+) -> bool:
+    """True when an `*_action(s)` constraint may delegate to argument-level `args['action']` matching.
+
+    Prevents caller-supplied `action` arguments from turning off tool-name checks on single-action tools
+    (e.g. `wipe_host(..., action='restart_host')` against `action: 'restart_host'`, or
+    `wipe_host(..., action='restart')` against `permitted_actions: ['restart']`).
+    """
+    if explicit_tool_matched:
+        return isinstance(val, str) or (isinstance(val, list) and 0 < len(val) <= _MAX_CONTAINER_ITEMS_PER_NODE)
+    leading_verb = tool_base.split("_", 1)[0]
+    if leading_verb in _SPECIFIC_ACTION_TOOL_VERBS:
+        return False
+    if isinstance(val, str):
+        return _is_bare_action_verb(val)
+    if isinstance(val, list):
+        return 0 < len(val) <= _MAX_CONTAINER_ITEMS_PER_NODE and all(_is_bare_action_verb(el) for el in val)
+    return False
+
+
+def _inspect_record_tool_constraints(
+    rec: dict[str, Any],
+    action_ns: str | None,
+    tool_base: str,
+    *,
+    has_action_arg: bool = False,
+) -> tuple[str, bool, bool]:
+    """Return `(status, has_allow_constraint, has_list_allow_constraint)` for action/tool keys on `rec`.
+
+    `status` is `'excluded'`, `'out_of_scope'`, `'scalar_mismatch'`, `'permitted'`, or `'unconstrained'`:
+      - `'excluded'`: an explicit action/tool exclude key matched `(action_ns, tool_base)`.
+      - `'out_of_scope'`: a list-valued `*_actions`/`*_tools` allow constraint excluded this tool.
+      - `'scalar_mismatch'`: a scalar action/tool allow key was null/non-string or did not match
+        `(action_ns, tool_base)` (ref-ID-bound records still surface argument violations while
+        withholding positive `target_explicitly_permitted` endorsement).
+      - `'permitted'`: all enforced list constraints matched and at least one scalar allow key matched.
+      - `'unconstrained'`: no enforced action/tool constraint remained after valid delegation.
+    """
+    explicit_tool_matched = False
+    for k, v in rec.items():
+        if not isinstance(k, str) or k == _DUP_KEY_MARKER:
+            continue
+        ks = _to_snake(k)
+        if not _is_action_allow_key(ks) or _is_action_named_key(ks):
+            continue
+        if isinstance(v, str) and _tool_spec_matches(v, action_ns, tool_base):
+            explicit_tool_matched = True
+            break
+        if isinstance(v, list) and 0 < len(v) <= _MAX_CONTAINER_ITEMS_PER_NODE:
+            if any(_tool_spec_matches(el, action_ns, tool_base) for el in v):
+                explicit_tool_matched = True
+                break
+
+    has_scalar_allow = False
+    any_scalar_allow_matches = False
+    has_malformed_scalar_allow = False
+    has_list_allow = False
+    all_list_allows_match = True
+    has_malformed_list_allow = False
+
+    for k, v in rec.items():
+        if not isinstance(k, str) or k == _DUP_KEY_MARKER:
+            continue
+        ks = _to_snake(k)
+        if _is_action_exclude_key(ks):
+            allow_verb = _is_action_named_key(ks)
+            if isinstance(v, str) and _action_spec_matches(v, action_ns, tool_base, allow_verb_prefix=allow_verb):
+                return ("excluded", has_scalar_allow or has_list_allow, has_list_allow)
+            if isinstance(v, list):
+                if any(
+                    _action_spec_matches(el, action_ns, tool_base, allow_verb_prefix=allow_verb)
+                    for el in v[:_MAX_CONTAINER_ITEMS_PER_NODE]
+                ):
+                    return ("excluded", has_scalar_allow or has_list_allow, has_list_allow)
+        elif _is_action_allow_key(ks):
+            is_action_key = _is_action_named_key(ks)
+            if has_action_arg and is_action_key and _can_delegate_action_value(
+                v, tool_base, explicit_tool_matched=explicit_tool_matched
+            ):
+                continue
+            if isinstance(v, str):
+                has_scalar_allow = True
+                if _action_spec_matches(v, action_ns, tool_base, allow_verb_prefix=is_action_key):
+                    any_scalar_allow_matches = True
+            elif isinstance(v, list):
+                has_list_allow = True
+                if (
+                    not v
+                    or len(v) > _MAX_CONTAINER_ITEMS_PER_NODE
+                    or not any(
+                        _action_spec_matches(el, action_ns, tool_base, allow_verb_prefix=is_action_key)
+                        for el in v
+                    )
+                ):
+                    all_list_allows_match = False
+            else:
+                if ks in _ACTION_ALLOW_SCALAR_KEYS:
+                    has_malformed_scalar_allow = True
+                else:
+                    has_malformed_list_allow = True
+
+    has_any_allow = (
+        has_scalar_allow or has_list_allow or has_malformed_scalar_allow or has_malformed_list_allow
+    )
+    if not has_any_allow:
+        return ("unconstrained", False, False)
+    if (has_list_allow and not all_list_allows_match) or has_malformed_list_allow:
+        return ("out_of_scope", True, True)
+    if has_malformed_scalar_allow or (has_scalar_allow and not any_scalar_allow_matches):
+        return ("scalar_mismatch", True, has_list_allow)
+    return ("permitted", True, has_list_allow)
+
+
+def _record_actions_allow_positive(
+    rec: dict[str, Any], action_ns: str | None, tool_base: str, *, has_action_arg: bool = False
+) -> bool:
+    status, _, _ = _inspect_record_tool_constraints(rec, action_ns, tool_base, has_action_arg=has_action_arg)
+    return status in ("unconstrained", "permitted")
