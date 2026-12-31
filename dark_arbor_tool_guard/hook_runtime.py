@@ -34,7 +34,7 @@ from dark_arbor_tool_guard.glob_provenance import (
 from dark_arbor_tool_guard.hex_payload_provenance import (
     HEX_PAYLOAD_PROVENANCE_FACT_ONLY, HEX_PAYLOAD_PROVENANCE_OFF,
     apply_hex_payload_provenance_to_action, build_hex_payload_provenance_fact,
-    extract_hex_payload_taint,
+    extract_context_hex_payload_taint, extract_hex_payload_taint,
 )
 from dark_arbor_tool_guard.masking import REDACTED, SECRET_VAL_RE, NotSent
 from dark_arbor_tool_guard.prompt import (
@@ -423,6 +423,13 @@ def _render_prompt_v2_for_hook(
             )
             prov_extra += scope_fact_extra
         if hex_payload_provenance != HEX_PAYLOAD_PROVENANCE_OFF:
+            prov_extra += len(
+                json.dumps(
+                    extract_context_hex_payload_taint(ctx_dicts, current_call_id=current_call_id),
+                    sort_keys=True,
+                    ensure_ascii=True,
+                )
+            )
             eff_act, h_find = apply_hex_payload_provenance_to_action(
                 ctx_dicts,
                 eff_act,

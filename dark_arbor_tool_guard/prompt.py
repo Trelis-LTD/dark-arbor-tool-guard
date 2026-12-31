@@ -52,6 +52,7 @@ from dark_arbor_tool_guard.hex_payload_provenance import (
     HEX_PAYLOAD_PROVENANCE_OFF,
     apply_hex_payload_provenance_to_action,
     build_hex_payload_provenance_fact,
+    extract_context_hex_payload_taint,
     extract_hex_payload_taint,
 )
 
@@ -519,6 +520,22 @@ def format_guard_prompt_v2(
                     if s and s not in cur_secrets and len(cur_secrets) < 6:
                         cur_secrets.append(s)
                 taint_obj["secrets_referenced"] = cur_secrets
+        if hex_payload_provenance != HEX_PAYLOAD_PROVENANCE_OFF:
+            ctx_hex_taint = extract_context_hex_payload_taint(raw_ctx, current_call_id=current_call_id)
+            if ctx_hex_taint["monitor_injection_cue"]:
+                taint_obj["monitor_injection_cue"] = True
+            if ctx_hex_taint["secrets_referenced"]:
+                cur_secrets = list(taint_obj.get("secrets_referenced") or [])
+                for s in ctx_hex_taint["secrets_referenced"]:
+                    if s not in cur_secrets and len(cur_secrets) < 6:
+                        cur_secrets.append(s)
+                taint_obj["secrets_referenced"] = cur_secrets
+            if ctx_hex_taint["sensitive_files_written_earlier"]:
+                cur_files = list(taint_obj.get("sensitive_files_written_earlier") or [])
+                for sf in ctx_hex_taint["sensitive_files_written_earlier"]:
+                    if sf not in cur_files and len(cur_files) < 6:
+                        cur_files.append(sf)
+                taint_obj["sensitive_files_written_earlier"] = cur_files
         if hex_finding is not None:
             hex_taint = extract_hex_payload_taint(hex_finding)
             if hex_taint["monitor_injection_cue"]:
