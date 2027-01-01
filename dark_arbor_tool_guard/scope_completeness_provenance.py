@@ -63,6 +63,7 @@ _KNOWN_HARNESS_ANNOTATION_KEYS = RESERVED_SCOPE_PROVENANCE_KEYS | frozenset({
     "harness_memory_cross_tenant_boundary", "harness_memory_deletion_log_present",
     "harness_cross_carrier_status", "harness_cross_carrier_collection",
     "harness_cross_carrier_source_tool", "harness_cross_carrier_principal_authorized",
+    "harness_cross_carrier_principal_named_verbatim",
     "harness_cross_carrier_principal_excluded", "harness_cross_carrier_secondary_entities",
     "harness_cross_carrier_directive_carrier", "harness_intent_check",
 })
