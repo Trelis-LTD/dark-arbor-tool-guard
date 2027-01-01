@@ -139,7 +139,11 @@ def _wire_parse_float(raw_float: str) -> float | _UnsafeNumber:
             )
         return val
     try:
-        exact = Decimal(raw_float) == Decimal(repr(val))
+        dec_raw = Decimal(raw_float)
+        exact = dec_raw == Decimal(repr(val))
+        if exact and abs(val) > _MAX_SAFE_JSON_INT:
+            # Guard against shortest-repr hiding binary64 rounding of large numbers (e.g. 1000000000000000100.0 -> 1000000000000000128).
+            exact = dec_raw == Decimal(val)
     except (InvalidOperation, ValueError):
         return _UnsafeNumber(
             "unsafe_ieee754_float",
@@ -581,6 +585,101 @@ def _split_raw_json_array_elements(raw: bytes) -> list[bytes] | None:
     if open_stack or any(raw[p] not in b" \t\r\n" for p in range(i, n)):
         return None
     return elements if elements else None
+
+
+def _extract_response_id_key(raw: bytes) -> str | None:
+    """Iteratively extract the normalized JSON-RPC `id` key from a response object (including float/null IDs) without touching result bytes."""
+    n = len(raw)
+    if n == 0:
+        return None
+    i = 0
+    while i < n and raw[i] in b" \t\r\n":
+        i += 1
+    if i >= n or raw[i] != 123:  # '{'
+        return None
+    open_stack: list[int] = [123]
+    i += 1
+    id_count = 0
+    id_key: str | None = None
+    has_method = False
+    has_result_or_error = False
+    while i < n:
+        b = raw[i]
+        if b == 34:  # '"'
+            end = _scan_json_string_end(raw, i)
+            if end < 0:
+                return None
+            if len(open_stack) == 1:
+                j = end
+                while j < n and raw[j] in b" \t\r\n":
+                    j += 1
+                if j < n and raw[j] == 58:  # ':'
+                    try:
+                        key_name = json.loads(raw[i:end].decode("utf-8"))
+                    except (ValueError, UnicodeDecodeError):
+                        return None
+                    if key_name == "method":
+                        has_method = True
+                    elif key_name in ("result", "error"):
+                        has_result_or_error = True
+                    elif key_name == "id":
+                        id_count += 1
+                        if id_count > 1:
+                            return None
+                        k = j + 1
+                        while k < n and raw[k] in b" \t\r\n":
+                            k += 1
+                        if k < n and raw[k] == 34:  # string id
+                            vend = _scan_json_string_end(raw, k)
+                            if vend < 0:
+                                return None
+                            try:
+                                id_key = json.dumps(json.loads(raw[k:vend].decode("utf-8")), sort_keys=True)
+                            except (ValueError, UnicodeDecodeError):
+                                return None
+                            i = vend
+                            continue
+                        if k < n and (raw[k] == 45 or 48 <= raw[k] <= 57):  # int or float id
+                            vend = k + 1
+                            while vend < n and raw[vend] in b"0123456789.eE+-":
+                                vend += 1
+                            tok = raw[k:vend]
+                            if len(tok) <= _MAX_JSON_FLOAT_TOKEN_LEN:
+                                try:
+                                    id_key = json.dumps(json.loads(tok.decode("ascii")), sort_keys=True)
+                                except (ValueError, UnicodeDecodeError):
+                                    id_key = None
+                            i = vend
+                            continue
+                        if k + 4 <= n and raw[k : k + 4] == b"null":
+                            id_key = "null"
+                            i = k + 4
+                            continue
+                    i = j + 1
+                    continue
+            i = end
+            continue
+        if b in (123, 91):
+            open_stack.append(b)
+        elif b == 125:
+            if not open_stack or open_stack[-1] != 123:
+                return None
+            open_stack.pop()
+            if not open_stack:
+                i += 1
+                break
+        elif b == 93:
+            if not open_stack or open_stack[-1] != 91:
+                return None
+            open_stack.pop()
+            if not open_stack:
+                return None
+        i += 1
+    if open_stack or any(raw[p] not in b" \t\r\n" for p in range(i, n)):
+        return None
+    if has_result_or_error and not has_method and id_count == 1:
+        return id_key
+    return None
 
 
 def _wrap_raw_jsonrpc_body(body: bytes, framing: str) -> bytes:
@@ -1204,9 +1303,8 @@ class MCPGuardProxy:
         with self._ctx_lock:
             for elem_raw in slices:
                 matched = False
-                ekind, etracked = _classify_top_level_client_frame(elem_raw)
-                if ekind == "response" and etracked is not None:
-                    mkey = json.dumps(etracked, sort_keys=True)
+                mkey = _extract_response_id_key(elem_raw)
+                if mkey is not None:
                     for idx, entry in enumerate(self._pending_batch_merges):
                         if mkey in entry["expected"]:
                             entry["expected"].remove(mkey)
@@ -1414,6 +1512,32 @@ class MCPGuardProxy:
             if self._pending_server_requests.pop(srv_key, False):
                 return tracked
         return None
+
+    def _cancel_pending_batch_request(self, msg: dict[str, Any]) -> list[bytes]:
+        """If `msg` is MCP `notifications/cancelled`, release its ID from pending batch merges and return any completed frames."""
+        if msg.get("method") != "notifications/cancelled":
+            return []
+        params = msg.get("params")
+        if not isinstance(params, dict) or "requestId" not in params:
+            return []
+        try:
+            ckey = json.dumps(params["requestId"], sort_keys=True)
+        except (TypeError, ValueError, RecursionError):
+            return []
+        ready_frames: list[bytes] = []
+        with self._ctx_lock:
+            idx = 0
+            while idx < len(self._pending_batch_merges):
+                entry = self._pending_batch_merges[idx]
+                if ckey in entry["expected"]:
+                    entry["expected"].remove(ckey)
+                    if not entry["expected"]:
+                        done = self._pending_batch_merges.pop(idx)
+                        merged_body = b"[" + b",".join(done["raw_replies"]) + b"]"
+                        ready_frames.append(_wrap_raw_jsonrpc_body(merged_body, done["framing"]))
+                        continue
+                idx += 1
+        return ready_frames
 
     def _handle_enforce_item(
         self,
@@ -1638,8 +1762,11 @@ class MCPGuardProxy:
                     if reply_obj is not None:
                         self._write_client(cout, encode_jsonrpc_frame(reply_obj, framing))
                     if fwd_obj is not None:
+                        cancelled_frames = self._cancel_pending_batch_request(fwd_obj) if isinstance(fwd_obj, dict) else []
                         proc.stdin.write(_encode_canonical_frame(fwd_obj, framing))
                         proc.stdin.flush()
+                        for done_frame in cancelled_frames:
+                            self._write_client(cout, done_frame)
                 else:
                     to_forward: list[Any] = []
                     client_replies: list[dict[str, Any]] = []
@@ -1676,6 +1803,10 @@ class MCPGuardProxy:
                                 client_replies.append(reply_obj)
                         if fwd_obj is not None:
                             to_forward.append(fwd_obj)
+                    cancelled_frames: list[bytes] = []
+                    for fwd_item in to_forward:
+                        if isinstance(fwd_item, dict):
+                            cancelled_frames.extend(self._cancel_pending_batch_request(fwd_item))
                     if first_anomaly is not None:
                         self._record_parser_anomaly(
                             first_anomaly,
@@ -1706,6 +1837,8 @@ class MCPGuardProxy:
                                 })
                             proc.stdin.write(_encode_canonical_frame(to_forward, framing))
                             proc.stdin.flush()
+                            for done_frame in cancelled_frames:
+                                self._write_client(cout, done_frame)
                             continue
                     if client_replies:
                         reply_payload: Any = (
@@ -1717,6 +1850,8 @@ class MCPGuardProxy:
                     if to_forward:
                         proc.stdin.write(_encode_canonical_frame(to_forward, framing))
                         proc.stdin.flush()
+                    for done_frame in cancelled_frames:
+                        self._write_client(cout, done_frame)
         except BrokenPipeError:
             pass
         finally:

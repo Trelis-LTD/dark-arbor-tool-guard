@@ -259,6 +259,13 @@ ADVERSARIAL_CASES: list[tuple[str, bytes, str, int, Any]] = [
         45,
     ),
     (
+        "float_precision_loss_large_integer_shortest_repr",
+        b'{"jsonrpc":"2.0","id":47,"method":"tools/call","params":{"name":"transfer","arguments":{"account_id":1000000000000000100.0}}}\n',
+        "unsafe_ieee754_float",
+        _JSONRPC_INVALID_REQUEST,
+        47,
+    ),
+    (
         "float_underflow_to_zero",
         b'{"jsonrpc":"2.0","id":46,"method":"tools/call","params":{"name":"calc","arguments":{"amount":1e-400}}}\n',
         "unsafe_ieee754_float",
@@ -900,6 +907,107 @@ for raw in sys.stdin.buffer:
     b2_by_id = {it["id"]: it for it in b2_parsed}
     assert b2_by_id[3]["result"] == {"slow_ok": True}
     assert b2_by_id[4]["error"]["code"] == _JSONRPC_INVALID_REQUEST
+
+
+def test_enforce_mode_batch_merger_handles_float_ids_and_cancelled_requests_without_blocking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mixed batches with float IDs (1.0) and MCP notifications/cancelled complete immediately while stdin stays open."""
+    import os
+    import threading
+
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(state_dir))
+
+    srv = tmp_path / "float_cancel_mcp.py"
+    srv.write_text(
+        r"""
+import json, sys
+
+stdout = sys.stdout.buffer
+for raw in sys.stdin.buffer:
+    s = raw.strip()
+    if not s:
+        continue
+    msg = json.loads(s.decode("utf-8"))
+    items = msg if isinstance(msg, list) else [msg]
+    replies = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        m = it.get("method")
+        if m == "ping":
+            replies.append({"jsonrpc": "2.0", "id": it["id"], "result": {"pong": True}})
+        elif m == "slow_hang":
+            # Simulates a slow request whose response is suppressed upon cancellation.
+            pass
+    if replies:
+        payload = replies if isinstance(msg, list) else replies[0]
+        stdout.write(json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n")
+        stdout.flush()
+""",
+        encoding="utf-8",
+    )
+
+    proxy = MCPGuardProxy(
+        server_name="float-cancel",
+        command=[sys.executable, "-u", str(srv)],
+        backend="local",
+        mode="enforce",
+        local_url=DEAD_URL,
+    )
+
+    c_in_r, c_in_w = os.pipe()
+    c_out_r, c_out_w = os.pipe()
+
+    def _run_proxy() -> None:
+        with os.fdopen(c_in_r, "rb", buffering=0) as fin, os.fdopen(c_out_w, "wb", buffering=0) as fout:
+            proxy.run(client_in=fin, client_out=fout)
+
+    t = threading.Thread(target=_run_proxy, daemon=True)
+    t.start()
+    try:
+        with os.fdopen(c_in_w, "wb", buffering=0) as to_proxy, os.fdopen(c_out_r, "rb", buffering=0) as from_proxy:
+            # 1. Mixed batch with float ID 1.0 + rejected unsafe int (id=2), keeping stdin OPEN!
+            b_float = (
+                b'[{"jsonrpc":"2.0","id":1.0,"method":"ping"},'
+                b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"t","arguments":{"n":18014398509481985}}}]\n'
+            )
+            to_proxy.write(b_float)
+            to_proxy.flush()
+            fr1 = read_jsonrpc_frame(from_proxy)
+            assert fr1 is not None
+            arr1 = json.loads(fr1[1].decode("utf-8"))
+            assert isinstance(arr1, list) and len(arr1) == 2
+            by_id1 = {it["id"]: it for it in arr1}
+            assert by_id1[1.0]["result"] == {"pong": True}
+            assert by_id1[2]["error"]["code"] == _JSONRPC_INVALID_REQUEST
+
+            # 2. Mixed batch with ping (id=10), slow_hang (id=11, server suppresses reply), and rejected unsafe int (id=12).
+            # Sending notifications/cancelled for requestId=11 MUST immediately flush [err(12), pong(10)] while stdin stays OPEN!
+            b_cancel = (
+                b'[{"jsonrpc":"2.0","id":10,"method":"ping"},'
+                b'{"jsonrpc":"2.0","id":11,"method":"slow_hang"},'
+                b'{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"t","arguments":{"n":18014398509481985}}}]\n'
+            )
+            cancel_notif = encode_jsonrpc_frame(
+                {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 11, "reason": "user cancelled"}},
+                "jsonl",
+            )
+            to_proxy.write(b_cancel + cancel_notif)
+            to_proxy.flush()
+            fr2 = read_jsonrpc_frame(from_proxy)
+            assert fr2 is not None
+            arr2 = json.loads(fr2[1].decode("utf-8"))
+            assert isinstance(arr2, list) and len(arr2) == 2
+            by_id2 = {it["id"]: it for it in arr2}
+            assert by_id2[10]["result"] == {"pong": True}
+            assert by_id2[12]["error"]["code"] == _JSONRPC_INVALID_REQUEST
+            to_proxy.close()
+    finally:
+        t.join(timeout=5.0)
+        assert not t.is_alive()
 
 
 def test_parse_helpers_unit_edge_cases() -> None:
