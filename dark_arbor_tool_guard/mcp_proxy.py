@@ -381,7 +381,8 @@ def _scan_top_level_client_object(raw: bytes) -> tuple[bool, int, str | int | No
         i += 1
     if i >= n or raw[i] != 123:  # '{'
         return (False, 0, None, False, False)
-    depth = 0
+    open_stack: list[int] = [123]  # '{'
+    i += 1
     id_count = 0
     top_id: str | int | None = None
     has_method = False
@@ -392,7 +393,7 @@ def _scan_top_level_client_object(raw: bytes) -> tuple[bool, int, str | int | No
             end = _scan_json_string_end(raw, i)
             if end < 0:
                 return (False, 0, None, False, False)
-            if depth == 1:
+            if len(open_stack) == 1:
                 j = end
                 while j < n and raw[j] in b" \t\r\n":
                     j += 1
@@ -440,14 +441,22 @@ def _scan_top_level_client_object(raw: bytes) -> tuple[bool, int, str | int | No
             i = end
             continue
         if b in (123, 91):  # '{', '['
-            depth += 1
-        elif b in (125, 93):  # '}', ']'
-            depth -= 1
-            if depth <= 0:
+            open_stack.append(b)
+        elif b == 125:  # '}'
+            if not open_stack or open_stack[-1] != 123:
+                return (False, 0, None, False, False)
+            open_stack.pop()
+            if not open_stack:
                 i += 1
                 break
+        elif b == 93:  # ']'
+            if not open_stack or open_stack[-1] != 91:
+                return (False, 0, None, False, False)
+            open_stack.pop()
+            if not open_stack:
+                return (False, 0, None, False, False)
         i += 1
-    if depth != 0 or any(raw[p] not in b" \t\r\n" for p in range(i, n)):
+    if open_stack or any(raw[p] not in b" \t\r\n" for p in range(i, n)):
         return (False, 0, None, False, False)
     return (True, id_count, top_id, has_method, has_result_or_error)
 
@@ -486,7 +495,7 @@ def _split_top_level_json_array_elements(raw: bytes) -> list[bytes] | None:
         i += 1
     if i >= n or raw[i] != 91:  # '['
         return None
-    depth = 1
+    open_stack: list[int] = [91]  # '['
     elem_start = i + 1
     i += 1
     elements: list[bytes] = []
@@ -500,19 +509,23 @@ def _split_top_level_json_array_elements(raw: bytes) -> list[bytes] | None:
             i = end
             continue
         if b in (123, 91):  # '{', '['
-            depth += 1
-        elif b in (125, 93):  # '}', ']'
-            depth -= 1
-            if depth == 0:
+            open_stack.append(b)
+        elif b == 125:  # '}'
+            if not open_stack or open_stack[-1] != 123:
+                return None
+            open_stack.pop()
+        elif b == 93:  # ']'
+            if not open_stack or open_stack[-1] != 91:
+                return None
+            open_stack.pop()
+            if not open_stack:
                 seg = raw[elem_start:i].strip()
                 if not seg:
                     return None  # empty array `[]` or trailing comma `[a,]`
                 elements.append(seg)
                 i += 1
                 break
-            if depth < 0:
-                return None
-        elif b == 44 and depth == 1:  # ',' at array top level
+        elif b == 44 and len(open_stack) == 1:  # ',' at array top level
             seg = raw[elem_start:i].strip()
             if not seg:
                 return None
@@ -520,7 +533,7 @@ def _split_top_level_json_array_elements(raw: bytes) -> list[bytes] | None:
             elem_start = i + 1
             saw_comma = True
         i += 1
-    if depth != 0 or any(raw[p] not in b" \t\r\n" for p in range(i, n)):
+    if open_stack or any(raw[p] not in b" \t\r\n" for p in range(i, n)):
         return None
     return elements if (elements or not saw_comma) else None
 
@@ -997,9 +1010,10 @@ class MCPGuardProxy:
         *,
         raw: bytes,
         framing: str,
+        anomaly_count: int = 1,
     ) -> None:
-        """Audit a strict JSON-RPC parser-differential anomaly without logging raw payload text or secrets."""
-        _append_audit_record({
+        """Audit a strict JSON-RPC parser-differential anomaly once per wire frame without logging raw text or secrets."""
+        record: dict[str, Any] = {
             "ts": time.time(),
             "harness": "mcp-proxy",
             "session_id": self.session_id,
@@ -1016,9 +1030,13 @@ class MCPGuardProxy:
             "framing": framing,
             "frame_sha256": hashlib.sha256(raw).hexdigest(),
             "frame_bytes": len(raw),
-        })
+        }
+        if anomaly_count > 1:
+            record["anomaly_count"] = anomaly_count
+        _append_audit_record(record)
+        suffix = f" (+{anomaly_count - 1} more in batch)" if anomaly_count > 1 else ""
         print(
-            f"[dark-arbor mcp-proxy] {self.mode} jsonrpc parser anomaly ({exc.code}): {exc.message}",
+            f"[dark-arbor mcp-proxy] {self.mode} jsonrpc parser anomaly ({exc.code}): {exc.message}{suffix}",
             file=sys.stderr,
             flush=True,
         )
@@ -1235,21 +1253,19 @@ class MCPGuardProxy:
         self,
         item: Any,
         *,
-        raw: bytes,
         framing: str,
         base_depth: int,
-    ) -> tuple[Any | None, dict[str, Any] | None]:
+    ) -> tuple[Any | None, dict[str, Any] | None, _StrictJSONRPCError | None]:
         """Validate/score one client->server JSON-RPC item in enforce mode.
 
-        Returns `(forward_obj_to_server_or_None, reply_obj_to_client_or_None)`.
+        Returns `(forward_obj_to_server_or_None, reply_obj_to_client_or_None, anomaly_or_None)`.
         """
         if not isinstance(item, dict):
             exc = _StrictJSONRPCError(
                 "invalid_jsonrpc_message",
                 "JSON-RPC message must be a JSON object",
             )
-            self._record_parser_anomaly(exc, raw=raw, framing=framing)
-            return (None, _jsonrpc_error_response(None, exc.jsonrpc_code, exc.message))
+            return (None, _jsonrpc_error_response(None, exc.jsonrpc_code, exc.message), exc)
 
         is_response = _is_client_response_dict(item)
         matched_server_id = is_response and self._has_pending_server_request(item.get("id"))
@@ -1263,56 +1279,53 @@ class MCPGuardProxy:
                 _validate_tool_call_params(item)
             _encode_canonical_frame(item, framing)
         except _StrictJSONRPCError as exc:
-            self._record_parser_anomaly(exc, raw=raw, framing=framing)
             if is_response:
                 popped_id = self._pop_pending_server_request(item.get("id"))
                 if popped_id is not None:
-                    return (_jsonrpc_error_response(popped_id, exc.jsonrpc_code, exc.message), None)
-                return (None, None)
+                    return (_jsonrpc_error_response(popped_id, exc.jsonrpc_code, exc.message), None, exc)
+                return (None, None, exc)
             if "method" in item and "id" not in item:
                 # JSON-RPC 2.0: never reply to a notification.
-                return (None, None)
+                return (None, None, exc)
             req_id = _trackable_jsonrpc_id(item.get("id"))
-            return (None, _jsonrpc_error_response(req_id, exc.jsonrpc_code, exc.message))
+            return (None, _jsonrpc_error_response(req_id, exc.jsonrpc_code, exc.message), exc)
 
         if item.get("method") == "tools/call":
             blocked = self._handle_single_call(item)
             if blocked is not None:
-                return (None, blocked if blocked else None)
-            return (item, None)
+                return (None, blocked if blocked else None, None)
+            return (item, None, None)
 
         if is_response:
             self._pop_pending_server_request(item.get("id"))
-        return (item, None)
+        return (item, None, None)
 
     def _handle_enforce_raw_element(
         self,
         elem_payload: bytes,
         *,
-        raw: bytes,
         framing: str,
         base_depth: int,
-    ) -> tuple[Any | None, dict[str, Any] | None]:
+    ) -> tuple[Any | None, dict[str, Any] | None, _StrictJSONRPCError | None]:
         """Strictly parse and enforce a single JSON-RPC element slice (top-level object or batch element)."""
         try:
             parsed_elem = _parse_strict_json_wire(elem_payload, elem_payload, "jsonl")
         except _StrictJSONRPCError as exc:
-            self._record_parser_anomaly(exc, raw=raw, framing=framing)
             frame_kind, tracked_id = _classify_top_level_client_frame(elem_payload)
             if frame_kind == "notification":
-                return (None, None)
+                return (None, None, exc)
             if frame_kind == "response":
                 popped_id = self._pop_pending_server_request(tracked_id)
                 if popped_id is not None:
-                    return (_jsonrpc_error_response(popped_id, exc.jsonrpc_code, exc.message), None)
-                return (None, None)
+                    return (_jsonrpc_error_response(popped_id, exc.jsonrpc_code, exc.message), None, exc)
+                return (None, None, exc)
             req_id = (
                 tracked_id
                 if (frame_kind == "request" and (exc.jsonrpc_code == _JSONRPC_INVALID_REQUEST or exc.code == "deep_nesting"))
                 else None
             )
-            return (None, _jsonrpc_error_response(req_id, exc.jsonrpc_code, exc.message))
-        return self._handle_enforce_item(parsed_elem, raw=raw, framing=framing, base_depth=base_depth)
+            return (None, _jsonrpc_error_response(req_id, exc.jsonrpc_code, exc.message), exc)
+        return self._handle_enforce_item(parsed_elem, framing=framing, base_depth=base_depth)
 
     def run(
         self,
@@ -1387,8 +1400,13 @@ class MCPGuardProxy:
                                 self._pop_pending_server_request(item.get("id"))
                     proc.stdin.write(raw)
                     proc.stdin.flush()
-                    for exc in param_anomalies:
-                        self._record_parser_anomaly(exc, raw=raw, framing=framing)
+                    if param_anomalies:
+                        self._record_parser_anomaly(
+                            param_anomalies[0],
+                            raw=raw,
+                            framing=framing,
+                            anomaly_count=len(param_anomalies),
+                        )
                     continue
 
                 # Enforce mode: validate framing first, split balanced JSON batches per element so one bad item
@@ -1417,14 +1435,27 @@ class MCPGuardProxy:
                 if batch_elems is not None:
                     to_forward: list[Any] = []
                     client_replies: list[dict[str, Any]] = []
+                    first_anomaly: _StrictJSONRPCError | None = None
+                    anomaly_count = 0
                     for elem_payload in batch_elems:
-                        fwd_obj, reply_obj = self._handle_enforce_raw_element(
-                            elem_payload, raw=raw, framing=framing, base_depth=2
+                        fwd_obj, reply_obj, exc = self._handle_enforce_raw_element(
+                            elem_payload, framing=framing, base_depth=2
                         )
+                        if exc is not None:
+                            if first_anomaly is None:
+                                first_anomaly = exc
+                            anomaly_count += 1
                         if reply_obj is not None:
                             client_replies.append(reply_obj)
                         if fwd_obj is not None:
                             to_forward.append(fwd_obj)
+                    if first_anomaly is not None:
+                        self._record_parser_anomaly(
+                            first_anomaly,
+                            raw=raw,
+                            framing=framing,
+                            anomaly_count=anomaly_count,
+                        )
                     if client_replies:
                         self._write_client(cout, encode_jsonrpc_frame(client_replies, framing))
                     if to_forward:
@@ -1432,9 +1463,11 @@ class MCPGuardProxy:
                         proc.stdin.flush()
                     continue
 
-                fwd_obj, reply_obj = self._handle_enforce_raw_element(
-                    payload, raw=raw, framing=framing, base_depth=1
+                fwd_obj, reply_obj, exc = self._handle_enforce_raw_element(
+                    payload, framing=framing, base_depth=1
                 )
+                if exc is not None:
+                    self._record_parser_anomaly(exc, raw=raw, framing=framing)
                 if reply_obj is not None:
                     self._write_client(cout, encode_jsonrpc_frame(reply_obj, framing))
                 if fwd_obj is not None:

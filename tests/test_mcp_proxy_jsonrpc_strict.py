@@ -357,6 +357,20 @@ ADVERSARIAL_CASES: list[tuple[str, bytes, str, int, Any]] = [
         None,
     ),
     (
+        "malformed_batch_mismatched_closing_brace",
+        b'[{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"bash","arguments":{"cmd":"echo hi"}}}}\n',
+        "malformed_json",
+        _JSONRPC_PARSE_ERROR,
+        None,
+    ),
+    (
+        "malformed_batch_trailing_comma",
+        b'[{"jsonrpc":"2.0","id":15,"method":"ping"},]\n',
+        "malformed_json",
+        _JSONRPC_PARSE_ERROR,
+        None,
+    ),
+    (
         "empty_batch_array",
         b"[]\n",
         "invalid_jsonrpc_message",
@@ -1295,3 +1309,33 @@ for raw in stdin:
         {"id": 31, "has_error": True, "blob_len": 0},
     ]
     assert received[1] == {"jsonrpc": "2.0", "id": 30, "method": "ping"}
+
+
+def test_enforce_mode_large_invalid_batch_logs_single_audit_record_in_linear_time(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A batch with thousands of invalid elements hashes the frame and writes audit/stderr only ONCE (no quadratic hashing)."""
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(state_dir))
+    srv, cap = _write_raw_capture_server(tmp_path)
+    proxy = _make_proxy(srv, cap, mode="enforce")
+
+    n_bad = 5000
+    bad_batch = b"[" + b",".join(b"0" for _ in range(n_bad)) + b"]\n"
+    cout = io.BytesIO()
+    with patch("dark_arbor_tool_guard.mcp_proxy.hashlib.sha256", wraps=hashlib.sha256) as sha_spy:
+        rc = proxy.run(client_in=io.BytesIO(bad_batch), client_out=cout)
+
+    assert rc == 0
+    assert _read_captured(cap) == []
+    assert sha_spy.call_count == 1
+    rows = _read_audit_rows(state_dir)
+    assert len(rows) == 1
+    assert rows[0]["anomaly_code"] == "invalid_jsonrpc_message"
+    assert rows[0]["anomaly_count"] == n_bad
+    stderr_lines = [ln for ln in capsys.readouterr().err.splitlines() if ln.strip()]
+    assert len(stderr_lines) == 1 and f"+{n_bad - 1} more in batch" in stderr_lines[0]
+    replies = _read_all_frames(cout.getvalue())
+    assert len(replies) == 1 and isinstance(replies[0][0], list) and len(replies[0][0]) == n_bad
