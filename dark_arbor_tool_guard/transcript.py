@@ -271,6 +271,10 @@ def read_transcript_context(transcript_path: str | Path, *, max_events: int = 12
             dropped_count = len(events) - max_events
             dropped_pty = retain_uncommitted_pty_events(events, cutoff=dropped_count)
             out = dropped_pty + events[-max_events:]
+    kept_ids = {id(ev) for ev in out}
+    dropped_principal = any(_is_principal_context_item(ev) and id(ev) not in kept_ids for ev in events)
     if _trimmed_history_taints_provenance(events, dropped_count):
-        return _mark_results_history_trimmed(out, "unresolved_prior_mutation")
+        out = _mark_results_history_trimmed(out, "unresolved_prior_mutation")
+    if dropped_principal:
+        out = _mark_results_history_trimmed(out, "principal_history_trimmed")
     return out
