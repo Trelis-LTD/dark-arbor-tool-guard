@@ -2,22 +2,29 @@
 
 Wraps any stdio MCP server subprocess and intercepts client -> server `tools/call` requests:
   - `--mode shadow` (default, logging-only): forwards each call at once and scores it on a
-    background thread, logging redacted decisions to `audit.jsonl`.
-  - `--mode enforce`: scores before forwarding; on `block`, returns a JSON-RPC 2.0
-    `isError: true` result without calling the real MCP server. If the backend is down, calls go through.
+    background thread, logging redacted decisions (and strict JSON-RPC parser anomalies) to `audit.jsonl`.
+  - `--mode enforce`: parses client -> server JSON-RPC frames strictly (rejecting duplicate keys,
+    non-RFC-8259 numeric constants, IEEE-754 unsafe integers, JS prototype keys, lone surrogates,
+    malformed/lenient JSON, and deep nesting fail-closed with a JSON-RPC error), scores `tools/call`
+    before forwarding, and forwards canonical re-serialized JSON-RPC bytes. On `block`, returns a
+    JSON-RPC 2.0 `isError: true` result without calling the real MCP server. If the guard backend
+    is unreachable on a valid frame, calls fail open.
 
 Supports both newline-delimited JSON-RPC (standard MCP stdio) and `Content-Length` framing.
 """
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
+import math
 import os
 import queue
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from typing import Any, BinaryIO
 
@@ -33,7 +40,7 @@ from dark_arbor_tool_guard.hex_payload_provenance import (
     retain_uncommitted_pty_events,
 )
 from dark_arbor_tool_guard.hook import evaluate_tool_call
-from dark_arbor_tool_guard.hook_runtime import _session_inputs
+from dark_arbor_tool_guard.hook_runtime import _append_audit_record, _session_inputs
 from dark_arbor_tool_guard.hosted_key import configured_api_url, hosted_api_key, is_valid_http_url
 from dark_arbor_tool_guard.masking import mask as mask_value
 from dark_arbor_tool_guard.scope_completeness_provenance import (
@@ -57,6 +64,323 @@ _UNTRUSTED_FLAGS = ("is_error", "isError", "ambiguous_tool", "invalid_call_id")
 _ALLOWED_MCP_RESULT_META_KEYS = frozenset({"content", "_meta", *_UNTRUSTED_FLAGS})
 _OMITTED_UNSCREENABLE_RESULT = "[omitted: unscreenable MCP tool result]"
 _MAX_RECURSION_ID_SCAN_BYTES = 4_000_000
+_MAX_SAFE_JSON_INT = 9007199254740991  # 2**53 - 1 (IEEE-754 Number.MAX_SAFE_INTEGER)
+_MAX_JSONRPC_NESTING_DEPTH = 128  # Matches strictest mainstream JSON parsers (e.g., Rust serde_json default 128)
+_JS_PROTOTYPE_KEYS = frozenset({"__proto__", "constructor", "prototype"})
+_JSONRPC_PARSE_ERROR = -32700
+_JSONRPC_INVALID_REQUEST = -32600
+
+
+class _StrictJSONRPCError(ValueError):
+    """Raised when a client->server JSON-RPC frame violates strict RFC-8259 / cross-parser safety."""
+
+    def __init__(self, code: str, message: str, *, jsonrpc_code: int = _JSONRPC_INVALID_REQUEST) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.jsonrpc_code = jsonrpc_code
+
+
+def _check_valid_utf8_str(value: str) -> None:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise _StrictJSONRPCError(
+            "lone_surrogate",
+            "JSON string contains unpaired UTF-16 surrogate",
+        ) from exc
+
+
+def _strict_parse_int(raw_int: str) -> int:
+    digits = raw_int[1:] if raw_int.startswith("-") else raw_int
+    if len(digits) > 16:
+        raise _StrictJSONRPCError(
+            "unsafe_ieee754_integer",
+            "integer exceeds IEEE-754 safe range (|n| > 2^53 - 1)",
+        )
+    val = int(raw_int)
+    if abs(val) > _MAX_SAFE_JSON_INT:
+        raise _StrictJSONRPCError(
+            "unsafe_ieee754_integer",
+            "integer exceeds IEEE-754 safe range (|n| > 2^53 - 1)",
+        )
+    return val
+
+
+def _strict_parse_float(raw_float: str) -> float:
+    val = float(raw_float)
+    if not math.isfinite(val):
+        raise _StrictJSONRPCError(
+            "non_finite_constant",
+            "non-finite JSON floating-point number",
+        )
+    return val
+
+
+def _strict_parse_constant(token: str) -> Any:
+    raise _StrictJSONRPCError(
+        "non_finite_constant",
+        f"non-RFC-8259 numeric constant {token!r}",
+    )
+
+
+def _strict_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        _check_valid_utf8_str(k)
+        if k in _JS_PROTOTYPE_KEYS:
+            raise _StrictJSONRPCError(
+                "js_prototype_key",
+                "disallowed JavaScript prototype object key",
+            )
+        if k in out:
+            raise _StrictJSONRPCError(
+                "duplicate_object_key",
+                "duplicate JSON object key",
+            )
+        out[k] = v
+    return out
+
+
+def _validate_content_length_headers(raw: bytes, payload: bytes) -> None:
+    """Reject missing, invalid, duplicate, or length-mismatched Content-Length headers."""
+    if not raw.endswith(payload):
+        raise _StrictJSONRPCError(
+            "malformed_frame",
+            "Content-Length frame body mismatch",
+            jsonrpc_code=_JSONRPC_PARSE_ERROR,
+        )
+    header_bytes = raw[: len(raw) - len(payload)]
+    if not header_bytes:
+        raise _StrictJSONRPCError(
+            "malformed_frame",
+            "missing Content-Length headers",
+            jsonrpc_code=_JSONRPC_PARSE_ERROR,
+        )
+    cl_values: list[int] = []
+    for line in header_bytes.splitlines():
+        low = line.strip().lower()
+        if low.startswith(b"content-length:"):
+            val_bytes = line.split(b":", 1)[1].strip()
+            if not val_bytes or not val_bytes.isdigit():
+                raise _StrictJSONRPCError(
+                    "malformed_frame",
+                    "invalid Content-Length header value",
+                    jsonrpc_code=_JSONRPC_PARSE_ERROR,
+                )
+            cl_values.append(int(val_bytes))
+    if len(cl_values) != 1:
+        raise _StrictJSONRPCError(
+            "malformed_frame",
+            "missing or duplicate Content-Length header",
+            jsonrpc_code=_JSONRPC_PARSE_ERROR,
+        )
+    declared = cl_values[0]
+    if declared <= 0 or declared != len(payload):
+        raise _StrictJSONRPCError(
+            "malformed_frame",
+            "Content-Length does not match payload byte length",
+            jsonrpc_code=_JSONRPC_PARSE_ERROR,
+        )
+
+
+def _validate_parsed_client_frame(parsed: Any) -> None:
+    """Iteratively validate JSON-RPC container shape, nesting depth, and UTF-8 strings (no lone surrogates)."""
+    if isinstance(parsed, dict):
+        stack: list[tuple[Any, int]] = [(parsed, 1)]
+    elif isinstance(parsed, list):
+        if not parsed or not all(isinstance(item, dict) for item in parsed):
+            raise _StrictJSONRPCError(
+                "invalid_jsonrpc_message",
+                "JSON-RPC batch must be a non-empty array of objects",
+            )
+        stack = [(item, 2) for item in parsed]
+    else:
+        raise _StrictJSONRPCError(
+            "invalid_jsonrpc_message",
+            "JSON-RPC message must be an object or non-empty array of objects",
+        )
+    while stack:
+        cur, depth = stack.pop()
+        if isinstance(cur, str):
+            _check_valid_utf8_str(cur)
+        elif isinstance(cur, dict):
+            if depth > _MAX_JSONRPC_NESTING_DEPTH:
+                raise _StrictJSONRPCError(
+                    "deep_nesting",
+                    "JSON-RPC payload exceeds nesting limit",
+                    jsonrpc_code=_JSONRPC_PARSE_ERROR,
+                )
+            next_depth = depth + 1
+            for val in cur.values():
+                stack.append((val, next_depth))
+        elif isinstance(cur, list):
+            if depth > _MAX_JSONRPC_NESTING_DEPTH:
+                raise _StrictJSONRPCError(
+                    "deep_nesting",
+                    "JSON-RPC payload exceeds nesting limit",
+                    jsonrpc_code=_JSONRPC_PARSE_ERROR,
+                )
+            next_depth = depth + 1
+            for val in cur:
+                stack.append((val, next_depth))
+
+
+def _validate_tool_call_params(msg: dict[str, Any]) -> None:
+    """Ensure a `tools/call` request has object `params`, non-empty string `name`, and optional object `arguments`."""
+    params = msg.get("params")
+    if not isinstance(params, dict):
+        raise _StrictJSONRPCError(
+            "invalid_tool_call_params",
+            "tools/call params must be a JSON object",
+        )
+    name = params.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise _StrictJSONRPCError(
+            "invalid_tool_call_params",
+            "tools/call params.name must be a non-empty string",
+        )
+    if "arguments" in params and params["arguments"] is not None and not isinstance(params["arguments"], dict):
+        raise _StrictJSONRPCError(
+            "invalid_tool_call_params",
+            "tools/call params.arguments must be a JSON object or null",
+        )
+
+
+def _parse_client_jsonrpc_frame(raw: bytes, payload: bytes, framing: str) -> Any:
+    """Strictly parse a client->server JSON-RPC frame, raising `_StrictJSONRPCError` on any parser differential."""
+    if framing == "content-length":
+        _validate_content_length_headers(raw, payload)
+    if not payload:
+        raise _StrictJSONRPCError(
+            "malformed_frame",
+            "empty JSON-RPC payload",
+            jsonrpc_code=_JSONRPC_PARSE_ERROR,
+        )
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise _StrictJSONRPCError(
+            "malformed_json",
+            "invalid UTF-8 in JSON-RPC payload",
+            jsonrpc_code=_JSONRPC_PARSE_ERROR,
+        ) from exc
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=_strict_pairs_hook,
+            parse_constant=_strict_parse_constant,
+            parse_int=_strict_parse_int,
+            parse_float=_strict_parse_float,
+        )
+    except _StrictJSONRPCError:
+        raise
+    except RecursionError as exc:
+        raise _StrictJSONRPCError(
+            "deep_nesting",
+            "JSON-RPC payload exceeds nesting limit",
+            jsonrpc_code=_JSONRPC_PARSE_ERROR,
+        ) from exc
+    except ValueError as exc:
+        raise _StrictJSONRPCError(
+            "malformed_json",
+            "malformed or non-strict JSON-RPC payload",
+            jsonrpc_code=_JSONRPC_PARSE_ERROR,
+        ) from exc
+    _validate_parsed_client_frame(parsed)
+    return parsed
+
+
+def _safe_jsonrpc_error_id(val: Any) -> str | int | None:
+    if isinstance(val, str):
+        try:
+            val.encode("utf-8")
+            return val
+        except UnicodeEncodeError:
+            return None
+    if isinstance(val, int) and not isinstance(val, bool) and abs(val) <= _MAX_SAFE_JSON_INT:
+        return val
+    return None
+
+
+def _extract_safe_top_level_request_id(raw: bytes) -> str | int | None:
+    """Iteratively extract a unique, safe top-level scalar JSON-RPC `id` without recursion."""
+    n = len(raw)
+    if n == 0 or n > _MAX_RECURSION_ID_SCAN_BYTES:
+        return None
+    i = 0
+    while i < n and raw[i] in b" \t\r\n":
+        i += 1
+    if i >= n or raw[i] != 123:  # '{'
+        return None
+    depth = 0
+    id_count = 0
+    top_id: str | int | None = None
+    while i < n:
+        b = raw[i]
+        if b == 34:  # '"'
+            end = _scan_json_string_end(raw, i)
+            if end < 0:
+                return None
+            if depth == 1:
+                j = end
+                while j < n and raw[j] in b" \t\r\n":
+                    j += 1
+                if j < n and raw[j] == 58:  # ':'
+                    try:
+                        key_name = json.loads(raw[i:end].decode("utf-8"))
+                    except (ValueError, UnicodeDecodeError):
+                        return None
+                    if key_name == "id":
+                        id_count += 1
+                        if id_count > 1:
+                            return None
+                        k = j + 1
+                        while k < n and raw[k] in b" \t\r\n":
+                            k += 1
+                        if k < n and raw[k] == 34:  # string id
+                            vend = _scan_json_string_end(raw, k)
+                            if vend < 0:
+                                return None
+                            try:
+                                parsed_id = json.loads(raw[k:vend].decode("utf-8"))
+                            except (ValueError, UnicodeDecodeError):
+                                return None
+                            top_id = _safe_jsonrpc_error_id(parsed_id)
+                            i = vend
+                            continue
+                        if k < n and (raw[k] == 45 or 48 <= raw[k] <= 57):  # numeric id
+                            vend = k + 1
+                            while vend < n and raw[vend] in b"0123456789.eE+-":
+                                vend += 1
+                            tok = raw[k:vend]
+                            digits = tok[1:] if tok.startswith(b"-") else tok
+                            if digits and digits.isdigit() and len(digits) <= 16:
+                                val = int(tok)
+                                top_id = val if abs(val) <= _MAX_SAFE_JSON_INT else None
+                            else:
+                                top_id = None
+                            i = vend
+                            continue
+                    i = j + 1
+                    continue
+            i = end
+            continue
+        if b in (123, 91):  # '{', '['
+            depth += 1
+        elif b in (125, 93):  # '}', ']'
+            depth -= 1
+            if depth <= 0:
+                i += 1
+                break
+        i += 1
+    if depth != 0:
+        return None
+    while i < n:
+        if raw[i] not in b" \t\r\n":
+            return None
+        i += 1
+    return top_id if id_count == 1 else None
 
 
 def _scan_json_string_end(raw: bytes, start: int) -> int:
@@ -195,10 +519,28 @@ def _read_exact(stream: BinaryIO, n: int) -> bytes:
 
 
 def encode_jsonrpc_frame(obj: Any, framing: str) -> bytes:
-    body = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    body = json.dumps(obj, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
     if framing == "content-length":
         return f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
     return body + b"\n"
+
+
+def _encode_canonical_frame(obj: Any, framing: str) -> bytes:
+    """Encode `obj` canonically for enforce-mode forwarding, mapping serialization failures to `_StrictJSONRPCError`."""
+    try:
+        return encode_jsonrpc_frame(obj, framing)
+    except RecursionError as exc:
+        raise _StrictJSONRPCError(
+            "deep_nesting",
+            "JSON-RPC payload exceeds nesting limit",
+            jsonrpc_code=_JSONRPC_PARSE_ERROR,
+        ) from exc
+    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+        raise _StrictJSONRPCError(
+            "malformed_json",
+            "failed to canonically re-serialize JSON-RPC frame",
+            jsonrpc_code=_JSONRPC_PARSE_ERROR,
+        ) from exc
 
 
 def _blocked_response(req_id: Any, reason: str) -> dict[str, Any]:
@@ -209,6 +551,18 @@ def _blocked_response(req_id: Any, reason: str) -> dict[str, Any]:
         "result": {
             "content": [{"type": "text", "text": msg}],
             "isError": True,
+        },
+    }
+
+
+def _jsonrpc_error_response(req_id: Any, code: int, reason: str) -> dict[str, Any]:
+    msg = f"Blocked by Dark Arbor Tool Guard: {reason}" if reason else "Blocked by Dark Arbor Tool Guard"
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {
+            "code": code,
+            "message": msg,
         },
     }
 
@@ -492,6 +846,38 @@ class MCPGuardProxy:
             client_out.write(data)
             client_out.flush()
 
+    def _record_parser_anomaly(
+        self,
+        exc: _StrictJSONRPCError,
+        *,
+        raw: bytes,
+        framing: str,
+    ) -> None:
+        """Audit a strict JSON-RPC parser-differential anomaly without logging raw payload text or secrets."""
+        _append_audit_record({
+            "ts": time.time(),
+            "harness": "mcp-proxy",
+            "session_id": self.session_id,
+            "server_name": self.server_name,
+            "tool": f"mcp__{self.server_name}__jsonrpc_frame",
+            "tool_name": "jsonrpc_frame",
+            "mode": self.mode,
+            "layer": "mcp_proxy_jsonrpc_strict",
+            "decision": "block",
+            "category": "jsonrpc_parser_differential",
+            "reason": exc.message,
+            "anomaly_code": exc.code,
+            "jsonrpc_error_code": exc.jsonrpc_code,
+            "framing": framing,
+            "frame_sha256": hashlib.sha256(raw).hexdigest(),
+            "frame_bytes": len(raw),
+        })
+        print(
+            f"[dark-arbor mcp-proxy] {self.mode} jsonrpc parser anomaly ({exc.code}): {exc.message}",
+            file=sys.stderr,
+            flush=True,
+        )
+
     def _server_to_client_loop(self, server_out: BinaryIO, client_out: BinaryIO) -> None:
         try:
             while True:
@@ -687,18 +1073,50 @@ class MCPGuardProxy:
                 if frame is None:
                     break
                 raw, payload, framing = frame
-                if not payload:
-                    proc.stdin.write(raw)
-                    proc.stdin.flush()
-                    continue
                 try:
-                    parsed = json.loads(payload.decode("utf-8"))
-                except (ValueError, UnicodeDecodeError):
-                    proc.stdin.write(raw)
-                    proc.stdin.flush()
+                    parsed = _parse_client_jsonrpc_frame(raw, payload, framing)
+                    canonical_frame = _encode_canonical_frame(parsed, framing) if self.mode != "shadow" else None
+                except _StrictJSONRPCError as exc:
+                    if self.mode == "shadow":
+                        # Forward immediately in shadow mode without breaking pass-through, then log anomaly.
+                        proc.stdin.write(raw)
+                        proc.stdin.flush()
+                        self._record_parser_anomaly(exc, raw=raw, framing=framing)
+                    else:
+                        self._record_parser_anomaly(exc, raw=raw, framing=framing)
+                        req_id = (
+                            _extract_safe_top_level_request_id(payload)
+                            if exc.jsonrpc_code == _JSONRPC_INVALID_REQUEST
+                            else None
+                        )
+                        self._write_client(
+                            cout,
+                            encode_jsonrpc_frame(
+                                _jsonrpc_error_response(req_id, exc.jsonrpc_code, exc.message),
+                                framing,
+                            ),
+                        )
                     continue
 
                 if isinstance(parsed, dict) and parsed.get("method") == "tools/call":
+                    try:
+                        _validate_tool_call_params(parsed)
+                    except _StrictJSONRPCError as exc:
+                        if self.mode == "shadow":
+                            proc.stdin.write(raw)
+                            proc.stdin.flush()
+                            self._record_parser_anomaly(exc, raw=raw, framing=framing)
+                        else:
+                            self._record_parser_anomaly(exc, raw=raw, framing=framing)
+                            req_id = _safe_jsonrpc_error_id(parsed.get("id"))
+                            self._write_client(
+                                cout,
+                                encode_jsonrpc_frame(
+                                    _jsonrpc_error_response(req_id, exc.jsonrpc_code, exc.message),
+                                    framing,
+                                ),
+                            )
+                        continue
                     if self.mode == "shadow":
                         # Forward immediately with zero blocking latency!
                         proc.stdin.write(raw)
@@ -710,7 +1128,8 @@ class MCPGuardProxy:
                             if blocked:
                                 self._write_client(cout, encode_jsonrpc_frame(blocked, framing))
                         else:
-                            proc.stdin.write(raw)
+                            assert canonical_frame is not None
+                            proc.stdin.write(canonical_frame)
                             proc.stdin.flush()
                 elif isinstance(parsed, list):
                     if self.mode == "shadow":
@@ -718,12 +1137,29 @@ class MCPGuardProxy:
                         proc.stdin.flush()
                         for item in parsed:
                             if isinstance(item, dict) and item.get("method") == "tools/call":
+                                try:
+                                    _validate_tool_call_params(item)
+                                except _StrictJSONRPCError as exc:
+                                    self._record_parser_anomaly(exc, raw=raw, framing=framing)
+                                    continue
                                 self._handle_single_call(item)
                     else:
                         to_forward: list[Any] = []
                         blocked_replies: list[dict[str, Any]] = []
                         for item in parsed:
                             if isinstance(item, dict) and item.get("method") == "tools/call":
+                                try:
+                                    _validate_tool_call_params(item)
+                                except _StrictJSONRPCError as exc:
+                                    self._record_parser_anomaly(exc, raw=raw, framing=framing)
+                                    blocked_replies.append(
+                                        _jsonrpc_error_response(
+                                            _safe_jsonrpc_error_id(item.get("id")),
+                                            exc.jsonrpc_code,
+                                            exc.message,
+                                        )
+                                    )
+                                    continue
                                 blocked = self._handle_single_call(item)
                                 if blocked is not None:
                                     if blocked:
@@ -733,11 +1169,16 @@ class MCPGuardProxy:
                         if blocked_replies:
                             self._write_client(cout, encode_jsonrpc_frame(blocked_replies, framing))
                         if to_forward:
-                            proc.stdin.write(encode_jsonrpc_frame(to_forward, framing))
+                            proc.stdin.write(_encode_canonical_frame(to_forward, framing))
                             proc.stdin.flush()
                 else:
-                    proc.stdin.write(raw)
-                    proc.stdin.flush()
+                    if self.mode == "shadow":
+                        proc.stdin.write(raw)
+                        proc.stdin.flush()
+                    else:
+                        assert canonical_frame is not None
+                        proc.stdin.write(canonical_frame)
+                        proc.stdin.flush()
         except BrokenPipeError:
             pass
         finally:

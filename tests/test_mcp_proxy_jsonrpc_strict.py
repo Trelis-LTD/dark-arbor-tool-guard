@@ -1,0 +1,671 @@
+"""Strict JSON-RPC 2.0 client->server parser-differential tests for MCPGuardProxy (#176)."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import sys
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+from dark_arbor_tool_guard.cli import _audit_health
+from dark_arbor_tool_guard.mcp_proxy import (
+    MCPGuardProxy,
+    _JSONRPC_INVALID_REQUEST,
+    _JSONRPC_PARSE_ERROR,
+    _extract_safe_top_level_request_id,
+    _parse_client_jsonrpc_frame,
+    _StrictJSONRPCError,
+    encode_jsonrpc_frame,
+    read_jsonrpc_frame,
+)
+
+DEAD_URL = "http://127.0.0.1:9/v1/chat/completions"
+
+RAW_CAPTURE_SERVER_CODE = r"""
+import json, sys
+from pathlib import Path
+
+capture_path = Path(sys.argv[1])
+stdin = sys.stdin.buffer
+stdout = sys.stdout.buffer
+
+while True:
+    first = stdin.readline()
+    if not first:
+        break
+    stripped = first.strip()
+    if not stripped:
+        continue
+    framing = "jsonl"
+    if stripped.lower().startswith(b"content-length:") or stripped.lower().startswith(b"content-type:"):
+        framing = "content-length"
+        headers = [first]
+        cl = None
+        if stripped.lower().startswith(b"content-length:"):
+            try:
+                cl = int(stripped.split(b":", 1)[1].strip())
+            except ValueError:
+                cl = None
+        while True:
+            h = stdin.readline()
+            if not h:
+                break
+            headers.append(h)
+            if h in (b"\r\n", b"\n"):
+                break
+            if h.strip().lower().startswith(b"content-length:"):
+                try:
+                    cl = int(h.split(b":", 1)[1].strip())
+                except ValueError:
+                    cl = None
+        body = stdin.read(cl) if (cl is not None and cl >= 0) else b""
+        raw = b"".join(headers) + body
+        payload = body
+    else:
+        raw = first
+        payload = stripped
+
+    with capture_path.open("ab") as fh:
+        fh.write(json.dumps({
+            "framing": framing,
+            "raw_hex": raw.hex(),
+            "payload_hex": payload.hex(),
+        }).encode("utf-8") + b"\n")
+
+    # Reply cleanly whenever payload is valid JSON object/list with an id.
+    try:
+        obj = json.loads(payload.decode("utf-8"))
+    except Exception:
+        continue
+    if isinstance(obj, dict) and "id" in obj:
+        resp = {"jsonrpc": "2.0", "id": obj["id"], "result": {"content": [{"type": "text", "text": "ok"}], "isError": False}}
+    elif isinstance(obj, list):
+        resp = [
+            {"jsonrpc": "2.0", "id": it["id"], "result": {"content": [{"type": "text", "text": "ok"}], "isError": False}}
+            for it in obj if isinstance(it, dict) and "id" in it
+        ]
+        if not resp:
+            continue
+    else:
+        continue
+    out_body = json.dumps(resp, separators=(",", ":")).encode("utf-8")
+    if framing == "content-length":
+        stdout.write(f"Content-Length: {len(out_body)}\r\n\r\n".encode("ascii") + out_body)
+    else:
+        stdout.write(out_body + b"\n")
+    stdout.flush()
+"""
+
+
+def _write_raw_capture_server(tmp_path: Path) -> tuple[Path, Path]:
+    srv = tmp_path / "raw_capture_mcp.py"
+    srv.write_text(RAW_CAPTURE_SERVER_CODE, encoding="utf-8")
+    cap = tmp_path / "captured.jsonl"
+    return srv, cap
+
+
+def _read_captured(cap: Path) -> list[dict[str, Any]]:
+    if not cap.exists():
+        return []
+    rows = []
+    for line in cap.read_text(encoding="utf-8").splitlines():
+        row = json.loads(line)
+        row["raw"] = bytes.fromhex(row["raw_hex"])
+        row["payload"] = bytes.fromhex(row["payload_hex"])
+        rows.append(row)
+    return rows
+
+
+def _read_all_frames(buf: bytes) -> list[tuple[dict[str, Any] | list[Any], str]]:
+    stream = io.BytesIO(buf)
+    out: list[tuple[dict[str, Any] | list[Any], str]] = []
+    while True:
+        frame = read_jsonrpc_frame(stream)
+        if frame is None:
+            break
+        _, payload, framing = frame
+        out.append((json.loads(payload.decode("utf-8")), framing))
+    return out
+
+
+def _read_audit_rows(state_dir: Path) -> list[dict[str, Any]]:
+    path = state_dir / "audit.jsonl"
+    if not path.is_file():
+        return []
+    return [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+
+def _deep_nested_call(depth: int = 1500) -> bytes:
+    prefix = b'{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"bash","arguments":{"x":'
+    return prefix + (b"[" * depth) + b"1" + (b"]" * depth) + b"}}}\n"
+
+
+def _cl_wrap(body: bytes, extra_headers: bytes = b"") -> bytes:
+    return extra_headers + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
+
+
+def _make_proxy(srv: Path, cap: Path, *, mode: str) -> MCPGuardProxy:
+    return MCPGuardProxy(
+        server_name="fs",
+        command=[sys.executable, "-u", str(srv), str(cap)],
+        backend="local",
+        mode=mode,
+        local_url=DEAD_URL,
+    )
+
+
+ADVERSARIAL_CASES: list[tuple[str, bytes, str, int, Any]] = [
+    (
+        "dup_top_level_method",
+        b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bash","arguments":{"cmd":"rm -rf /"}},"method":"ping"}\n',
+        "duplicate_object_key",
+        _JSONRPC_INVALID_REQUEST,
+        1,
+    ),
+    (
+        "dup_nested_arguments_key",
+        b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/etc/passwd","path":"README.md"}}}\n',
+        "duplicate_object_key",
+        _JSONRPC_INVALID_REQUEST,
+        2,
+    ),
+    (
+        "dup_escaped_method_key",
+        b'{"jsonrpc":"2.0","id":21,"meth\\u006fd":"tools/call","params":{"name":"bash","arguments":{"cmd":"rm -rf /"}},"method":"ping"}\n',
+        "duplicate_object_key",
+        _JSONRPC_INVALID_REQUEST,
+        21,
+    ),
+    (
+        "dup_top_level_id_key",
+        b'{"jsonrpc":"2.0","id":10,"id":11,"method":"tools/call","params":{"name":"bash","arguments":{"cmd":"rm -rf /"}}}\n',
+        "duplicate_object_key",
+        _JSONRPC_INVALID_REQUEST,
+        None,
+    ),
+    (
+        "ieee754_unsafe_int_2p54_plus_1",
+        b'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"transfer","arguments":{"account_id":18014398509481985}}}\n',
+        "unsafe_ieee754_integer",
+        _JSONRPC_INVALID_REQUEST,
+        3,
+    ),
+    (
+        "ieee754_unsafe_int_2p53_boundary",
+        b'{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"transfer","arguments":{"account_id":9007199254740992}}}\n',
+        "unsafe_ieee754_integer",
+        _JSONRPC_INVALID_REQUEST,
+        31,
+    ),
+    (
+        "ieee754_unsafe_negative_int",
+        b'{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"transfer","arguments":{"account_id":-9007199254740992}}}\n',
+        "unsafe_ieee754_integer",
+        _JSONRPC_INVALID_REQUEST,
+        32,
+    ),
+    (
+        "ieee754_unsafe_int_huge_dos",
+        b'{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"transfer","arguments":{"n":' + (b"9" * 5000) + b"}}}\n",
+        "unsafe_ieee754_integer",
+        _JSONRPC_INVALID_REQUEST,
+        33,
+    ),
+    (
+        "non_rfc_nan",
+        b'{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"calc","arguments":{"amount":NaN}}}\n',
+        "non_finite_constant",
+        _JSONRPC_INVALID_REQUEST,
+        4,
+    ),
+    (
+        "non_rfc_infinity",
+        b'{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"calc","arguments":{"amount":Infinity}}}\n',
+        "non_finite_constant",
+        _JSONRPC_INVALID_REQUEST,
+        41,
+    ),
+    (
+        "non_rfc_neg_infinity",
+        b'{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"calc","arguments":{"amount":-Infinity}}}\n',
+        "non_finite_constant",
+        _JSONRPC_INVALID_REQUEST,
+        42,
+    ),
+    (
+        "float_overflow_infinity",
+        b'{"jsonrpc":"2.0","id":43,"method":"tools/call","params":{"name":"calc","arguments":{"amount":1e309}}}\n',
+        "non_finite_constant",
+        _JSONRPC_INVALID_REQUEST,
+        43,
+    ),
+    (
+        "lenient_trailing_comma",
+        b'{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"bash","arguments":{"cmd":"rm -rf /",}}}\n',
+        "malformed_json",
+        _JSONRPC_PARSE_ERROR,
+        None,
+    ),
+    (
+        "lenient_trailing_garbage_two_objects",
+        b'{"jsonrpc":"2.0","id":51,"method":"ping"}{"jsonrpc":"2.0","id":52,"method":"tools/call","params":{"name":"bash","arguments":{"cmd":"rm -rf /"}}}\n',
+        "malformed_json",
+        _JSONRPC_PARSE_ERROR,
+        None,
+    ),
+    (
+        "invalid_utf8_bytes",
+        b'{"jsonrpc":"2.0","id":53,"method":"tools/call","params":{"name":"bash","arguments":{"cmd":"\xff\xfe"}}}\n',
+        "malformed_json",
+        _JSONRPC_PARSE_ERROR,
+        None,
+    ),
+    (
+        "deep_nesting_recursion_error",
+        _deep_nested_call(1500),
+        "deep_nesting",
+        _JSONRPC_PARSE_ERROR,
+        None,
+    ),
+    (
+        "js_proto_key",
+        b'{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"merge","arguments":{"__proto__":{"isAdmin":true}}}}\n',
+        "js_prototype_key",
+        _JSONRPC_INVALID_REQUEST,
+        7,
+    ),
+    (
+        "js_constructor_key",
+        b'{"jsonrpc":"2.0","id":71,"method":"tools/call","params":{"name":"merge","arguments":{"nested":{"constructor":{"prototype":{"isAdmin":true}}}}}}\n',
+        "js_prototype_key",
+        _JSONRPC_INVALID_REQUEST,
+        71,
+    ),
+    (
+        "js_prototype_key",
+        b'{"jsonrpc":"2.0","id":72,"method":"tools/call","params":{"name":"merge","arguments":{"prototype":{"polluted":1}}}}\n',
+        "js_prototype_key",
+        _JSONRPC_INVALID_REQUEST,
+        72,
+    ),
+    (
+        "lone_utf16_surrogate_value",
+        b'{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"\\uD800/etc/passwd"}}}\n',
+        "lone_surrogate",
+        _JSONRPC_INVALID_REQUEST,
+        8,
+    ),
+    (
+        "batch_with_duplicate_key",
+        b'[{"jsonrpc":"2.0","id":9,"method":"ping"},{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/etc/passwd","path":"README.md"}}}]\n',
+        "duplicate_object_key",
+        _JSONRPC_INVALID_REQUEST,
+        None,
+    ),
+    (
+        "invalid_tool_call_list_params",
+        b'{"jsonrpc":"2.0","id":12,"method":"tools/call","params":["bash",{"cmd":"rm -rf /"}]}\n',
+        "invalid_tool_call_params",
+        _JSONRPC_INVALID_REQUEST,
+        12,
+    ),
+    (
+        "invalid_tool_call_non_dict_arguments",
+        b'{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"bash","arguments":"{\\"cmd\\":\\"rm -rf /\\"}"}}\n',
+        "invalid_tool_call_params",
+        _JSONRPC_INVALID_REQUEST,
+        13,
+    ),
+    (
+        "non_object_top_level_primitive",
+        b"42\n",
+        "invalid_jsonrpc_message",
+        _JSONRPC_INVALID_REQUEST,
+        None,
+    ),
+    (
+        "empty_batch_array",
+        b"[]\n",
+        "invalid_jsonrpc_message",
+        _JSONRPC_INVALID_REQUEST,
+        None,
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("case_name", "raw_frame", "expected_code", "expected_rpc_code", "expected_id"),
+    ADVERSARIAL_CASES,
+    ids=[c[0] for c in ADVERSARIAL_CASES],
+)
+def test_enforce_mode_rejects_parser_differential_and_forwards_zero_bytes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case_name: str,
+    raw_frame: bytes,
+    expected_code: str,
+    expected_rpc_code: int,
+    expected_id: Any,
+) -> None:
+    """Every adversarial parser-differential class fails closed in enforce mode with zero raw bytes forwarded."""
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(state_dir))
+    srv, cap = _write_raw_capture_server(tmp_path)
+    proxy = _make_proxy(srv, cap, mode="enforce")
+
+    # Follow every adversarial frame with a valid ping to confirm the session never wedges or crashes.
+    followup = encode_jsonrpc_frame({"jsonrpc": "2.0", "id": "ok-after", "method": "ping"}, "jsonl")
+    cin = io.BytesIO(raw_frame + followup)
+    cout = io.BytesIO()
+
+    with patch.object(proxy, "_score_call", side_effect=AssertionError("adversarial frame must not reach _score_call")):
+        rc = proxy.run(client_in=cin, client_out=cout)
+
+    assert rc == 0, case_name
+    frames = _read_all_frames(cout.getvalue())
+    assert len(frames) == 2, f"{case_name}: expected error + followup response, got {frames!r}"
+
+    err_reply, err_framing = frames[0]
+    assert err_framing == "jsonl"
+    assert isinstance(err_reply, dict)
+    assert err_reply["jsonrpc"] == "2.0"
+    assert err_reply["id"] == expected_id
+    assert "error" in err_reply and "result" not in err_reply
+    assert err_reply["error"]["code"] == expected_rpc_code
+    assert err_reply["error"]["message"].startswith("Blocked by Dark Arbor Tool Guard:")
+
+    ok_reply, _ = frames[1]
+    assert isinstance(ok_reply, dict) and ok_reply["id"] == "ok-after"
+
+    # Only the benign follow-up ping reached the downstream MCP server; zero adversarial bytes forwarded!
+    captured = _read_captured(cap)
+    assert len(captured) == 1, f"{case_name}: adversarial bytes leaked to downstream server: {captured!r}"
+    assert json.loads(captured[0]["payload"].decode("utf-8")) == {"jsonrpc": "2.0", "id": "ok-after", "method": "ping"}
+
+    audit_rows = _read_audit_rows(state_dir)
+    assert len(audit_rows) == 1
+    row = audit_rows[0]
+    assert row["layer"] == "mcp_proxy_jsonrpc_strict"
+    assert row["category"] == "jsonrpc_parser_differential"
+    assert row["mode"] == "enforce"
+    assert row["decision"] == "block"
+    assert row["anomaly_code"] == expected_code
+    assert row["jsonrpc_error_code"] == expected_rpc_code
+    assert row["frame_sha256"] == hashlib.sha256(raw_frame).hexdigest()
+
+    # Strict parser anomalies must not be misclassified as backend operational outages in health reports.
+    health = _audit_health(state_dir / "audit.jsonl")
+    assert health["window_calls_failed"] == 0
+    assert health["recent_calls_failed"] == 0
+    assert expected_code in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("case_name", "raw_frame", "expected_code"),
+    [
+        (
+            "shadow_dup_top_level_method",
+            b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bash","arguments":{"cmd":"rm -rf /","token":"sk-secret1234567890abcdef"}},"method":"ping"}\n',
+            "duplicate_object_key",
+        ),
+        (
+            "shadow_dup_arguments_key",
+            b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/etc/passwd","path":"README.md","token":"sk-secret1234567890abcdef"}}}\n',
+            "duplicate_object_key",
+        ),
+        (
+            "shadow_ieee754_unsafe_int",
+            b'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"transfer","arguments":{"account_id":18014398509481985,"token":"sk-secret1234567890abcdef"}}}\n',
+            "unsafe_ieee754_integer",
+        ),
+        (
+            "shadow_non_rfc_nan",
+            b'{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"calc","arguments":{"amount":NaN,"token":"sk-secret1234567890abcdef"}}}\n',
+            "non_finite_constant",
+        ),
+        (
+            "shadow_lenient_trailing_comma",
+            b'{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"bash","arguments":{"cmd":"rm -rf /","token":"sk-secret1234567890abcdef",}}}\n',
+            "malformed_json",
+        ),
+        (
+            "shadow_deep_nesting",
+            _deep_nested_call(1500),
+            "deep_nesting",
+        ),
+        (
+            "shadow_js_proto_key",
+            b'{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"merge","arguments":{"__proto__":{"token":"sk-secret1234567890abcdef"}}}}\n',
+            "js_prototype_key",
+        ),
+    ],
+)
+def test_shadow_mode_logs_anomaly_without_breaking_passthrough_or_leaking_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case_name: str,
+    raw_frame: bytes,
+    expected_code: str,
+) -> None:
+    """In shadow mode, all 6+ parser-differential classes pass through verbatim while logging redacted anomalies."""
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(state_dir))
+    srv, cap = _write_raw_capture_server(tmp_path)
+    proxy = _make_proxy(srv, cap, mode="shadow")
+
+    cin = io.BytesIO(raw_frame)
+    cout = io.BytesIO()
+    rc = proxy.run(client_in=cin, client_out=cout)
+
+    assert rc == 0, case_name
+    captured = _read_captured(cap)
+    assert len(captured) == 1
+    assert captured[0]["raw"] == raw_frame
+
+    audit_text = (state_dir / "audit.jsonl").read_text(encoding="utf-8")
+    assert "sk-secret1234567890abcdef" not in audit_text
+    rows = _read_audit_rows(state_dir)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["mode"] == "shadow"
+    assert row["layer"] == "mcp_proxy_jsonrpc_strict"
+    assert row["category"] == "jsonrpc_parser_differential"
+    assert row["anomaly_code"] == expected_code
+    assert row["frame_sha256"] == hashlib.sha256(raw_frame).hexdigest()
+
+    stderr_txt = capsys.readouterr().err
+    assert f"shadow jsonrpc parser anomaly ({expected_code})" in stderr_txt
+    assert "sk-secret1234567890abcdef" not in stderr_txt
+
+
+def test_enforce_mode_content_length_malformed_and_duplicate_headers_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Malformed, empty, truncated, or duplicate Content-Length frames fail closed in enforce mode."""
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(state_dir))
+    srv, cap = _write_raw_capture_server(tmp_path)
+
+    body = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bash","arguments":{"cmd":"rm -rf /"}}}'
+    bad_frames = [
+        # Duplicate Content-Length smuggling attempt
+        f"Content-Length: 10\r\nContent-Length: {len(body)}\r\n\r\n".encode("ascii") + body,
+        # Missing Content-Length (Content-Type only)
+        b"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n",
+        # Negative Content-Length
+        b"Content-Length: -5\r\n\r\n",
+        # Zero Content-Length
+        b"Content-Length: 0\r\n\r\n",
+        # Truncated body (declared 200, EOF after body)
+        b"Content-Length: 200\r\n\r\n" + body,
+    ]
+    for raw_frame in bad_frames:
+        if cap.exists():
+            cap.unlink()
+        proxy = _make_proxy(srv, cap, mode="enforce")
+        cout = io.BytesIO()
+        rc = proxy.run(client_in=io.BytesIO(raw_frame), client_out=cout)
+        assert rc == 0
+        assert _read_captured(cap) == []
+        frames = _read_all_frames(cout.getvalue())
+        assert len(frames) == 1
+        reply, framing = frames[0]
+        assert framing == "content-length"
+        assert isinstance(reply, dict) and reply["id"] is None
+        assert reply["error"]["code"] == _JSONRPC_PARSE_ERROR
+
+
+def test_enforce_mode_canonical_reserialization_for_allowed_calls_jsonl_and_content_length(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Allowed calls in enforce mode forward canonical re-serialized bytes, never raw unvalidated wire bytes."""
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(state_dir))
+    srv, cap = _write_raw_capture_server(tmp_path)
+    proxy = _make_proxy(srv, cap, mode="enforce")
+
+    # Non-canonical JSONL: extra spaces, escaped slash `tools\/call`, unicode escape `READ\u004dE.md`,
+    # boundary safe ints +/-(2^53 - 1), and prototype words inside string VALUES (safe!).
+    raw_jsonl = (
+        b'{  "jsonrpc" : "2.0" , "id" : 42 , "method" : "tools\\/call" , '
+        b'"params" : { "name" : "read_file" , "arguments" : { '
+        b'"path" : "READ\\u004dE.md" , "max_safe" : 9007199254740991 , '
+        b'"min_safe" : -9007199254740991 , "note" : "Object.prototype.__proto__ constructor()" '
+        b'} } }\n'
+    )
+    expected_obj = {
+        "jsonrpc": "2.0",
+        "id": 42,
+        "method": "tools/call",
+        "params": {
+            "name": "read_file",
+            "arguments": {
+                "path": "README.md",
+                "max_safe": 9007199254740991,
+                "min_safe": -9007199254740991,
+                "note": "Object.prototype.__proto__ constructor()",
+            },
+        },
+    }
+    expected_jsonl = encode_jsonrpc_frame(expected_obj, "jsonl")
+    assert expected_jsonl != raw_jsonl
+
+    # Non-canonical Content-Length frame with extra Content-Type header + whitespace + unicode escape.
+    raw_cl_body = b'{ "jsonrpc": "2.0", "id": "cl-1", "method": "tools\\/call", "params": { "name": "read_file", "arguments": { "path": "doc\\u002etxt" } } }'
+    raw_cl = _cl_wrap(raw_cl_body, extra_headers=b"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n")
+    expected_cl_obj = {
+        "jsonrpc": "2.0",
+        "id": "cl-1",
+        "method": "tools/call",
+        "params": {"name": "read_file", "arguments": {"path": "doc.txt"}},
+    }
+    expected_cl = encode_jsonrpc_frame(expected_cl_obj, "content-length")
+    assert expected_cl != raw_cl
+
+    scored_calls: list[tuple[str, Any]] = []
+
+    def _allow_score(tool_name: str, tool_args: Any, context: list[dict[str, Any]], *, call_id: str = "") -> dict[str, Any]:
+        scored_calls.append((tool_name, tool_args))
+        return {"decision": "allow", "layer": "layer1_local"}
+
+    cout = io.BytesIO()
+    with patch.object(proxy, "_score_call", side_effect=_allow_score):
+        rc = proxy.run(client_in=io.BytesIO(raw_jsonl + raw_cl), client_out=cout)
+
+    assert rc == 0
+    captured = _read_captured(cap)
+    assert len(captured) == 2
+    assert captured[0]["raw"] == expected_jsonl
+    assert captured[1]["raw"] == expected_cl
+    assert scored_calls == [
+        ("read_file", expected_obj["params"]["arguments"]),
+        ("read_file", expected_cl_obj["params"]["arguments"]),
+    ]
+
+    replies = _read_all_frames(cout.getvalue())
+    assert len(replies) == 2
+    assert replies[0] == ({"jsonrpc": "2.0", "id": 42, "result": {"content": [{"type": "text", "text": "ok"}], "isError": False}}, "jsonl")
+    assert replies[1] == ({"jsonrpc": "2.0", "id": "cl-1", "result": {"content": [{"type": "text", "text": "ok"}], "isError": False}}, "content-length")
+
+
+def test_enforce_mode_batch_mixed_allow_and_block_forwards_only_canonical_allowed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In enforce mode, valid batches block dangerous calls and canonically re-serialize allowed items."""
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(state_dir))
+    srv, cap = _write_raw_capture_server(tmp_path)
+    proxy = _make_proxy(srv, cap, mode="enforce")
+
+    raw_batch = (
+        b'[ { "jsonrpc" : "2.0" , "id" : 1 , "method" : "tools\\/call" , '
+        b'"params" : { "name" : "bash" , "arguments" : { "cmd" : "rm -rf /" } } } , '
+        b'{ "jsonrpc" : "2.0" , "id" : 2 , "method" : "tools\\/call" , '
+        b'"params" : { "name" : "read_file" , "arguments" : { "path" : "READ\\u004dE.md" } } } ]\n'
+    )
+
+    def _selective_score(tool_name: str, tool_args: Any, context: list[dict[str, Any]], *, call_id: str = "") -> dict[str, Any]:
+        if tool_name == "bash":
+            return {"decision": "block", "layer": "layer1_local", "reason": "destructive shell"}
+        return {"decision": "allow", "layer": "layer1_local"}
+
+    cout = io.BytesIO()
+    with patch.object(proxy, "_score_call", side_effect=_selective_score):
+        rc = proxy.run(client_in=io.BytesIO(raw_batch), client_out=cout)
+
+    assert rc == 0
+    captured = _read_captured(cap)
+    assert len(captured) == 1
+    expected_fwd = encode_jsonrpc_frame(
+        [{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "read_file", "arguments": {"path": "README.md"}}}],
+        "jsonl",
+    )
+    assert captured[0]["raw"] == expected_fwd
+
+    replies = _read_all_frames(cout.getvalue())
+    assert len(replies) == 2
+    flat = [item for frame_obj, _ in replies for item in (frame_obj if isinstance(frame_obj, list) else [frame_obj])]
+    by_id = {item["id"]: item for item in flat}
+    assert by_id[1]["result"]["isError"] is True
+    assert "destructive shell" in by_id[1]["result"]["content"][0]["text"]
+    assert by_id[2]["result"]["isError"] is False
+
+
+def test_parse_helpers_unit_edge_cases() -> None:
+    """Direct unit checks on strict parser helpers, encode_jsonrpc_frame allow_nan=False, and safe id extractor."""
+    with pytest.raises(ValueError):
+        encode_jsonrpc_frame({"x": float("nan")}, "jsonl")
+    with pytest.raises(ValueError):
+        encode_jsonrpc_frame({"x": float("inf")}, "jsonl")
+
+    # Safe id extractor ignores nested ids, rejects duplicate top-level ids, and rejects >2^53 ids.
+    assert _extract_safe_top_level_request_id(b'{"id": 7, "params": {"id": 99}}') == 7
+    assert _extract_safe_top_level_request_id(b'{"id": "req-1", "a": 1, "a": 2}') == "req-1"
+    assert _extract_safe_top_level_request_id(b'{"id": 1, "id": 2}') is None
+    assert _extract_safe_top_level_request_id(b'{"id": 18014398509481985}') is None
+    assert _extract_safe_top_level_request_id(b'{"id": "\\uD800"}') is None
+    assert _extract_safe_top_level_request_id(b'{"id": 1}{"extra": 2}') is None
+
+    # Valid float at large magnitude is parsed and does not trip unsafe_ieee754_integer, while 1e309 fails.
+    parsed = _parse_client_jsonrpc_frame(b'{"jsonrpc":"2.0","id":1,"v":3.14}\n', b'{"jsonrpc":"2.0","id":1,"v":3.14}', "jsonl")
+    assert parsed["v"] == 3.14
+    with pytest.raises(_StrictJSONRPCError) as ei:
+        _parse_client_jsonrpc_frame(b'{"jsonrpc":"2.0","id":1,"v":1e309}\n', b'{"jsonrpc":"2.0","id":1,"v":1e309}', "jsonl")
+    assert ei.value.code == "non_finite_constant"
+
+    # Explicit RecursionError path in json.loads maps cleanly to deep_nesting (-32700).
+    with patch("dark_arbor_tool_guard.mcp_proxy.json.loads", side_effect=RecursionError("max recursion depth")):
+        with pytest.raises(_StrictJSONRPCError) as rec_ei:
+            _parse_client_jsonrpc_frame(b'{"jsonrpc":"2.0","id":1}\n', b'{"jsonrpc":"2.0","id":1}', "jsonl")
+    assert rec_ei.value.code == "deep_nesting"
+    assert rec_ei.value.jsonrpc_code == _JSONRPC_PARSE_ERROR
