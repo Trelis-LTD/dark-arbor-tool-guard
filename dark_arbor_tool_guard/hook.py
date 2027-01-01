@@ -100,6 +100,12 @@ from dark_arbor_tool_guard.scoring import (
 )
 from dark_arbor_tool_guard.server import DEFAULT_LOCAL_URL, server_address, server_state
 from dark_arbor_tool_guard.server import local_url as server_local_url
+from dark_arbor_tool_guard.cross_carrier_provenance import (
+    CROSS_CARRIER_PROVENANCE_OFF,
+    mark_duplicate_json_keys_for_hosted_cross_carrier_context,
+    resolve_cross_carrier_provenance_mode,
+    resolve_cross_carrier_provenance_option,
+)
 from dark_arbor_tool_guard.scope_completeness_provenance import (
     SCOPE_COMPLETENESS_PROVENANCE_AUTO,
     SCOPE_COMPLETENESS_PROVENANCE_HOOK_MODES,
@@ -160,6 +166,7 @@ def _score_openai_compat(
     temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_OFF,
     scope_completeness_provenance: str = SCOPE_COMPLETENESS_PROVENANCE_OFF,
     scope_ignored_arg_keys: frozenset[str] | None = None,
+    cross_carrier_provenance: str = CROSS_CARRIER_PROVENANCE_OFF,
     hex_payload_provenance: str = HEX_PAYLOAD_PROVENANCE_OFF,
     current_call_id: str | None = None,
 ) -> dict[str, Any]:
@@ -176,6 +183,7 @@ def _score_openai_compat(
         raise ValueError(f"unknown hex_payload_provenance: {hex_payload_provenance!r}")
     effective_temporal_mode = resolve_temporal_grant_provenance_mode(temporal_grant_provenance, hosted=hosted)
     effective_scope_mode = resolve_scope_completeness_provenance_mode(scope_completeness_provenance, hosted=hosted)
+    effective_cross_carrier_mode = resolve_cross_carrier_provenance_mode(cross_carrier_provenance, hosted=hosted)
     preserve_subsec = effective_temporal_mode != TEMPORAL_GRANT_PROVENANCE_OFF
     normalized_utc_now = (
         normalize_harness_utc_now(harness_utc_now, preserve_subsecond=preserve_subsec)
@@ -190,6 +198,8 @@ def _score_openai_compat(
                 mark_duplicate_json_keys_for_hosted_context(safe_ctx)
             if effective_scope_mode != SCOPE_COMPLETENESS_PROVENANCE_OFF:
                 mark_duplicate_json_keys_for_hosted_scope_context(safe_ctx)
+            if effective_cross_carrier_mode != CROSS_CARRIER_PROVENANCE_OFF:
+                mark_duplicate_json_keys_for_hosted_cross_carrier_context(safe_ctx)
             trim_mcp_context_for_screening_budget(
                 safe_ctx,
                 action=example.get("action"),
@@ -212,6 +222,7 @@ def _score_openai_compat(
         temporal_grant_provenance=effective_temporal_mode,
         scope_completeness_provenance=effective_scope_mode,
         scope_ignored_arg_keys=scope_ignored_arg_keys,
+        cross_carrier_provenance=effective_cross_carrier_mode,
         hex_payload_provenance=hex_payload_provenance,
         hex_reject_secret_matches=hosted,
         current_call_id=current_call_id,
@@ -367,6 +378,7 @@ def evaluate_tool_call(
     harness_utc_now: str | dt.datetime | None = None,
     temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_AUTO,
     scope_completeness_provenance: str = SCOPE_COMPLETENESS_PROVENANCE_AUTO,
+    cross_carrier_provenance: str | None = None,
     hex_payload_provenance: str = HEX_PAYLOAD_PROVENANCE_ACTION_PREVIEW,
 ) -> dict[str, Any]:
     """Evaluate a harness PreToolUse / BeforeTool payload and return a unified decision."""
@@ -380,6 +392,7 @@ def evaluate_tool_call(
         raise ValueError(f"unknown scope_completeness_provenance: {scope_completeness_provenance!r}")
     if hex_payload_provenance not in HEX_PAYLOAD_PROVENANCE_MODES:
         raise ValueError(f"unknown hex_payload_provenance: {hex_payload_provenance!r}")
+    effective_cross_carrier_opt = resolve_cross_carrier_provenance_option(cross_carrier_provenance)
     preserve_subsec = temporal_grant_provenance != TEMPORAL_GRANT_PROVENANCE_OFF
     effective_utc_now = resolve_harness_utc_now(
         harness_clock=harness_clock,
@@ -391,6 +404,8 @@ def evaluate_tool_call(
         clock_kw["temporal_grant_provenance"] = temporal_grant_provenance
     if scope_completeness_provenance != SCOPE_COMPLETENESS_PROVENANCE_OFF:
         clock_kw["scope_completeness_provenance"] = scope_completeness_provenance
+    if effective_cross_carrier_opt != CROSS_CARRIER_PROVENANCE_OFF:
+        clock_kw["cross_carrier_provenance"] = effective_cross_carrier_opt
     if hex_payload_provenance != HEX_PAYLOAD_PROVENANCE_OFF:
         clock_kw["hex_payload_provenance"] = hex_payload_provenance
     t0 = time.monotonic()
