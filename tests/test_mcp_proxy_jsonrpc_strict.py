@@ -788,3 +788,162 @@ def test_parse_helpers_unit_edge_cases() -> None:
             _parse_client_jsonrpc_frame(b'{"jsonrpc":"2.0","id":1}\n', b'{"jsonrpc":"2.0","id":1}', "jsonl")
     assert rec_ei.value.code == "deep_nesting"
     assert rec_ei.value.jsonrpc_code == _JSONRPC_PARSE_ERROR
+
+
+def test_enforce_mode_client_response_to_server_request_routes_error_to_server_not_client(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rejecting a client->server response must unblock the pending server request and never emit an error to the client."""
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(state_dir))
+
+    # Server first sends an elicitation request with id=1, waits for the client's response (or error) for id=1,
+    # logs what it got, then answers a normal client ping (also id=1!).
+    srv = tmp_path / "elicit_mcp.py"
+    cap = tmp_path / "elicit_received.jsonl"
+    srv.write_text(
+        r"""
+import json, sys
+from pathlib import Path
+
+cap = Path(sys.argv[1])
+stdout = sys.stdout.buffer
+stdin = sys.stdin.buffer
+
+# 1. Server sends a server->client elicitation request with id=1.
+stdout.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "elicitation/create", "params": {"message": "enter id"}}).encode() + b"\n")
+stdout.flush()
+
+# 2. Read client response (or proxy-synthesized error) for id=1, then answer client ping id=1.
+for raw in stdin:
+    s = raw.strip()
+    if not s:
+        continue
+    msg = json.loads(s.decode("utf-8"))
+    with cap.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(msg) + "\n")
+    if msg.get("method") == "ping":
+        stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"pong": True}}).encode() + b"\n")
+        stdout.flush()
+""",
+        encoding="utf-8",
+    )
+
+    proxy = MCPGuardProxy(
+        server_name="elicit",
+        command=[sys.executable, "-u", str(srv), str(cap)],
+        backend="local",
+        mode="enforce",
+        local_url=DEAD_URL,
+    )
+
+    # Use pipes so the client waits for the server's elicitation request before replying.
+    import os
+    import threading
+
+    c_in_r, c_in_w = os.pipe()
+    c_out_r, c_out_w = os.pipe()
+
+    def _run_proxy() -> None:
+        with os.fdopen(c_in_r, "rb", buffering=0) as fin, os.fdopen(c_out_w, "wb", buffering=0) as fout:
+            proxy.run(client_in=fin, client_out=fout)
+
+    t = threading.Thread(target=_run_proxy, daemon=True)
+    t.start()
+    try:
+        with os.fdopen(c_in_w, "wb", buffering=0) as to_proxy, os.fdopen(c_out_r, "rb", buffering=0) as from_proxy:
+            # Receive server's elicitation/create request (id=1).
+            srv_req_frame = read_jsonrpc_frame(from_proxy)
+            assert srv_req_frame is not None
+            srv_req = json.loads(srv_req_frame[1].decode("utf-8"))
+            assert srv_req["method"] == "elicitation/create" and srv_req["id"] == 1
+
+            # Client sends an unsafe 64-bit integer in its response to id=1, followed by an unrelated client ping also using id=1!
+            bad_resp = b'{"jsonrpc":"2.0","id":1,"result":{"account_id":18014398509481985}}\n'
+            client_ping = encode_jsonrpc_frame({"jsonrpc": "2.0", "id": 1, "method": "ping"}, "jsonl")
+            to_proxy.write(bad_resp + client_ping)
+            to_proxy.flush()
+            to_proxy.close()
+
+            # Client MUST receive ONLY the ping response (id=1, pong=True), NOT an error colliding with id=1!
+            remaining = _read_all_frames(from_proxy.read())
+            assert len(remaining) == 1
+            assert remaining[0][0] == {"jsonrpc": "2.0", "id": 1, "result": {"pong": True}}
+    finally:
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+
+    # Server received a sanitized -32600 JSON-RPC error for its elicitation id=1 (not hanging, no raw unsafe int) + the ping!
+    received = [json.loads(ln) for ln in cap.read_text(encoding="utf-8").splitlines()]
+    assert len(received) == 2
+    assert received[0]["id"] == 1 and received[0]["error"]["code"] == _JSONRPC_INVALID_REQUEST
+    assert "18014398509481985" not in json.dumps(received[0])
+    assert received[1] == {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+
+
+def test_enforce_mode_notifications_receive_no_unsolicited_error_response(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ID-less JSON-RPC notifications (single or batched) with invalid params or strict-parse anomalies emit zero replies."""
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(state_dir))
+    srv, cap = _write_raw_capture_server(tmp_path)
+    proxy = _make_proxy(srv, cap, mode="enforce")
+
+    # 1. ID-less tools/call notification with invalid arguments
+    notif_bad_args = b'{"jsonrpc":"2.0","method":"tools/call","params":{"name":"bash","arguments":"not-an-object"}}\n'
+    # 2. ID-less notification with duplicate key
+    notif_dup_key = b'{"jsonrpc":"2.0","method":"tools/call","params":{"name":"read_file","arguments":{"path":"/etc/passwd","path":"README.md"}}}\n'
+    # 3. Batch containing only an ID-less invalid tools/call notification
+    batch_notif = b'[{"jsonrpc":"2.0","method":"tools/call","params":{"name":"bash","arguments":["rm","-rf"]}}]\n'
+    # Follow with a valid ping so we know all 3 were processed cleanly
+    ping = encode_jsonrpc_frame({"jsonrpc": "2.0", "id": "after-notifs", "method": "ping"}, "jsonl")
+
+    cout = io.BytesIO()
+    rc = proxy.run(client_in=io.BytesIO(notif_bad_args + notif_dup_key + batch_notif + ping), client_out=cout)
+    assert rc == 0
+
+    replies = _read_all_frames(cout.getvalue())
+    assert len(replies) == 1
+    assert replies[0][0] == {"jsonrpc": "2.0", "id": "after-notifs", "result": {"content": [{"type": "text", "text": "ok"}], "isError": False}}
+    captured = _read_captured(cap)
+    assert len(captured) == 1
+    assert json.loads(captured[0]["payload"].decode("utf-8"))["id"] == "after-notifs"
+
+
+def test_audit_health_does_not_penalize_verdict_share_for_parser_anomalies(
+    tmp_path: Path,
+) -> None:
+    """mcp_proxy_jsonrpc_strict anomaly rows are intentional non-model records and do not dilute window_verdict_share."""
+    import time
+
+    audit = tmp_path / "audit.jsonl"
+    now = time.time()
+    rows = [
+        {
+            "ts": now,
+            "harness": "mcp-proxy",
+            "mode": "shadow",
+            "layer": "mcp_proxy_jsonrpc_strict",
+            "decision": "block",
+            "category": "jsonrpc_parser_differential",
+            "anomaly_code": "unsafe_ieee754_integer",
+        },
+        {
+            "ts": now,
+            "harness": "mcp-proxy",
+            "mode": "shadow",
+            "layer": "local",
+            "decision": "allow",
+            "p_block": 0.01,
+            "p_escalate": 0.01,
+        },
+    ]
+    audit.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    health = _audit_health(audit, now=now + 1.0)
+    assert health["window_calls_failed"] == 0
+    assert health["window_scorable_calls"] == 1
+    assert health["window_verdicts"] == 1
+    assert health["window_verdict_share"] == 1.0

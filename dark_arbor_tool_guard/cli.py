@@ -303,7 +303,7 @@ def _has_retained_local_verdict(row: dict[str, Any], unreadable: set[str]) -> bo
 def _classify_audit_row(row: dict[str, Any]) -> tuple[bool, bool, bool]:
     """Return (is_operational_error, is_intentional_skip, has_usable_verdict) from one source of truth."""
     layer = row.get("layer") if isinstance(row.get("layer"), str) else ""
-    if layer.endswith("_not_sent"):
+    if layer.endswith("_not_sent") or layer == "mcp_proxy_jsonrpc_strict":
         return False, True, False
     unreadable_raw = row.get("unreadable")
     unreadable = {m for m in unreadable_raw if isinstance(m, str)} if isinstance(unreadable_raw, list) else set()

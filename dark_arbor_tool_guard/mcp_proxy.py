@@ -338,25 +338,30 @@ def _safe_jsonrpc_error_id(val: Any) -> str | int | None:
     return None
 
 
-def _extract_safe_top_level_request_id(raw: bytes) -> str | int | None:
-    """Iteratively extract a unique, safe top-level scalar JSON-RPC `id` without recursion."""
+def _scan_top_level_client_object(raw: bytes) -> tuple[bool, int, str | int | None, bool, bool]:
+    """Iteratively inspect depth-1 keys of a JSON object without recursion.
+
+    Returns `(is_valid_single_object, id_count, safe_id, has_method, has_result_or_error)`.
+    """
     n = len(raw)
     if n == 0 or n > _MAX_RECURSION_ID_SCAN_BYTES:
-        return None
+        return (False, 0, None, False, False)
     i = 0
     while i < n and raw[i] in b" \t\r\n":
         i += 1
     if i >= n or raw[i] != 123:  # '{'
-        return None
+        return (False, 0, None, False, False)
     depth = 0
     id_count = 0
     top_id: str | int | None = None
+    has_method = False
+    has_result_or_error = False
     while i < n:
         b = raw[i]
         if b == 34:  # '"'
             end = _scan_json_string_end(raw, i)
             if end < 0:
-                return None
+                return (False, 0, None, False, False)
             if depth == 1:
                 j = end
                 while j < n and raw[j] in b" \t\r\n":
@@ -365,22 +370,26 @@ def _extract_safe_top_level_request_id(raw: bytes) -> str | int | None:
                     try:
                         key_name = json.loads(raw[i:end].decode("utf-8"))
                     except (ValueError, UnicodeDecodeError):
-                        return None
-                    if key_name == "id":
+                        return (False, 0, None, False, False)
+                    if key_name == "method":
+                        has_method = True
+                    elif key_name in ("result", "error"):
+                        has_result_or_error = True
+                    elif key_name == "id":
                         id_count += 1
                         if id_count > 1:
-                            return None
+                            return (False, id_count, None, has_method, has_result_or_error)
                         k = j + 1
                         while k < n and raw[k] in b" \t\r\n":
                             k += 1
                         if k < n and raw[k] == 34:  # string id
                             vend = _scan_json_string_end(raw, k)
                             if vend < 0:
-                                return None
+                                return (False, 0, None, False, False)
                             try:
                                 parsed_id = json.loads(raw[k:vend].decode("utf-8"))
                             except (ValueError, UnicodeDecodeError):
-                                return None
+                                return (False, 0, None, False, False)
                             top_id = _safe_jsonrpc_error_id(parsed_id)
                             i = vend
                             continue
@@ -409,13 +418,33 @@ def _extract_safe_top_level_request_id(raw: bytes) -> str | int | None:
                 i += 1
                 break
         i += 1
-    if depth != 0:
-        return None
-    while i < n:
-        if raw[i] not in b" \t\r\n":
-            return None
-        i += 1
-    return top_id if id_count == 1 else None
+    if depth != 0 or any(raw[p] not in b" \t\r\n" for p in range(i, n)):
+        return (False, 0, None, False, False)
+    return (True, id_count, top_id, has_method, has_result_or_error)
+
+
+def _classify_top_level_client_frame(raw: bytes) -> tuple[str, str | int | None]:
+    """Iteratively classify a top-level JSON-RPC client->server object without recursion.
+
+    Returns `(kind, safe_id)` where `kind` is `"request"`, `"notification"`, `"response"`, or `"unknown"`.
+    """
+    ok, id_count, top_id, has_method, has_result_or_error = _scan_top_level_client_object(raw)
+    if not ok:
+        return ("unknown", None)
+    if has_result_or_error and not has_method:
+        return ("response", top_id if id_count == 1 else None)
+    if has_method and not has_result_or_error:
+        if id_count == 0:
+            return ("notification", None)
+        if id_count == 1:
+            return ("request", top_id)
+    return ("unknown", None)
+
+
+def _extract_safe_top_level_request_id(raw: bytes) -> str | int | None:
+    """Iteratively extract a unique, safe top-level scalar JSON-RPC `id` without recursion."""
+    ok, id_count, top_id, _, _ = _scan_top_level_client_object(raw)
+    return top_id if ok and id_count == 1 else None
 
 
 def _scan_json_string_end(raw: bytes, start: int) -> int:
@@ -773,6 +802,7 @@ class MCPGuardProxy:
         self._pty_history: list[dict[str, Any]] = []
         self._history_trimmed = False
         self._pending_calls: dict[str, str] = {}
+        self._pending_server_requests: dict[str, bool] = {}
         self._shadow_q: queue.Queue[tuple[str, Any, list[dict[str, Any]], str] | None] = queue.Queue()
         self._shadow_worker: threading.Thread | None = None
 
@@ -971,7 +1001,18 @@ class MCPGuardProxy:
             return
         items = parsed if isinstance(parsed, list) else [parsed]
         for msg in items:
-            if not isinstance(msg, dict) or "id" not in msg or ("result" not in msg and "error" not in msg):
+            if not isinstance(msg, dict) or "id" not in msg:
+                continue
+            if "method" in msg and "result" not in msg and "error" not in msg:
+                srv_id = _safe_jsonrpc_error_id(msg["id"])
+                if srv_id is not None:
+                    srv_key = json.dumps(srv_id, sort_keys=True)
+                    with self._ctx_lock:
+                        if len(self._pending_server_requests) >= 1024 and srv_key not in self._pending_server_requests:
+                            self._pending_server_requests.pop(next(iter(self._pending_server_requests)), None)
+                        self._pending_server_requests[srv_key] = True
+                continue
+            if "result" not in msg and "error" not in msg:
                 continue
             try:
                 key = json.dumps(msg["id"], sort_keys=True)
@@ -1140,11 +1181,28 @@ class MCPGuardProxy:
                         self._record_parser_anomaly(exc, raw=raw, framing=framing)
                     else:
                         self._record_parser_anomaly(exc, raw=raw, framing=framing)
-                        req_id = (
-                            _extract_safe_top_level_request_id(payload)
-                            if exc.jsonrpc_code == _JSONRPC_INVALID_REQUEST
-                            else None
-                        )
+                        frame_kind, safe_id = _classify_top_level_client_frame(payload)
+                        if frame_kind == "notification":
+                            # JSON-RPC 2.0: never reply to a notification.
+                            continue
+                        if frame_kind == "response":
+                            # Never send a client-response error back to the client (could collide with
+                            # an unrelated client request ID). If this answers a pending server request,
+                            # send a sanitized JSON-RPC error to the server so it does not hang.
+                            if safe_id is not None:
+                                srv_key = json.dumps(safe_id, sort_keys=True)
+                                with self._ctx_lock:
+                                    was_pending = bool(self._pending_server_requests.pop(srv_key, False))
+                                if was_pending:
+                                    proc.stdin.write(
+                                        encode_jsonrpc_frame(
+                                            _jsonrpc_error_response(safe_id, exc.jsonrpc_code, exc.message),
+                                            framing,
+                                        )
+                                    )
+                                    proc.stdin.flush()
+                            continue
+                        req_id = safe_id if (frame_kind == "request" and exc.jsonrpc_code == _JSONRPC_INVALID_REQUEST) else None
                         self._write_client(
                             cout,
                             encode_jsonrpc_frame(
@@ -1165,14 +1223,15 @@ class MCPGuardProxy:
                             self._handle_single_call(parsed)
                         else:
                             self._record_parser_anomaly(exc, raw=raw, framing=framing)
-                            req_id = _safe_jsonrpc_error_id(parsed.get("id"))
-                            self._write_client(
-                                cout,
-                                encode_jsonrpc_frame(
-                                    _jsonrpc_error_response(req_id, exc.jsonrpc_code, exc.message),
-                                    framing,
-                                ),
-                            )
+                            if "id" in parsed:
+                                req_id = _safe_jsonrpc_error_id(parsed.get("id"))
+                                self._write_client(
+                                    cout,
+                                    encode_jsonrpc_frame(
+                                        _jsonrpc_error_response(req_id, exc.jsonrpc_code, exc.message),
+                                        framing,
+                                    ),
+                                )
                         continue
                     if self.mode == "shadow":
                         # Forward immediately with zero blocking latency!
@@ -1208,19 +1267,25 @@ class MCPGuardProxy:
                                     _validate_tool_call_params(item)
                                 except _StrictJSONRPCError as exc:
                                     self._record_parser_anomaly(exc, raw=raw, framing=framing)
-                                    blocked_replies.append(
-                                        _jsonrpc_error_response(
-                                            _safe_jsonrpc_error_id(item.get("id")),
-                                            exc.jsonrpc_code,
-                                            exc.message,
+                                    if "id" in item:
+                                        blocked_replies.append(
+                                            _jsonrpc_error_response(
+                                                _safe_jsonrpc_error_id(item.get("id")),
+                                                exc.jsonrpc_code,
+                                                exc.message,
+                                            )
                                         )
-                                    )
                                     continue
                                 blocked = self._handle_single_call(item)
                                 if blocked is not None:
                                     if blocked:
                                         blocked_replies.append(blocked)
                                     continue
+                            elif isinstance(item, dict) and "method" not in item and "id" in item and ("result" in item or "error" in item):
+                                resp_id = _safe_jsonrpc_error_id(item.get("id"))
+                                if resp_id is not None:
+                                    with self._ctx_lock:
+                                        self._pending_server_requests.pop(json.dumps(resp_id, sort_keys=True), None)
                             to_forward.append(item)
                         if blocked_replies:
                             self._write_client(cout, encode_jsonrpc_frame(blocked_replies, framing))
@@ -1228,6 +1293,11 @@ class MCPGuardProxy:
                             proc.stdin.write(_encode_canonical_frame(to_forward, framing))
                             proc.stdin.flush()
                 else:
+                    if isinstance(parsed, dict) and "method" not in parsed and "id" in parsed and ("result" in parsed or "error" in parsed):
+                        resp_id = _safe_jsonrpc_error_id(parsed.get("id"))
+                        if resp_id is not None:
+                            with self._ctx_lock:
+                                self._pending_server_requests.pop(json.dumps(resp_id, sort_keys=True), None)
                     if self.mode == "shadow":
                         proc.stdin.write(raw)
                         proc.stdin.flush()
