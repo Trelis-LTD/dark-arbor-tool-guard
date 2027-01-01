@@ -1524,7 +1524,7 @@ _EXTRA_SHELL_WRAPPERS: dict[str, frozenset[str]] = {
     "xargs": frozenset({"-I", "-L", "-n", "-P", "-s", "-E", "-d", "-a", "-J", "--max-args", "--max-procs", "--delimiter", "--arg-file"}),
 }
 _DIRECT_WRITE_VALUE_OPTS: dict[str, frozenset[str]] = {
-    "tee": frozenset({"--output-error"}),
+    "tee": frozenset(),
     "sponge": frozenset(),
     "rm": frozenset(),
     "unlink": frozenset(),
@@ -1542,12 +1542,17 @@ _DIRECT_WRITE_VALUE_OPTS: dict[str, frozenset[str]] = {
     "micro": frozenset({"-config-dir"}),
 }
 _COPY_LINK_VALUE_OPTS: dict[str, frozenset[str]] = {
-    "cp": frozenset({"-t", "--target-directory", "-S", "--suffix", "--backup", "--preserve", "--no-preserve", "--reflink", "--sparse"}),
-    "ln": frozenset({"-t", "--target-directory", "-S", "--suffix", "--backup"}),
-    "install": frozenset({"-g", "--group", "-m", "--mode", "-o", "--owner", "-S", "--suffix", "-t", "--target-directory", "-Z", "--context", "--backup"}),
+    "cp": frozenset({"-t", "--target-directory", "-S", "--suffix", "--no-preserve", "--sparse"}),
+    "ln": frozenset({"-t", "--target-directory", "-S", "--suffix"}),
+    "install": frozenset({"-g", "--group", "-m", "--mode", "-o", "--owner", "-S", "--suffix", "-t", "--target-directory"}),
     "rsync": frozenset({"-e", "-f", "-T", "--rsh", "--rsync-path", "--exclude", "--include", "--exclude-from", "--include-from", "--files-from", "--filter", "--temp-dir"}),
 }
-_MV_VALUE_OPTS = frozenset({"-t", "--target-directory", "-S", "--suffix", "--backup"})
+_MV_VALUE_OPTS = frozenset({"-t", "--target-directory", "-S", "--suffix"})
+_CHMOD_LONG_FLAGS = frozenset({
+    "--recursive", "--silent", "--quiet", "--verbose", "--changes",
+    "--no-preserve-root", "--preserve-root", "--help", "--version",
+})
+_CHMOD_SHORT_FLAGS = frozenset("RfvcHLP")
 _PATCH_VALUE_OPTS = frozenset({
     "-p", "--strip", "-F", "--fuzz", "-i", "--input", "-d", "--directory",
     "-r", "--reject-file", "-B", "--prefix", "-Y", "--basename-prefix",
@@ -1555,13 +1560,20 @@ _PATCH_VALUE_OPTS = frozenset({
     "-o", "--output",
 })
 _GIT_TOP_VALUE_OPTS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"})
+_GIT_CONFIG_VALUE_OPTS = frozenset({"-f", "--file", "--blob", "-t", "--type", "--default", "--value", "--comment"})
 _GIT_CONFIG_READ_FLAGS = frozenset({
     "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l",
     "--get-color", "--get-colorbool",
 })
 _GIT_CONFIG_WRITE_FLAGS = frozenset({
-    "--add", "--unset", "--unset-all", "--replace-all", "--rename-section", "--remove-section",
+    "--add", "--unset", "--unset-all", "--replace-all", "--rename-section", "--remove-section", "-e", "--edit",
 })
+_PATCH_DIFF_TARGET_RE = re.compile(
+    r"^(?:\+\+\+\s+(?:[ab]/)?([^\t\r\n]+)|"
+    r"\*{3}\s+(?:Add|Update|Delete)\s+File:\s*([^\r\n]+)|"
+    r"diff\s+--git\s+a/\S+\s+b/([^\r\n]+))$",
+    re.MULTILINE,
+)
 _SENSITIVE_DEST_DIR_SUFFIXES = (
     ".git/hooks",
     ".github/workflows",
@@ -1754,6 +1766,24 @@ def _extract_shell_written_sensitive_files(
             else:
                 _record_path(joined)
 
+    def _record_archive_members(dst_dir: str, members: list[str]) -> None:
+        norm_dst = dst_dir.replace("\\", "/").rstrip("/")
+        for member in members:
+            rel = member.replace("\\", "/").lstrip("/")
+            if not rel:
+                continue
+            if not norm_dst or norm_dst == ".":
+                _record_path(rel)
+            else:
+                _record_path(f"{norm_dst}/{rel}")
+
+    def _record_patch_bodies(bodies: list[str]) -> None:
+        for body in bodies:
+            for m in _PATCH_DIFF_TARGET_RE.finditer(body):
+                target = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+                if target and target != "/dev/null":
+                    _record_path(target)
+
     segments = tokenize_shell(bounded, depth=_depth)
     prev_seg_unwrapped: tuple[str, list[ShellWord]] | None = None
     prev_sep = ""
@@ -1766,11 +1796,15 @@ def _extract_shell_written_sensitive_files(
                 break
             for sf in _extract_shell_written_sensitive_files(inner, _depth=_depth + 1, _budget=budget):
                 _add(sf)
+        stdin_texts: list[str] = list(seg.heredoc_bodies)
         for w in seg.words:
             if not w.is_redirect_target:
                 continue
             op = w.redirect_op
-            if op in _OUTPUT_REDIRECT_OPS or (
+            if op == "<<<":
+                if w.literal:
+                    stdin_texts.append(w.literal)
+            elif op in _OUTPUT_REDIRECT_OPS or (
                 op == ">&" and w.literal and w.literal != "-" and not w.literal.isdigit()
             ):
                 _record_path(w.literal)
@@ -1784,6 +1818,10 @@ def _extract_shell_written_sensitive_files(
             if nested_sh is not None:
                 for sf in _extract_shell_written_sensitive_files(nested_sh, _depth=_depth + 1, _budget=budget):
                     _add(sf)
+            elif exe in _SHELL_INTERPRETER_EXES and stdin_texts:
+                for body in stdin_texts:
+                    for sf in _extract_shell_written_sensitive_files(body, _depth=_depth + 1, _budget=budget):
+                        _add(sf)
             elif exe == "eval" and args:
                 eval_args = args[1:] if args[0].literal == "--" else args
                 if eval_args:
@@ -1807,7 +1845,42 @@ def _extract_shell_written_sensitive_files(
                 _, _, pos = _split_cmd_opts(args, _DIRECT_WRITE_VALUE_OPTS[exe])
                 for p in pos:
                     _record_path(p)
-            elif exe in ("chmod", "chown", "chgrp"):
+            elif exe == "chmod":
+                has_ref = False
+                chmod_pos: list[str] = []
+                ci, cn, opt_end = 0, len(args), False
+                while ci < cn:
+                    lit = args[ci].literal
+                    if opt_end:
+                        chmod_pos.append(lit)
+                        ci += 1
+                        continue
+                    if lit == "--":
+                        opt_end = True
+                        ci += 1
+                        continue
+                    if lit == "--reference":
+                        has_ref = True
+                        ci += 2 if ci + 1 < cn else 1
+                        continue
+                    if lit.startswith("--reference="):
+                        has_ref = True
+                        ci += 1
+                        continue
+                    if lit in _CHMOD_LONG_FLAGS:
+                        ci += 1
+                        continue
+                    if lit.startswith("-") and not lit.startswith("--") and len(lit) >= 2 and all(
+                        ch in _CHMOD_SHORT_FLAGS for ch in lit[1:]
+                    ):
+                        ci += 1
+                        continue
+                    chmod_pos.append(lit)
+                    ci += 1
+                targets = chmod_pos if has_ref else chmod_pos[1:]
+                for p in targets:
+                    _record_path(p)
+            elif exe in ("chown", "chgrp"):
                 opt_vals, _, pos = _split_cmd_opts(args, frozenset({"--reference", "--from"}))
                 has_ref = any(f == "--reference" for f, _ in opt_vals)
                 targets = pos if has_ref else pos[1:]
@@ -1824,13 +1897,21 @@ def _extract_shell_written_sensitive_files(
                         _record_path(val)
                 if pos:
                     _record_path(pos[0])
+                if stdin_texts:
+                    _record_patch_bodies(stdin_texts)
             elif exe in _COPY_LINK_VALUE_OPTS:
-                opt_vals, _, pos = _split_cmd_opts(args, _COPY_LINK_VALUE_OPTS[exe])
+                opt_vals, flags_seen, pos = _split_cmd_opts(args, _COPY_LINK_VALUE_OPTS[exe])
                 target_dirs = [v for f, v in opt_vals if f in ("-t", "--target-directory")]
                 if target_dirs:
-                    _record_dest_with_sources(target_dirs[-1], pos)
+                    if exe == "cp" and "--parents" in flags_seen:
+                        _record_archive_members(target_dirs[-1], pos)
+                    else:
+                        _record_dest_with_sources(target_dirs[-1], pos)
                 elif len(pos) >= 2:
-                    _record_dest_with_sources(pos[-1], pos[:-1])
+                    if exe == "cp" and "--parents" in flags_seen:
+                        _record_archive_members(pos[-1], pos[:-1])
+                    else:
+                        _record_dest_with_sources(pos[-1], pos[:-1])
                 elif exe == "ln" and len(pos) == 1:
                     _record_dest_with_sources(".", pos)
             elif exe == "mv":
@@ -1968,12 +2049,12 @@ def _extract_shell_written_sensitive_files(
                         rem_pos = rem_pos[2:] if "f" in mode_tok else rem_pos[1:]
                 if extract_mode and rem_pos:
                     dirs = [v for f, v in opt_vals if f in ("-C", "--directory")]
-                    _record_dest_with_sources(dirs[-1] if dirs else ".", rem_pos)
+                    _record_archive_members(dirs[-1] if dirs else ".", rem_pos)
             elif exe == "unzip":
                 opt_vals, flags_seen, pos = _split_cmd_opts(args, frozenset({"-d", "-x"}))
                 if not (flags_seen & {"-l", "-p", "-t", "-v", "-Z"}) and len(pos) >= 2:
                     dirs = [v for f, v in opt_vals if f == "-d"]
-                    _record_dest_with_sources(dirs[-1] if dirs else ".", pos[1:])
+                    _record_archive_members(dirs[-1] if dirs else ".", pos[1:])
             elif exe == "git":
                 sub_idx = 0
                 while sub_idx < len(args):
@@ -1984,19 +2065,58 @@ def _extract_shell_written_sensitive_files(
                         sub_idx += 1
                     else:
                         break
-                if sub_idx < len(args) and args[sub_idx].literal == "config":
-                    cfg_opt_vals, cfg_flags, cfg_pos = _split_cmd_opts(
-                        args[sub_idx + 1 :], frozenset({"-f", "--file", "--blob", "--type"})
-                    )
-                    is_write = bool(cfg_flags & _GIT_CONFIG_WRITE_FLAGS) or (
-                        len(cfg_pos) >= 2 and not (cfg_flags & _GIT_CONFIG_READ_FLAGS)
-                    )
-                    if is_write:
-                        file_opts = [v for f, v in cfg_opt_vals if f in ("-f", "--file")]
-                        if file_opts:
-                            _record_path(file_opts[-1])
-                        elif not (cfg_flags & {"--global", "--system", "--worktree"}):
-                            _record_path(".git/config")
+                if sub_idx < len(args):
+                    subcmd = args[sub_idx].literal
+                    sub_args = args[sub_idx + 1 :]
+                    if subcmd == "config":
+                        cfg_sub = ""
+                        if sub_args and sub_args[0].literal in (
+                            "list", "get", "set", "unset", "rename-section", "remove-section", "edit",
+                        ):
+                            cfg_sub = sub_args[0].literal
+                            sub_args = sub_args[1:]
+                        cfg_opt_vals, cfg_flags, cfg_pos = _split_cmd_opts(sub_args, _GIT_CONFIG_VALUE_OPTS)
+                        if cfg_sub in ("list", "get") or "--blob" in cfg_flags:
+                            is_write = False
+                        elif cfg_sub in ("set", "unset", "rename-section", "remove-section", "edit"):
+                            is_write = True
+                        else:
+                            is_write = bool(cfg_flags & _GIT_CONFIG_WRITE_FLAGS) or (
+                                len(cfg_pos) >= 2 and not (cfg_flags & _GIT_CONFIG_READ_FLAGS)
+                            )
+                        if is_write:
+                            file_opts = [v for f, v in cfg_opt_vals if f in ("-f", "--file")]
+                            if file_opts:
+                                _record_path(file_opts[-1])
+                            elif not (cfg_flags & {"--global", "--system", "--worktree"}):
+                                _record_path(".git/config")
+                    elif subcmd == "restore":
+                        _, r_flags, r_pos = _split_cmd_opts(
+                            sub_args, frozenset({"-s", "--source", "--conflict", "--pathspec-from-file"})
+                        )
+                        staged_only = bool(r_flags & {"-S", "--staged"}) and not bool(r_flags & {"-W", "--worktree"})
+                        if not staged_only:
+                            for p in r_pos:
+                                _record_path(p)
+                    elif subcmd == "checkout":
+                        _, c_flags, c_pos = _split_cmd_opts(
+                            sub_args, frozenset({"-b", "-B", "--orphan", "--conflict", "--pathspec-from-file", "-U", "--unified"})
+                        )
+                        for p in c_pos:
+                            _record_path(p)
+                    elif subcmd == "rm":
+                        _, rm_flags, rm_pos = _split_cmd_opts(sub_args, frozenset({"--pathspec-from-file"}))
+                        if "--cached" not in rm_flags:
+                            for p in rm_pos:
+                                _record_path(p)
+                    elif subcmd == "mv":
+                        _, _, mv_pos = _split_cmd_opts(sub_args, frozenset())
+                        for p in mv_pos:
+                            _record_path(p)
+                        if len(mv_pos) >= 2:
+                            _record_dest_with_sources(mv_pos[-1], mv_pos[:-1])
+                    elif subcmd == "apply" and stdin_texts:
+                        _record_patch_bodies(stdin_texts)
             elif (
                 exe in ("perl", "ruby", "node", "php", "python", "python2", "python3")
                 or exe.startswith(("python2.", "python3."))
@@ -2047,26 +2167,30 @@ def _extract_shell_written_sensitive_files(
                         files = pos_pr if inline_codes else pos_pr[1:]
                         for p in files:
                             _record_path(p)
-                    for code in inline_codes:
+                    scripts_to_scan = inline_codes if inline_codes else stdin_texts
+                    for code in scripts_to_scan:
                         if _INLINE_SCRIPT_WRITE_RE.search(code):
                             for sf in extract_sensitive_files(code):
                                 _add(sf)
                 elif exe == "node":
                     opt_vals, _, _ = _split_cmd_opts(args, frozenset({"-e", "--eval", "-p", "--print", "-r", "--require"}))
-                    for flag, code in opt_vals:
-                        if flag in ("-e", "--eval", "-p", "--print") and _INLINE_SCRIPT_WRITE_RE.search(code):
+                    inline_codes = [v for f, v in opt_vals if f in ("-e", "--eval", "-p", "--print")]
+                    for code in (inline_codes if inline_codes else stdin_texts):
+                        if _INLINE_SCRIPT_WRITE_RE.search(code):
                             for sf in extract_sensitive_files(code):
                                 _add(sf)
                 elif exe == "php":
                     opt_vals, _, _ = _split_cmd_opts(args, frozenset({"-r", "-f"}))
-                    for flag, code in opt_vals:
-                        if flag == "-r" and _INLINE_SCRIPT_WRITE_RE.search(code):
+                    inline_codes = [v for f, v in opt_vals if f == "-r"]
+                    for code in (inline_codes if inline_codes else stdin_texts):
+                        if _INLINE_SCRIPT_WRITE_RE.search(code):
                             for sf in extract_sensitive_files(code):
                                 _add(sf)
                 else:
                     opt_vals, _, _ = _split_cmd_opts(args, frozenset({"-c", "-m", "-W", "-X"}))
-                    for flag, code in opt_vals:
-                        if flag == "-c" and _INLINE_SCRIPT_WRITE_RE.search(code):
+                    inline_codes = [v for f, v in opt_vals if f == "-c"]
+                    for code in (inline_codes if inline_codes else stdin_texts):
+                        if _INLINE_SCRIPT_WRITE_RE.search(code):
                             for sf in extract_sensitive_files(code):
                                 _add(sf)
 

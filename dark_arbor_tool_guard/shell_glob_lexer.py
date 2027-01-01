@@ -108,6 +108,7 @@ class ShellSegment:
     subshell_delta_after: int = 0
     nested_commands: tuple[str, ...] = ()
     post_subshell_nested: tuple[tuple[int, str], ...] = ()
+    heredoc_bodies: tuple[str, ...] = ()
 
 
 def _flatten_parts(parts: Sequence[tuple[str, bool]]) -> list[tuple[str, bool]]:
@@ -321,9 +322,16 @@ def _extract_backtick(command: str, start: int, budget: list[int] | None = None)
     return None, start
 
 
-def _skip_heredoc_bodies(command: str, pos: int, pending: list[tuple[str, bool]]) -> int:
+def _collect_heredoc_bodies(
+    command: str,
+    pos: int,
+    pending: list[tuple[int, str, bool]],
+    segments: list[ShellSegment],
+) -> int:
     n = len(command)
-    for delim, strip_tabs in pending:
+    for seg_idx, delim, strip_tabs in pending:
+        body_lines: list[str] = []
+        body_chars = 0
         while pos < n:
             nl = command.find("\n", pos)
             line_end = n if nl == -1 else nl
@@ -332,6 +340,21 @@ def _skip_heredoc_bodies(command: str, pos: int, pending: list[tuple[str, bool]]
             pos = n if nl == -1 else nl + 1
             if cmp_line == delim:
                 break
+            if body_chars < _MAX_COMMAND_CHARS:
+                take = cmp_line[: _MAX_COMMAND_CHARS - body_chars]
+                body_lines.append(take)
+                body_chars += len(take) + 1
+        if 0 <= seg_idx < len(segments) and body_lines:
+            prev = segments[seg_idx]
+            segments[seg_idx] = ShellSegment(
+                prev.words,
+                prev.separator_after,
+                prev.subshell_delta_before,
+                prev.subshell_delta_after,
+                prev.nested_commands,
+                prev.post_subshell_nested,
+                prev.heredoc_bodies + ("\n".join(body_lines),),
+            )
     pending.clear()
     return pos
 
@@ -342,9 +365,10 @@ def tokenize_shell(command: str, *, depth: int = 0) -> list[ShellSegment]:
     cur_words: list[ShellWord] = []
     cur_parts: list[tuple[str, bool]] = []
     cur_nested: list[str] = []
+    cur_heredocs: list[tuple[str, bool]] = []
     next_redir = pending_hd = pending_hd_tabs = False
     next_redir_op = ""
-    heredocs: list[tuple[str, bool]] = []
+    heredocs: list[tuple[int, str, bool]] = []
     open_subshells = 0
     sub_budget = [max(4096, len(command) * 4)]
 
@@ -353,14 +377,15 @@ def tokenize_shell(command: str, *, depth: int = 0) -> list[ShellSegment]:
         if cur_parts:
             word = ShellWord(tuple(cur_parts), is_redirect_target=next_redir, redirect_op=next_redir_op)
             if pending_hd:
-                heredocs.append((word.literal, pending_hd_tabs))
+                cur_heredocs.append((word.literal, pending_hd_tabs))
                 pending_hd = pending_hd_tabs = False
             cur_words.append(word)
             cur_parts, next_redir, next_redir_op = [], False, ""
 
     def _flush_seg(sep: str, *, close_sub: int = 0) -> None:
-        nonlocal cur_words, cur_nested, next_redir, next_redir_op, open_subshells
+        nonlocal cur_words, cur_nested, cur_heredocs, next_redir, next_redir_op, open_subshells
         _flush_word()
+        target_idx = -1
         if (
             not open_subshells
             and not close_sub
@@ -370,6 +395,7 @@ def tokenize_shell(command: str, *, depth: int = 0) -> list[ShellSegment]:
             and all(w.is_redirect_target for w in cur_words)
         ):
             prev = segments[-1]
+            target_idx = len(segments) - 1
             segments[-1] = ShellSegment(
                 prev.words + tuple(cur_words),
                 sep or prev.separator_after,
@@ -377,17 +403,24 @@ def tokenize_shell(command: str, *, depth: int = 0) -> list[ShellSegment]:
                 prev.subshell_delta_after,
                 prev.nested_commands,
                 prev.post_subshell_nested + tuple((prev.subshell_delta_after, c) for c in cur_nested),
+                prev.heredoc_bodies,
             )
             cur_words, cur_nested = [], []
         elif cur_words or cur_nested or open_subshells:
+            target_idx = len(segments)
             segments.append(ShellSegment(tuple(cur_words), sep, open_subshells, close_sub, tuple(cur_nested)))
             cur_words, cur_nested, open_subshells = [], [], 0
         elif close_sub and segments:
             prev = segments[-1]
+            target_idx = len(segments) - 1
             segments[-1] = ShellSegment(
                 prev.words, sep, prev.subshell_delta_before, prev.subshell_delta_after + close_sub,
-                prev.nested_commands, prev.post_subshell_nested,
+                prev.nested_commands, prev.post_subshell_nested, prev.heredoc_bodies,
             )
+        if cur_heredocs:
+            for delim, strip_tabs in cur_heredocs:
+                heredocs.append((target_idx, delim, strip_tabs))
+            cur_heredocs = []
         next_redir = False
         next_redir_op = ""
 
@@ -399,7 +432,7 @@ def tokenize_shell(command: str, *, depth: int = 0) -> list[ShellSegment]:
         elif ch == "\n":
             _flush_seg("\n"); i += 1
             if heredocs:
-                i = _skip_heredoc_bodies(command, i, heredocs)
+                i = _collect_heredoc_bodies(command, i, heredocs, segments)
         elif ch == "#" and not cur_parts:
             while i < n and command[i] != "\n":
                 i += 1
