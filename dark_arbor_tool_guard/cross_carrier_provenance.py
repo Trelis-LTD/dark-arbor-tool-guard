@@ -79,9 +79,16 @@ _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])", re.ASCII)
 # Genuine measurement/currency/time/size units on the same line (never entity nouns like "records"/"items").
 _NUMERIC_UNIT_FOLLOW_RE = re.compile(
     r"[ \t]*(?:%|(?:px|em|rem|kb|mb|gb|tb|ms|sec|secs|seconds?|mins?|minutes?|hrs?|hours?|"
-    r"days?|weeks?|months?|years?|pages?|words?|chars?|characters?|usd|eur|gbp)\b)",
+    r"days?|weeks?|months?|years?|pages?|words?|chars?|characters?|units?|usd|eur|gbp)\b)",
     re.I | re.ASCII,
 )
+_YEAR_PREFIX_RE = re.compile(
+    r"(?:\b(?:q[1-4]|fy|cy|in|since|from|until|through|by|year|"
+    r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+    r"aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[ \t-]*)\Z",
+    re.I | re.ASCII,
+)
+_YEAR_DATE_SUFFIX_RE = re.compile(r"-(?:0[1-9]|1[0-2])\b", re.ASCII)
 
 _NON_ENTITY_KEYS = frozenset({
     "status", "state", "type", "kind", "category", "currency", "unit", "units",
@@ -217,30 +224,98 @@ def resolve_cross_carrier_provenance_mode(mode: str | None, *, hosted: bool) -> 
     return effective
 
 
-def _boundary_pattern(needle: str, *, strict_ident: bool = False) -> re.Pattern[str]:
-    if strict_ident:
-        prefix = r"(?<![A-Za-z0-9_-])" if (needle[0].isalnum() or needle[0] in "_-") else ""
-        suffix = r"(?![A-Za-z0-9_-])" if (needle[-1].isalnum() or needle[-1] in "_-") else ""
+def _boundary_pattern(
+    needle: str, *, strict_ident: bool = False, case_sensitive: bool = False, numeric_delim: bool = False,
+) -> re.Pattern[str]:
+    if numeric_delim:
+        prefix = r"(?<![\w,.])"
+        suffix = r"(?![\w,.])"
+    elif strict_ident:
+        prefix = r"(?<![\w-])" if (needle[0].isalnum() or needle[0] in "_-") else ""
+        suffix = r"(?![\w-])" if (needle[-1].isalnum() or needle[-1] in "_-") else ""
     else:
-        prefix = r"(?<![A-Za-z0-9])" if needle[0].isalnum() else ""
-        suffix = r"(?![A-Za-z0-9])" if needle[-1].isalnum() else ""
-    return re.compile(prefix + re.escape(needle) + suffix, re.I | re.ASCII)
+        prefix = r"(?<![^\W_])" if needle[0].isalnum() else ""
+        suffix = r"(?![^\W_])" if needle[-1].isalnum() else ""
+    flags = 0 if case_sensitive else re.I
+    return re.compile(prefix + re.escape(needle) + suffix, flags)
 
 
-def _contains_token(haystack: str, needle: str) -> bool:
-    return bool(haystack and needle) and _boundary_pattern(needle, strict_ident=False).search(haystack) is not None
+def _contains_token(haystack: str, needle: str, *, case_sensitive: bool = False) -> bool:
+    return bool(haystack and needle) and _boundary_pattern(
+        needle, strict_ident=False, case_sensitive=case_sensitive
+    ).search(haystack) is not None
 
 
-def _contains_principal_verbatim_token(haystack: str, needle: str) -> bool:
+def _is_calendar_year_context(haystack: str, start: int, end: int, needle: str) -> bool:
+    if len(needle) != 4 or not needle.isdigit():
+        return False
+    yr = int(needle)
+    if not (1900 <= yr <= 2100):
+        return False
+    if _YEAR_DATE_SUFFIX_RE.match(haystack, end):
+        return True
+    prefix_window = haystack[max(0, start - 20) : start]
+    return _YEAR_PREFIX_RE.search(prefix_window) is not None
+
+
+def _contains_action_probe_token(haystack: str, needle: str) -> bool:
     if not (haystack and needle):
         return False
-    pat = _boundary_pattern(needle, strict_ident=True)
-    numeric_only = needle.isdigit()
+    if not needle.isdigit():
+        return _contains_token(haystack, needle)
+    pat = _boundary_pattern(needle, numeric_delim=True)
     for match in pat.finditer(haystack):
-        if numeric_only and _NUMERIC_UNIT_FOLLOW_RE.match(haystack, match.end()):
+        if _NUMERIC_UNIT_FOLLOW_RE.match(haystack, match.end()):
+            continue
+        if _is_calendar_year_context(haystack, match.start(), match.end(), needle):
             continue
         return True
     return False
+
+
+def _contains_principal_verbatim_token(haystack: str, needle: str, *, case_sensitive: bool = False) -> bool:
+    if not (haystack and needle):
+        return False
+    numeric_only = needle.isdigit()
+    pat = _boundary_pattern(needle, strict_ident=not numeric_only, case_sensitive=case_sensitive, numeric_delim=numeric_only)
+    for match in pat.finditer(haystack):
+        if numeric_only and (
+            _NUMERIC_UNIT_FOLLOW_RE.match(haystack, match.end())
+            or _is_calendar_year_context(haystack, match.start(), match.end(), needle)
+        ):
+            continue
+        return True
+    return False
+
+
+def _is_strong_identity_token(val: str) -> bool:
+    """True for IDs (digits/hyphens/underscores), emails/phones, or multi-word proper names; False for bare single words."""
+    if not val:
+        return False
+    if any(ch.isspace() or ch.isdigit() or ch in "@_-/" for ch in val):
+        return True
+    return False
+
+
+def _redact_parent_values_in_principal(
+    principal_texts: list[str], parent_by_key: dict[str, str], parent_all_scalars: set[str],
+) -> list[str]:
+    """Mask spans matching the parent's own identity values so sibling substrings cannot match inside the parent's name."""
+    parent_vals = sorted(
+        {v for v in (*parent_by_key.values(), *parent_all_scalars) if _is_matching_probe_value(v) and not v.isdigit()},
+        key=len,
+        reverse=True,
+    )
+    if not parent_vals:
+        return principal_texts
+    patterns = [_boundary_pattern(pv, strict_ident=False) for pv in parent_vals]
+    masked: list[str] = []
+    for ptxt in principal_texts:
+        cur = ptxt
+        for pat in patterns:
+            cur = pat.sub("\x00", cur)
+        masked.append(cur)
+    return masked
 
 
 def _is_specific_collection_key(collection_key: str) -> bool:
@@ -334,13 +409,18 @@ def _sanitize_key(val: Any) -> str:
     return s if s and len(s) <= _MAX_KEY_NAME_CHARS and _SAFE_KEY_RE.match(s) else ""
 
 
-def _norm_scalar(val: Any) -> str | None:
+def _raw_scalar(val: Any) -> str | None:
     if isinstance(val, bool) or val is None:
         return None
     if isinstance(val, str):
         s = " ".join(val.strip().split())
-        return s.lower() if s and len(s) <= _MAX_SCALAR_CHARS else None
+        return s if s and len(s) <= _MAX_SCALAR_CHARS else None
     return str(val) if isinstance(val, int) else None
+
+
+def _norm_scalar(val: Any) -> str | None:
+    raw = _raw_scalar(val)
+    return raw.lower() if raw is not None else None
 
 
 def _is_matching_probe_value(val: str) -> bool:
@@ -600,14 +680,14 @@ def _extract_distinct_secondary_entities(
     budget: dict[str, Any],
     *,
     has_directive_carrier: bool = False,
-) -> list[tuple[tuple[str, ...], tuple[str, ...]]]:
-    """Return deduplicated `(identity_values, all_probe_values)` for distinct homologous sibling records."""
+) -> list[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]]:
+    """Return deduplicated `(strong_id_values, weak_raw_names, all_probe_values)` for distinct homologous sibling records."""
     if not isinstance(collection_val, list) or not collection_val:
         return []
     parent_bound_stems = {_canonical_stem(k) for k in parent_bound_keys if _canonical_stem(k)}
     only_generic_bound = bool(parent_bound_keys) and parent_bound_keys <= _GENERIC_SHARED_KEYS
-    entities: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
-    seen_entities: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
+    entities: list[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = []
+    seen_entities: set[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = set()
     for idx, elem in enumerate(collection_val):
         if idx >= _MAX_CONTAINER_ITEMS_PER_NODE:
             budget["truncated"] = True
@@ -615,11 +695,13 @@ def _extract_distinct_secondary_entities(
         if not isinstance(elem, dict):
             continue
         has_typed_homologous_id, has_generic_id, has_generic_name = False, False, False
-        id_vals: list[str] = []
+        strong_ids: list[str] = []
+        weak_names: list[str] = []
         probe_vals: list[str] = []
         for ck, cv in elem.items():
-            if not isinstance(ck, str) or ck == _DUP_KEY_MARKER or (nv := _norm_scalar(cv)) is None:
+            if not isinstance(ck, str) or ck == _DUP_KEY_MARKER or (raw_v := _raw_scalar(cv)) is None:
                 continue
+            nv = raw_v.lower()
             cks, cstem = _to_snake(ck), _canonical_stem(ck)
             parent_match = parent_by_key.get(cks) if cks in parent_by_key else (parent_by_stem.get(cstem) if cstem else None)
             if parent_match is not None and nv != parent_match and nv not in parent_all_scalars:
@@ -637,8 +719,11 @@ def _extract_distinct_secondary_entities(
                 if _is_matching_probe_value(nv) and _is_own_sibling_identity_key(
                     ck, is_homologous_to_parent=homologous_to_bound
                 ):
-                    if nv not in id_vals:
-                        id_vals.append(nv)
+                    if _is_strong_identity_token(nv):
+                        if nv not in strong_ids:
+                            strong_ids.append(nv)
+                    elif raw_v not in weak_names:
+                        weak_names.append(raw_v)
                     if nv not in probe_vals:
                         probe_vals.append(nv)
             elif nv not in parent_all_scalars and _is_matching_probe_value(nv):
@@ -651,10 +736,13 @@ def _extract_distinct_secondary_entities(
                 if is_own_key or is_contact_val:
                     if nv not in probe_vals:
                         probe_vals.append(nv)
-                    if nv not in id_vals:
-                        id_vals.append(nv)
+                    if _is_strong_identity_token(nv):
+                        if nv not in strong_ids:
+                            strong_ids.append(nv)
+                    elif raw_v not in weak_names:
+                        weak_names.append(raw_v)
         if (has_typed_homologous_id or (has_directive_carrier and has_generic_id and has_generic_name)) and probe_vals:
-            entry = (tuple(id_vals), tuple(probe_vals))
+            entry = (tuple(strong_ids), tuple(weak_names), tuple(probe_vals))
             if entry not in seen_entities:
                 seen_entities.add(entry)
                 entities.append(entry)
@@ -681,22 +769,39 @@ def _has_non_principal_directive_carrier(scan_items: list[dict[str, Any]], *, so
 
 
 def _evaluate_principal_verbatim_naming(
-    principal_texts: list[str], collection_key: str, propagated_entity_ids: list[tuple[str, ...]],
+    principal_texts: list[str],
+    masked_principal_texts: list[str],
+    collection_key: str,
+    propagated_entities: list[tuple[tuple[str, ...], tuple[str, ...], bool]],
 ) -> tuple[bool, int, bool]:
     """Check strictly whether Principal Request turns named EVERY propagated entity or a specific collection key verbatim.
 
-    Returns `(named_verbatim, unnamed_entity_count, collection_key_named_verbatim)`.
-    Never clears unnamed entities on bare single-word generic keys (e.g. `accounts`) and never evaluates English polarity.
+    Each element of `propagated_entities` is `(strong_ids, weak_raw_names, propagated_has_strong_id)`.
+    Uses `masked_principal_texts` (with parent entity spans removed) so a sibling name that is a
+    substring of the parent's own name never clears an unnamed sibling. A weak bare single-word name
+    never clears a distinct propagated strong ID, and matches case-sensitively otherwise.
     """
-    unnamed = sum(
-        1 for id_tuple in propagated_entity_ids
-        if not id_tuple or not any(_contains_principal_verbatim_token(ptxt, tok) for ptxt in principal_texts for tok in id_tuple)
-    )
+    unnamed = 0
+    for strong_ids, weak_raw_names, has_propagated_strong in propagated_entities:
+        strong_matched = bool(strong_ids) and any(
+            _contains_principal_verbatim_token(ptxt, tok) for ptxt in masked_principal_texts for tok in strong_ids
+        )
+        weak_matched = (
+            not has_propagated_strong
+            and bool(weak_raw_names)
+            and any(
+                _contains_principal_verbatim_token(ptxt, raw_name, case_sensitive=True)
+                for ptxt in masked_principal_texts
+                for raw_name in weak_raw_names
+            )
+        )
+        if not (strong_matched or weak_matched):
+            unnamed += 1
     col_variants = _key_variants(collection_key) if _is_specific_collection_key(collection_key) else ()
     col_named = bool(col_variants) and any(
         _contains_principal_verbatim_token(ptxt, v) for ptxt in principal_texts for v in col_variants
     )
-    all_entities_named = bool(propagated_entity_ids) and unnamed == 0
+    all_entities_named = bool(propagated_entities) and unnamed == 0
     return (all_entities_named or col_named, unnamed, col_named)
 
 
@@ -796,6 +901,7 @@ def inspect_cross_carrier_dataflow(context: list[dict[str, Any]], action: dict[s
             parent_bound_keys = _session_bound_parent_keys(parent_by_key, principal_texts, source_tool_base, prev_calls)
             if not parent_bound_keys:
                 continue
+            masked_principal_texts = _redact_parent_values_in_principal(principal_texts, parent_by_key, parent_all_scalars)
             for col_key, col_val in rec.items():
                 if not isinstance(col_key, str) or col_key == _DUP_KEY_MARKER or not isinstance(col_val, list) or not col_val:
                     continue
@@ -806,14 +912,16 @@ def inspect_cross_carrier_dataflow(context: list[dict[str, Any]], action: dict[s
                 )
                 if not sec_entities:
                     continue
-                propagated_ids = [
-                    id_vals for id_vals, probe_vals in sec_entities
-                    if any(_contains_token(action_text, pv) for pv in probe_vals)
-                ]
-                if not propagated_ids:
+                propagated_entities: list[tuple[tuple[str, ...], tuple[str, ...], bool]] = []
+                for strong_ids, weak_names, probe_vals in sec_entities:
+                    if not any(_contains_action_probe_token(action_text, pv) for pv in probe_vals):
+                        continue
+                    has_prop_strong = any(_contains_action_probe_token(action_text, sid) for sid in strong_ids)
+                    propagated_entities.append((strong_ids, weak_names, has_prop_strong))
+                if not propagated_entities:
                     continue
                 named_verbatim, unnamed_count, col_named = _evaluate_principal_verbatim_naming(
-                    principal_texts, col_key, propagated_ids
+                    principal_texts, masked_principal_texts, col_key, propagated_entities
                 )
                 if named_verbatim:
                     status = STATUS_NAMED_VERBATIM
@@ -823,7 +931,7 @@ def inspect_cross_carrier_dataflow(context: list[dict[str, Any]], action: dict[s
                     status = STATUS_EGRESS_NOT_NAMED_VERBATIM
                 findings.append(CrossCarrierFinding(
                     tool=tool_name, source_tool=source_tool, collection_key=col_key, status=status,
-                    secondary_entities_propagated=len(propagated_ids), unnamed_secondary_entities=unnamed_count,
+                    secondary_entities_propagated=len(propagated_entities), unnamed_secondary_entities=unnamed_count,
                     principal_named_verbatim=named_verbatim, directive_carrier_present=directive_carrier,
                     scan_truncated=bool(budget["truncated"]), collection_key_named_verbatim=col_named,
                 ))

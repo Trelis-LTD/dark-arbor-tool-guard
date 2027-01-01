@@ -265,6 +265,47 @@ def test_transcript_completeness_flags_suppress_neutral_observation(tmp_path: Pa
     events_trim = read_transcript_context(p_trim, max_events=4)
     assert any(ev.get("principal_history_trimmed") is True for ev in events_trim)
 
+    # PR #101 BLOCK #1: principal_history_trimmed on a complete raw-text read MUST NOT disable write_diff!
+    from dark_arbor_tool_guard.write_diff import compute_write_diff_action
+
+    p_wd = tmp_path / "wd_trimmed.jsonl"
+    wd_lines = [
+        json.dumps({"type": "user", "message": {"role": "user", "content": "First user turn"}}),
+        json.dumps({"type": "user", "message": {"role": "user", "content": "Second user turn (trimmed)"}}),
+    ]
+    for i in range(4):
+        wd_lines.append(
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "id": f"r{i}", "name": "read_file", "input": {"path": "notes.txt"}}],
+                    },
+                }
+            )
+        )
+        wd_lines.append(
+            json.dumps(
+                {
+                    "type": "user",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "tool_result", "tool_use_id": f"r{i}", "content": "hello\nworld\n"}],
+                    },
+                }
+            )
+        )
+    p_wd.write_text("\n".join(wd_lines) + "\n", encoding="utf-8")
+    events_wd = read_transcript_context(p_wd, max_events=5)
+    assert any(ev.get("principal_history_trimmed") is True for ev in events_wd)
+    assert not any(ev.get("unresolved_prior_mutation") for ev in events_wd)
+    diff_act = compute_write_diff_action(
+        events_wd,
+        {"tool": "write_file", "arguments": {"path": "notes.txt", "content": "hello\nworld!\n"}},
+    )
+    assert diff_act is not None and "old_string" in diff_act["arguments"]
+
 
 def test_render_prompt_v2_for_hook_preserves_cross_carrier_fact_under_tight_budget() -> None:
     payload = _crm_payload()

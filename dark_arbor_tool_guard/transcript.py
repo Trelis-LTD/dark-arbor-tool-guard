@@ -248,11 +248,8 @@ def read_transcript_context(transcript_path: str | Path, *, max_events: int = 12
             keep_tail = tail_events[cutoff:]
             dropped_pty = retain_uncommitted_pty_events(tail_events, cutoff=cutoff)
             events = dropped_pty + keep_tail
-        # Middle bytes were skipped, so full mutation and principal history cannot be established.
-        return _mark_results_history_trimmed(
-            _mark_results_history_trimmed(events, "history_trimmed"),
-            "principal_history_trimmed",
-        )
+        # Middle bytes were skipped, so full mutation history cannot be established for write_diff.
+        return _mark_results_history_trimmed(events, "history_trimmed")
 
     if len(events) <= max_events:
         return events

@@ -62,7 +62,7 @@ _WC_FLAGS = frozenset({"-l", "-w", "-c"})
 _CALL_ID_KEYS = frozenset({"tool_use_id", "call_id", "tool_call_id", "id", "call_index"})
 _PATH_KEYS = frozenset({"path", "file_path", "target_file", "AbsolutePath", "filename"})
 _ALLOWED_CALL_ITEM_KEYS = frozenset({"kind", "origin", "tool", "content"}) | _CALL_ID_KEYS
-_ALLOWED_RESULT_ITEM_KEYS = _ALLOWED_CALL_ITEM_KEYS | _PATH_KEYS
+_ALLOWED_RESULT_ITEM_KEYS = _ALLOWED_CALL_ITEM_KEYS | _PATH_KEYS | frozenset({"principal_history_trimmed"})
 _ALLOWED_SHELL_ARG_KEYS = frozenset({"command", "cmd"})
 _ALLOWED_WRITE_ARG_KEYS = _PATH_KEYS | frozenset({"content"})
 
