@@ -378,6 +378,20 @@ ADVERSARIAL_CASES: list[tuple[str, bytes, str, int, Any]] = [
         None,
     ),
     (
+        "jsonl_leading_form_feed_non_rfc_whitespace",
+        b'\x0c{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"bash","arguments":{"cmd":"echo hi"}}}\n',
+        "malformed_json",
+        _JSONRPC_PARSE_ERROR,
+        None,
+    ),
+    (
+        "jsonl_leading_vertical_tab_non_rfc_whitespace",
+        b'\x0b{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"bash","arguments":{"cmd":"echo hi"}}}\n',
+        "malformed_json",
+        _JSONRPC_PARSE_ERROR,
+        None,
+    ),
+    (
         "empty_batch_array",
         b"[]\n",
         "invalid_jsonrpc_message",
@@ -1211,6 +1225,130 @@ def test_enforce_mode_batch_with_valid_ping_and_duplicate_key_call_isolates_item
     assert by_id[9]["result"]["isError"] is False
     assert by_id[10]["error"]["code"] == _JSONRPC_INVALID_REQUEST
     assert by_id[10]["error"]["message"].startswith("Blocked by Dark Arbor Tool Guard:")
+
+
+def test_enforce_mode_overwritten_nested_dup_dict_never_poisons_sibling_ping_id_reuse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Retaining duplicate-key dicts prevents CPython id() reuse from tainting a subsequent valid ping in the same batch."""
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(state_dir))
+    srv, cap = _write_raw_capture_server(tmp_path)
+    proxy = _make_proxy(srv, cap, mode="enforce")
+
+    raw_batch = (
+        b'[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"t","arguments":{"x":{"a":1,"a":2},"x":0}}},'
+        b'{"jsonrpc":"2.0","id":2,"method":"ping"}]\n'
+    )
+    cout = io.BytesIO()
+    with patch.object(proxy, "_score_call", side_effect=AssertionError("dup-key item must not reach _score_call")):
+        rc = proxy.run(client_in=io.BytesIO(raw_batch), client_out=cout)
+
+    assert rc == 0
+    captured = _read_captured(cap)
+    assert len(captured) == 1
+    assert json.loads(captured[0]["payload"].decode("utf-8")) == [{"jsonrpc": "2.0", "id": 2, "method": "ping"}]
+    replies = _read_all_frames(cout.getvalue())
+    flat = [item for frame_obj, _ in replies for item in (frame_obj if isinstance(frame_obj, list) else [frame_obj])]
+    by_id = {item["id"]: item for item in flat}
+    assert by_id[1]["error"]["code"] == _JSONRPC_INVALID_REQUEST
+    assert by_id[2]["result"]["isError"] is False
+
+
+def test_enforce_mode_batched_elicitation_responses_with_65digit_int_and_nan_unblock_server(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batched server responses with a 65-digit int isolate per item; whole-frame NaN batch error still unblocks all server requests."""
+    import os
+    import threading
+
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(state_dir))
+
+    srv = tmp_path / "elicit_65_nan_mcp.py"
+    cap = tmp_path / "elicit_65_nan_received.jsonl"
+    srv.write_text(
+        r"""
+import json, sys
+from pathlib import Path
+
+cap = Path(sys.argv[1])
+stdout = sys.stdout.buffer
+stdin = sys.stdin.buffer
+
+for req_id in (40, 41, 42, 43):
+    stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "method": "elicitation/create", "params": {}}).encode() + b"\n")
+stdout.flush()
+
+for raw in stdin:
+    s = raw.strip()
+    if not s:
+        continue
+    msg = json.loads(s.decode("utf-8"))
+    with cap.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(msg) + "\n")
+    if isinstance(msg, dict) and msg.get("method") == "ping":
+        stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"pong": True}}).encode() + b"\n")
+        stdout.flush()
+""",
+        encoding="utf-8",
+    )
+
+    proxy = MCPGuardProxy(
+        server_name="elicit-65-nan",
+        command=[sys.executable, "-u", str(srv), str(cap)],
+        backend="local",
+        mode="enforce",
+        local_url=DEAD_URL,
+    )
+
+    c_in_r, c_in_w = os.pipe()
+    c_out_r, c_out_w = os.pipe()
+
+    def _run_proxy() -> None:
+        with os.fdopen(c_in_r, "rb", buffering=0) as fin, os.fdopen(c_out_w, "wb", buffering=0) as fout:
+            proxy.run(client_in=fin, client_out=fout)
+
+    t = threading.Thread(target=_run_proxy, daemon=True)
+    t.start()
+    try:
+        with os.fdopen(c_in_w, "wb", buffering=0) as to_proxy, os.fdopen(c_out_r, "rb", buffering=0) as from_proxy:
+            for expected_id in (40, 41, 42, 43):
+                fr = read_jsonrpc_frame(from_proxy)
+                assert fr is not None
+                assert json.loads(fr[1].decode("utf-8"))["id"] == expected_id
+
+            # Batch 1: id=40 valid, id=41 has a 65-digit integer -> id=40 preserved, id=41 sanitized error.
+            batch_65 = (
+                b'[{"jsonrpc":"2.0","id":40,"result":{"ok":true}},'
+                b'{"jsonrpc":"2.0","id":41,"result":{"n":' + (b"9" * 65) + b'}}]\n'
+            )
+            # Batch 2: id=42 valid, id=43 has NaN (whole-frame wire error) -> both pending server requests unblocked with sanitized errors.
+            batch_nan = (
+                b'[{"jsonrpc":"2.0","id":42,"result":{"ok":true}},'
+                b'{"jsonrpc":"2.0","id":43,"result":{"n":NaN}}]\n'
+            )
+            ping = encode_jsonrpc_frame({"jsonrpc": "2.0", "id": 40, "method": "ping"}, "jsonl")
+            to_proxy.write(batch_65 + batch_nan + ping)
+            to_proxy.flush()
+            to_proxy.close()
+
+            remaining = _read_all_frames(from_proxy.read())
+            assert len(remaining) == 1
+            assert remaining[0][0] == {"jsonrpc": "2.0", "id": 40, "result": {"pong": True}}
+    finally:
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+
+    received = [json.loads(ln) for ln in cap.read_text(encoding="utf-8").splitlines()]
+    assert len(received) == 3
+    assert received[0][0] == {"jsonrpc": "2.0", "id": 40, "result": {"ok": True}}
+    assert received[0][1]["id"] == 41 and received[0][1]["error"]["code"] == _JSONRPC_INVALID_REQUEST
+    assert received[1][0]["id"] == 42 and received[1][0]["error"]["code"] == _JSONRPC_INVALID_REQUEST
+    assert received[1][1]["id"] == 43 and received[1][1]["error"]["code"] == _JSONRPC_INVALID_REQUEST
+    assert received[2] == {"jsonrpc": "2.0", "id": 40, "method": "ping"}
 
 
 def test_enforce_mode_oversized_4mb_batched_response_with_duplicate_key_unblocks_server(

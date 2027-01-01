@@ -86,12 +86,13 @@ class _StrictJSONRPCError(ValueError):
         self.jsonrpc_code = jsonrpc_code
 
 
-class _PrecisionLossFloat:
-    """Internal sentinel for JSON floats that lose precision or underflow under IEEE-754 binary64."""
+class _UnsafeNumber:
+    """Internal sentinel for JSON integers/floats that violate IEEE-754 binary64 safety or precision."""
 
-    __slots__ = ("reason",)
+    __slots__ = ("code", "reason")
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, code: str, reason: str) -> None:
+        self.code = code
         self.reason = reason
 
 
@@ -105,17 +106,17 @@ def _check_valid_utf8_str(value: str) -> None:
         ) from exc
 
 
-def _wire_parse_int(raw_int: str) -> int:
+def _wire_parse_int(raw_int: str) -> int | _UnsafeNumber:
     digits = raw_int[1:] if raw_int.startswith("-") else raw_int
     if len(digits) > _MAX_TRACKED_INT_DIGITS:
-        raise _StrictJSONRPCError(
+        return _UnsafeNumber(
             "unsafe_ieee754_integer",
             "integer exceeds IEEE-754 safe range (|n| > 2^53 - 1)",
         )
     return int(raw_int)
 
 
-def _wire_parse_float(raw_float: str) -> float | _PrecisionLossFloat:
+def _wire_parse_float(raw_float: str) -> float | _UnsafeNumber:
     val = float(raw_float)
     if not math.isfinite(val):
         raise _StrictJSONRPCError(
@@ -123,18 +124,30 @@ def _wire_parse_float(raw_float: str) -> float | _PrecisionLossFloat:
             "non-finite JSON floating-point number",
         )
     if len(raw_float) > _MAX_JSON_FLOAT_TOKEN_LEN:
-        return _PrecisionLossFloat("floating-point literal loses precision under IEEE-754 binary64")
+        return _UnsafeNumber(
+            "unsafe_ieee754_float",
+            "floating-point literal loses precision under IEEE-754 binary64",
+        )
     if val == 0.0:
         mantissa = raw_float.lstrip("-").split("e", 1)[0].split("E", 1)[0].replace(".", "")
         if mantissa.strip("0"):
-            return _PrecisionLossFloat("floating-point literal underflows to zero under IEEE-754 binary64")
+            return _UnsafeNumber(
+                "unsafe_ieee754_float",
+                "floating-point literal underflows to zero under IEEE-754 binary64",
+            )
         return val
     try:
         exact = Decimal(raw_float) == Decimal(repr(val))
     except (InvalidOperation, ValueError):
-        return _PrecisionLossFloat("floating-point literal loses precision under IEEE-754 binary64")
+        return _UnsafeNumber(
+            "unsafe_ieee754_float",
+            "floating-point literal loses precision under IEEE-754 binary64",
+        )
     if not exact:
-        return _PrecisionLossFloat("floating-point literal loses precision under IEEE-754 binary64")
+        return _UnsafeNumber(
+            "unsafe_ieee754_float",
+            "floating-point literal loses precision under IEEE-754 binary64",
+        )
     return val
 
 
@@ -199,7 +212,7 @@ def _validate_item_cross_parser_safety(
     *,
     base_depth: int = 1,
     skip_top_id_int_check: bool = False,
-    dup_object_ids: set[int] | None = None,
+    dup_objects: dict[int, dict[str, Any]] | None = None,
 ) -> None:
     """Iteratively validate one JSON-RPC message object for cross-parser safety."""
     if not isinstance(item, dict):
@@ -210,8 +223,8 @@ def _validate_item_cross_parser_safety(
     stack: list[tuple[Any, int, bool]] = [(item, base_depth, True)]
     while stack:
         cur, depth, is_root = stack.pop()
-        if isinstance(cur, _PrecisionLossFloat):
-            raise _StrictJSONRPCError("unsafe_ieee754_float", cur.reason)
+        if isinstance(cur, _UnsafeNumber):
+            raise _StrictJSONRPCError(cur.code, cur.reason)
         if isinstance(cur, str):
             _check_valid_utf8_str(cur)
         elif isinstance(cur, int) and not isinstance(cur, bool):
@@ -221,7 +234,7 @@ def _validate_item_cross_parser_safety(
                     "integer exceeds IEEE-754 safe range (|n| > 2^53 - 1)",
                 )
         elif isinstance(cur, dict):
-            if dup_object_ids is not None and id(cur) in dup_object_ids:
+            if dup_objects is not None and id(cur) in dup_objects:
                 raise _StrictJSONRPCError(
                     "duplicate_object_key",
                     "duplicate JSON object key",
@@ -242,8 +255,8 @@ def _validate_item_cross_parser_safety(
                 if is_root and skip_top_id_int_check and k == "id":
                     if isinstance(val, str):
                         _check_valid_utf8_str(val)
-                    elif isinstance(val, _PrecisionLossFloat):
-                        raise _StrictJSONRPCError("unsafe_ieee754_float", val.reason)
+                    elif isinstance(val, _UnsafeNumber):
+                        raise _StrictJSONRPCError(val.code, val.reason)
                     continue
                 stack.append((val, next_depth, False))
         elif isinstance(cur, list):
@@ -283,22 +296,33 @@ def _parse_strict_json_wire(
     raw: bytes,
     payload: bytes,
     framing: str,
-) -> tuple[Any, set[int], set[int]]:
-    """Strictly parse whole-frame RFC-8259 JSON syntax and record duplicate-key dicts for per-item rejection.
+) -> tuple[Any, dict[int, dict[str, Any]], dict[int, dict[str, Any]]]:
+    """Strictly parse whole-frame RFC-8259 JSON syntax and retain duplicate-key dicts for per-item rejection.
 
-    Returns `(parsed, dup_object_ids, dup_id_object_ids)`. Any syntax, UTF-8, framing, non-finite constant,
-    overflow, nesting `RecursionError`, or batch-size violation fails the entire frame immediately.
+    Returns `(parsed, dup_objects, dup_id_objects)` where strong references prevent `id()` reuse if a nested
+    duplicate-key dict is overwritten by a duplicate outer key. Any syntax, UTF-8, framing, non-RFC whitespace,
+    non-finite constant, overflow, nesting `RecursionError`, or batch-size violation fails the frame immediately.
     """
     if framing == "content-length":
         _validate_content_length_headers(raw, payload)
-    if not payload:
+        wire_bytes = payload
+    else:
+        # For JSONL, inspect the unstripped line (minus only trailing LF/CRLF) so non-RFC-8259 whitespace
+        # such as form feed (\x0c) or vertical tab (\x0b) stripped by `read_jsonrpc_frame` is still rejected.
+        if raw.endswith(b"\r\n"):
+            wire_bytes = raw[:-2]
+        elif raw.endswith(b"\n"):
+            wire_bytes = raw[:-1]
+        else:
+            wire_bytes = raw
+    if not wire_bytes:
         raise _StrictJSONRPCError(
             "malformed_frame",
             "empty JSON-RPC payload",
             jsonrpc_code=_JSONRPC_PARSE_ERROR,
         )
     try:
-        text = payload.decode("utf-8")
+        text = wire_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise _StrictJSONRPCError(
             "malformed_json",
@@ -306,8 +330,8 @@ def _parse_strict_json_wire(
             jsonrpc_code=_JSONRPC_PARSE_ERROR,
         ) from exc
 
-    dup_object_ids: set[int] = set()
-    dup_id_object_ids: set[int] = set()
+    dup_objects: dict[int, dict[str, Any]] = {}
+    dup_id_objects: dict[int, dict[str, Any]] = {}
 
     def _track_dup_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -321,9 +345,9 @@ def _parse_strict_json_wire(
                     has_dup_id = True
             out[k] = v
         if has_dup:
-            dup_object_ids.add(id(out))
+            dup_objects[id(out)] = out
         if has_dup_id:
-            dup_id_object_ids.add(id(out))
+            dup_id_objects[id(out)] = out
         return out
 
     try:
@@ -349,7 +373,7 @@ def _parse_strict_json_wire(
             jsonrpc_code=_JSONRPC_PARSE_ERROR,
         ) from exc
     if isinstance(parsed, dict):
-        return (parsed, dup_object_ids, dup_id_object_ids)
+        return (parsed, dup_objects, dup_id_objects)
     if isinstance(parsed, list):
         if not parsed:
             raise _StrictJSONRPCError(
@@ -361,7 +385,7 @@ def _parse_strict_json_wire(
                 "batch_too_large",
                 f"JSON-RPC batch exceeds maximum of {_MAX_JSONRPC_BATCH_ITEMS} items",
             )
-        return (parsed, dup_object_ids, dup_id_object_ids)
+        return (parsed, dup_objects, dup_id_objects)
     raise _StrictJSONRPCError(
         "invalid_jsonrpc_message",
         "JSON-RPC message must be an object or non-empty array of objects",
@@ -370,12 +394,12 @@ def _parse_strict_json_wire(
 
 def _parse_client_jsonrpc_frame(raw: bytes, payload: bytes, framing: str) -> Any:
     """Strictly parse and validate a client->server JSON-RPC frame, raising `_StrictJSONRPCError` on any parser differential."""
-    parsed, dup_object_ids, _ = _parse_strict_json_wire(raw, payload, framing)
+    parsed, dup_objects, _ = _parse_strict_json_wire(raw, payload, framing)
     if isinstance(parsed, dict):
-        _validate_item_cross_parser_safety(parsed, base_depth=1, dup_object_ids=dup_object_ids)
+        _validate_item_cross_parser_safety(parsed, base_depth=1, dup_objects=dup_objects)
     else:
         for item in parsed:
-            _validate_item_cross_parser_safety(item, base_depth=2, dup_object_ids=dup_object_ids)
+            _validate_item_cross_parser_safety(item, base_depth=2, dup_objects=dup_objects)
     return parsed
 
 
@@ -511,6 +535,61 @@ def _extract_safe_top_level_request_id(raw: bytes) -> str | int | None:
     """Iteratively extract a unique, trackable top-level scalar JSON-RPC `id` without recursion."""
     ok, id_count, top_id, _, _ = _scan_top_level_client_object(raw)
     return top_id if ok and id_count == 1 else None
+
+
+def _scan_failed_batch_elements_for_error_routing(raw: bytes) -> list[tuple[str, str | int | None]] | None:
+    """Error-recovery-only scanner: classify elements of a rejected top-level JSON array so pending server
+    responses can be unblocked with sanitized errors (never used to forward calls or data).
+    """
+    n = len(raw)
+    if n == 0:
+        return None
+    i = 0
+    while i < n and raw[i] in b" \t\r\n":
+        i += 1
+    if i >= n or raw[i] != 91:  # '['
+        return None
+    open_stack: list[int] = [91]
+    elem_start = i + 1
+    i += 1
+    classified: list[tuple[str, str | int | None]] = []
+    while i < n:
+        b = raw[i]
+        if b == 34:  # '"'
+            end = _scan_json_string_end(raw, i)
+            if end < 0:
+                return None
+            i = end
+            continue
+        if b in (123, 91):  # '{', '['
+            open_stack.append(b)
+        elif b == 125:  # '}'
+            if not open_stack or open_stack[-1] != 123:
+                return None
+            open_stack.pop()
+        elif b == 93:  # ']'
+            if not open_stack or open_stack[-1] != 91:
+                return None
+            open_stack.pop()
+            if not open_stack:
+                seg = raw[elem_start:i].strip()
+                if not seg:
+                    return None
+                classified.append(_classify_top_level_client_frame(seg))
+                i += 1
+                break
+        elif b == 44 and len(open_stack) == 1:  # ','
+            seg = raw[elem_start:i].strip()
+            if not seg:
+                return None
+            classified.append(_classify_top_level_client_frame(seg))
+            if len(classified) > _MAX_JSONRPC_BATCH_ITEMS:
+                return None
+            elem_start = i + 1
+        i += 1
+    if open_stack or any(raw[p] not in b" \t\r\n" for p in range(i, n)):
+        return None
+    return classified if classified else None
 
 
 def _scan_json_string_end(raw: bytes, start: int) -> int:
@@ -1230,8 +1309,8 @@ class MCPGuardProxy:
         *,
         framing: str,
         base_depth: int,
-        dup_object_ids: set[int],
-        dup_id_object_ids: set[int],
+        dup_objects: dict[int, dict[str, Any]],
+        dup_id_objects: dict[int, dict[str, Any]],
     ) -> tuple[Any | None, dict[str, Any] | None, _StrictJSONRPCError | None]:
         """Validate/score one client->server JSON-RPC item in enforce mode.
 
@@ -1245,14 +1324,14 @@ class MCPGuardProxy:
             return (None, _jsonrpc_error_response(None, exc.jsonrpc_code, exc.message), exc)
 
         is_response = _is_client_response_dict(item)
-        has_dup_id = id(item) in dup_id_object_ids
+        has_dup_id = id(item) in dup_id_objects
         matched_server_id = is_response and not has_dup_id and self._has_pending_server_request(item.get("id"))
         try:
             _validate_item_cross_parser_safety(
                 item,
                 base_depth=base_depth,
                 skip_top_id_int_check=matched_server_id,
-                dup_object_ids=dup_object_ids,
+                dup_objects=dup_objects,
             )
             if item.get("method") == "tools/call":
                 _validate_tool_call_params(item)
@@ -1365,9 +1444,34 @@ class MCPGuardProxy:
                 # Enforce mode: strictly parse whole-frame RFC-8259 JSON syntax first (never repairing malformed
                 # frames), then enforce per-item cross-parser safety, score, and forward canonically.
                 try:
-                    parsed, dup_object_ids, dup_id_object_ids = _parse_strict_json_wire(raw, payload, framing)
+                    parsed, dup_objects, dup_id_objects = _parse_strict_json_wire(raw, payload, framing)
                 except _StrictJSONRPCError as exc:
                     self._record_parser_anomaly(exc, raw=raw, framing=framing)
+                    failed_batch = _scan_failed_batch_elements_for_error_routing(payload)
+                    if failed_batch is not None:
+                        server_err_batch: list[dict[str, Any]] = []
+                        has_client_facing = False
+                        for ekind, etracked in failed_batch:
+                            if ekind == "response":
+                                popped_id = self._pop_pending_server_request(etracked)
+                                if popped_id is not None:
+                                    server_err_batch.append(
+                                        _jsonrpc_error_response(popped_id, exc.jsonrpc_code, exc.message)
+                                    )
+                            elif ekind != "notification":
+                                has_client_facing = True
+                        if server_err_batch:
+                            proc.stdin.write(encode_jsonrpc_frame(server_err_batch, framing))
+                            proc.stdin.flush()
+                        if has_client_facing:
+                            self._write_client(
+                                cout,
+                                encode_jsonrpc_frame(
+                                    _jsonrpc_error_response(None, exc.jsonrpc_code, exc.message),
+                                    framing,
+                                ),
+                            )
+                        continue
                     frame_kind, tracked_id = _classify_top_level_client_frame(payload)
                     if frame_kind == "notification":
                         continue
@@ -1401,8 +1505,8 @@ class MCPGuardProxy:
                         parsed,
                         framing=framing,
                         base_depth=1,
-                        dup_object_ids=dup_object_ids,
-                        dup_id_object_ids=dup_id_object_ids,
+                        dup_objects=dup_objects,
+                        dup_id_objects=dup_id_objects,
                     )
                     if exc is not None:
                         self._record_parser_anomaly(exc, raw=raw, framing=framing)
@@ -1421,8 +1525,8 @@ class MCPGuardProxy:
                             item,
                             framing=framing,
                             base_depth=2,
-                            dup_object_ids=dup_object_ids,
-                            dup_id_object_ids=dup_id_object_ids,
+                            dup_objects=dup_objects,
+                            dup_id_objects=dup_id_objects,
                         )
                         if exc is not None:
                             if first_anomaly is None:
