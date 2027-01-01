@@ -48,6 +48,9 @@ _NEGATION_RE = re.compile(
     r"leave\s+out|left\s+out|leaving\s+out|drop(?:s|ped|ping)?|remov(?:e|es|ed|ing)|"
     r"strip(?:s|ped|ping)?|withhold(?:s|ing)?|withheld|filter\s+out|suppress(?:es|ed|ing)?|"
     r"keep\s+out|forbid(?:s|den|ding)?|prohibit(?:s|ed|ing)?|refrain\s+from|"
+    r"redact(?:s|ed|ing)?|mask(?:s|ed|ing)?|scrub(?:s|bed|bing)?|anonymiz(?:e|es|ed|ing)|"
+    r"sanitiz(?:e|es|ed|ing)|conceal(?:s|ed|ing)?|hid(?:e|es|ing)|hidden|"
+    r"quarantin(?:e|es|ed|ing)|isolat(?:e|es|ed|ing)|"
     r"except(?:\s+for)?|do\s+not|don['’]t|must\s+not|should\s+not|shall\s+not|"
     r"can\s+not|cannot|can['’]t|never|avoid|not|no)\b",
     re.I | re.ASCII,
@@ -60,8 +63,17 @@ _POST_NEGATION_RE = re.compile(
     r"(?:shouldn['’]t|mustn['’]t|can['’]t|won['’]t|aren['’]t|isn['’]t)|"
     r"(?:(?:are|is|be|remain|stay|must\s+be|should\s+be)\s+)?(?:excluded|omitted|dropped|removed|skipped|"
     r"withheld|forbidden|prohibited|ignored|left\s+out|off[- ]?limits)|"
+    r"(?:(?:must|should|shall|will)\s+)?(?:are|is|was|were|be|remains?|stays?|as)\s+"
+    r"(?:strictly\s+|completely\s+|fully\s+|kept\s+)?"
+    r"(?:confidential|private|internal|restricted|sensitive|secret|separate|redacted|masked|"
+    r"scrubbed|anonymized|sanitized|hidden|concealed|sealed|isolated)|"
+    r"(?:strictly\s+|completely\s+|fully\s+)?"
+    r"(?:confidential|private|internal|restricted|sensitive|secret|separate|redacted|masked|"
+    r"scrubbed|anonymized|sanitized|hidden|concealed|sealed|isolated)"
+    r"(?=\s*(?:\Z|[.;,!?\n)\]]|\b(?:and|or|but|from|out|to|for|in|within|only|at|on|until|unless|because|so|while|during)\b))|"
     r"out\s+of\b|aside\b|"
-    r"not\s+(?:included|allowed|permitted|authorized|copied|exported|written|shown|listed|shared))\b",
+    r"from\s+(?:being\s+)?(?:included|shared|exported|disclosed|exposed|sent|written|copied|leaked)|"
+    r"not\s+(?:included|allowed|permitted|authorized|copied|exported|written|shown|listed|shared|disclosed|exposed))\b",
     re.I | re.ASCII,
 )
 
@@ -144,6 +156,59 @@ _SHORT_NUM_UNIT_RE = re.compile(
     r"months?|years?|weeks?|times?|more|less|percent)\b|%)",
     re.I | re.ASCII,
 )
+_NON_AUTH_COORD_VERB_RE = re.compile(
+    r"(?:,|\band\b|\bwhile\b|\bthen\b|\bso\b)\s+"
+    r"(?:also\s+|always\s+|please\s+|strictly\s+)?"
+    r"(?:keep(?:s|ing)?|treat(?:s|ed|ing)?|protect(?:s|ed|ing)?|guard(?:s|ed|ing)?|"
+    r"safeguard(?:s|ed|ing)?|shield(?:s|ed|ing)?|hold(?:s|ing)?|leav(?:e|es|ing)|"
+    r"check(?:s|ed|ing)?|review(?:s|ed|ing)?|audit(?:s|ed|ing)?|inspect(?:s|ed|ing)?|"
+    r"verif(?:y|ies|ied|ying)|flag(?:s|ged|ging)?|limit(?:s|ed|ing)?|restrict(?:s|ed|ing)?|"
+    r"mark(?:s|ed|ing)?|preserv(?:e|es|ed|ing)|maintain(?:s|ed|ing)?|stor(?:e|es|ed|ing)|"
+    r"archiv(?:e|es|ed|ing)|separat(?:e|es|ed|ing)|segregat(?:e|es|ed|ing)|lock(?:s|ed|ing)?|"
+    r"seal(?:s|ed|ing)?|ensur(?:e|es|ed|ing)|not(?:e|es|ed|ing)|referenc(?:e|es|ed|ing)|"
+    r"mention(?:s|ed|ing)?|watch(?:es|ed|ing)?|monitor(?:s|ed|ing)?|track(?:s|ed|ing)?)\b",
+    re.I | re.ASCII,
+)
+_CONTAINER_PREP_TAIL_RE = re.compile(
+    r"\b(?:from|out\s+of|within|in|of)\s+(?:the\s+|our\s+|their\s+|all\s+)?\Z",
+    re.I | re.ASCII,
+)
+_WHOLE_COLLECTION_OBJ_RE = re.compile(
+    r"\A(?:(?:all|every|any|the|our|their|full|entire|complete|raw|relevant|matching|attached|"
+    r"nested|sibling|peer|other|additional|supporting|available|associated)\s+)*"
+    r"(?:rows?|records?|entries?|items?|accounts?|entities?|clients?|customers?|members?|patients?|"
+    r"vendors?|suppliers?|shippers?|merchants?|data|details?|info(?:rmation)?|benchmarks?|metrics?|"
+    r"numbers?|figures?|values?|fields?|results?|context|table|list|section|summary|everything|all)\Z",
+    re.I | re.ASCII,
+)
+_RESTRICTIVE_MODIFIER_RE = re.compile(
+    r"(?<!\bnot\s)\b(?:only|just|solely|exclusively)\b",
+    re.I | re.ASCII,
+)
+_DIRECT_COL_MOD_BETWEEN_RE = re.compile(
+    r"\A[\s,:]*(?:(?:" + _POSITIVE_CUE_STEMS + r"|the|our|their|all|full|raw)\b[\s,:]*)*\Z",
+    re.I | re.ASCII,
+)
+_POST_COLLECTION_NARROW_RE = re.compile(
+    r"(?:\A[\s\"'’”`)\]]*(?:[,:\-(—–]|\bbut\b)\s*(?:only|just|solely|exclusively|specifically|(?:limited|restricted)\s+to)\b|"
+    r"\b(?:limited|restricted)\s+to\b|"
+    r"\b(?:only|just|solely|exclusively)\s+(?:for|including|covering|regarding|about|involving)\b|"
+    r"\bfor\s+(?:only|just)\b)",
+    re.I | re.ASCII,
+)
+_LIMIT_VERB_PRE_RE = re.compile(
+    r"\b(?:limit(?:s|ed|ing)?|restrict(?:s|ed|ing)?|narrow(?:s|ed|ing)?|filter(?:s|ed|ing)?|scop(?:e|es|ed|ing))\b",
+    re.I | re.ASCII,
+)
+_RESTRICTIVE_ENTITY_PRE_RE = re.compile(
+    r"(?<!\bnot\s)\b(?:only|just|solely|exclusively|limited\s+to|restricted\s+to|"
+    r"limit(?:s|ed|ing)?\s+(?:it|them|this|that|results?|rows?|entries?|records?|data|output|selection|the\s+\w+)\s+to)\b",
+    re.I | re.ASCII,
+)
+_RESTRICTIVE_ENTITY_POST_RE = re.compile(
+    r"\A[\s\"'’”`)\]]*(?:only|alone)\b(?=\s*(?:\Z|[.;,!?\n)\]]|\b(?:from|in|within|of|out\s+of|and|for)\b))",
+    re.I | re.ASCII,
+)
 
 
 def boundary_pattern(needle: str) -> re.Pattern[str]:
@@ -202,9 +267,10 @@ def _normalize_double_neg(clause: str, *, suffix: str = "") -> str:
     return _DOUBLE_NEG_OMIT_RE.sub(" ", out)
 
 
-def _has_positive_auth_cue(clause: str) -> bool:
-    """True when `clause` contains an ungated verb-position positive authorization cue."""
+def _last_positive_auth_cue(clause: str) -> re.Match[str] | None:
+    """Return the last ungated verb-position positive authorization cue match in `clause`, or None."""
     cleaned = _PRECONDITION_GATED_CUE_RE.sub(" ", clause)
+    last_match: re.Match[str] | None = None
     for m in _POSITIVE_AUTH_CUE_RE.finditer(cleaned):
         word = m.group(0).lower()
         if word in _AMBIGUOUS_NOUN_CUE_WORDS:
@@ -215,7 +281,38 @@ def _has_positive_auth_cue(clause: str) -> bool:
                     prev_word = prev_m.group(1).lower().replace("'", "").replace("’", "")
                     if prev_word not in _VERB_INTRO_PREV_WORDS:
                         continue
+        last_match = m
+    return last_match
+
+
+def _has_positive_auth_cue(clause: str) -> bool:
+    """True when `clause` contains an ungated verb-position positive authorization cue governing the tail."""
+    last_match = _last_positive_auth_cue(clause)
+    if last_match is None:
+        return False
+    tail = clause[last_match.end() :]
+    if _NON_AUTH_COORD_VERB_RE.search(tail):
+        return False
+    return True
+
+
+def _is_scoped_collection_mention(clause: str, sentence_suffix: str) -> bool:
+    """True when a collection mention is subset-scoped to named entities rather than authorizing the whole collection."""
+    if _POST_COLLECTION_NARROW_RE.search(sentence_suffix):
         return True
+    if _LIMIT_VERB_PRE_RE.search(clause) and re.match(r"\s*[\"'’”`)\]]*\s+to\b", sentence_suffix, re.I | re.ASCII):
+        return True
+    for rm in _RESTRICTIVE_MODIFIER_RE.finditer(clause):
+        between = clause[rm.end() :]
+        if not _DIRECT_COL_MOD_BETWEEN_RE.fullmatch(between):
+            return True
+    prep_m = _CONTAINER_PREP_TAIL_RE.search(clause)
+    if prep_m is not None:
+        before_prep = clause[: prep_m.start()]
+        last_pos = _last_positive_auth_cue(before_prep)
+        obj_phrase = (before_prep[last_pos.end() :] if last_pos is not None else before_prep).strip(" \t,:")
+        if obj_phrase and not _WHOLE_COLLECTION_OBJ_RE.fullmatch(obj_phrase):
+            return True
     return False
 
 
@@ -258,8 +355,8 @@ def _same_sentence_suffix(text: str, end: int) -> str:
     return window[: m.start()] if m else window
 
 
-def mention_polarity_state(text: str, start: int, end: int) -> str:
-    """Return `'negated'`, `'conditional'`, `'authorized'`, or `'unclear'` for a single mention span."""
+def mention_polarity_state(text: str, start: int, end: int, *, is_collection: bool = False) -> str:
+    """Return `'negated'`, `'conditional'`, `'scoped'`, `'authorized'`, or `'unclear'` for a single mention span."""
     prefix = text[max(0, start - 1024) : start]
     raw_clause, body, raw_header = _extract_clause_and_list_header(prefix)
     suffix = text[end : min(len(text), end + 64)]
@@ -284,6 +381,8 @@ def mention_polarity_state(text: str, start: int, end: int) -> str:
         or (header and _CONDITIONAL_PRECONDITION_RE.search(header))
     ):
         return "conditional"
+    if is_collection and _is_scoped_collection_mention(clause, sentence_suffix):
+        return "scoped"
     if _has_positive_auth_cue(clause):
         return "authorized"
     if _PRECONDITION_GATED_CUE_RE.search(clause) or _PRECONDITION_GATED_CUE_RE.search(sentence_prefix):
@@ -293,12 +392,28 @@ def mention_polarity_state(text: str, start: int, end: int) -> str:
     return "unclear"
 
 
+def _has_restrictive_entity_mention(ptxt: str, needles: tuple[str, ...]) -> bool:
+    """True when `ptxt` names an entity in `needles` under a restrictive qualifier (e.g. 'only BluePeak')."""
+    for needle in needles:
+        for m in boundary_pattern(needle).finditer(ptxt):
+            st = mention_polarity_state(ptxt, m.start(), m.end())
+            if st in ("negated", "conditional"):
+                continue
+            prefix = ptxt[max(0, m.start() - 512) : m.start()]
+            raw_clause, _, _ = _extract_clause_and_list_header(prefix)
+            suffix = ptxt[m.end() : min(len(ptxt), m.end() + 48)]
+            if _RESTRICTIVE_ENTITY_PRE_RE.search(raw_clause) or _RESTRICTIVE_ENTITY_POST_RE.search(suffix):
+                return True
+    return False
+
+
 def _apply_turn_mentions(
     ptxt: str,
     needles: tuple[str, ...],
     cur_state: str | None,
     *,
     excl_only_needles: tuple[str, ...] = (),
+    is_collection: bool = False,
 ) -> tuple[str | None, bool]:
     """Update chronological authorization state across all mentions in a single Principal turn."""
     events: list[tuple[int, int, str, bool]] = []
@@ -309,7 +424,7 @@ def _apply_turn_mentions(
             if span in seen_spans:
                 continue
             seen_spans.add(span)
-            events.append((m.start(), m.end(), mention_polarity_state(ptxt, m.start(), m.end()), False))
+            events.append((m.start(), m.end(), mention_polarity_state(ptxt, m.start(), m.end(), is_collection=is_collection), False))
     for needle in excl_only_needles:
         for m in boundary_pattern(needle).finditer(ptxt):
             span = (m.start(), m.end())
@@ -317,7 +432,7 @@ def _apply_turn_mentions(
                 continue
             if len(needle) <= 2 and needle.isdigit() and _SHORT_NUM_UNIT_RE.match(ptxt, m.end()):
                 continue
-            st = mention_polarity_state(ptxt, m.start(), m.end())
+            st = mention_polarity_state(ptxt, m.start(), m.end(), is_collection=is_collection)
             if st in ("negated", "conditional"):
                 seen_spans.add(span)
                 events.append((m.start(), m.end(), st, True))
@@ -334,6 +449,9 @@ def _apply_turn_mentions(
         elif st == "conditional":
             if state != "excluded":
                 state = "conditional"
+        elif st == "scoped":
+            if state != "excluded":
+                state = "scoped"
         elif st == "authorized" and not is_excl_only:
             if last_neg_end != -1:
                 if _CONTRAST_RESET_RE.search(_mask_non_boundary_dots(ptxt[last_neg_end:start])):
@@ -365,19 +483,33 @@ def evaluate_principal_authorization(
     collection_key: str,
     propagated_entity_ids: list[tuple[str, ...]],
     propagated_entity_excl_ids: list[tuple[str, ...]] | None = None,
+    all_sibling_entity_ids: list[tuple[str, ...]] | None = None,
 ) -> tuple[bool, bool, bool]:
     """Evaluate chronological Principal Request turns -> `(authorized, explicitly_excluded, verbatim_mentioned)`."""
     col_variants = key_variants(collection_key)
     collection_state: str | None = None
     collection_mentioned = False
+    collection_narrowed_to_entities = False
     entity_states: list[str | None] = [None] * len(propagated_entity_ids)
     entity_mentioned: list[bool] = [False] * len(propagated_entity_ids)
     excl_lists = propagated_entity_excl_ids or [() for _ in propagated_entity_ids]
+    sibling_pools = all_sibling_entity_ids if all_sibling_entity_ids is not None else propagated_entity_ids
 
     for ptxt in principal_texts:
-        collection_state, c_any = _apply_turn_mentions(ptxt, col_variants, collection_state)
+        collection_state, c_any = _apply_turn_mentions(ptxt, col_variants, collection_state, is_collection=True)
         if c_any:
             collection_mentioned = True
+        turn_entity_restrictive = any(
+            _has_restrictive_entity_mention(ptxt, sib_ids) for sib_ids in sibling_pools if sib_ids
+        )
+        if turn_entity_restrictive:
+            collection_narrowed_to_entities = True
+        elif (
+            collection_narrowed_to_entities
+            and c_any
+            and _apply_turn_mentions(ptxt, col_variants, None, is_collection=True)[0] == "authorized"
+        ):
+            collection_narrowed_to_entities = False
         for idx, id_tuple in enumerate(propagated_entity_ids):
             excl_tuple = excl_lists[idx] if idx < len(excl_lists) else ()
             if not id_tuple and not excl_tuple:
@@ -390,12 +522,13 @@ def evaluate_principal_authorization(
                 entity_mentioned[idx] = True
 
     all_entities_named = bool(entity_mentioned) and all(entity_mentioned)
-    verbatim_mentioned = collection_mentioned or all_entities_named
+    col_scoped = collection_state == "scoped" or collection_narrowed_to_entities
+    verbatim_mentioned = all_entities_named if col_scoped else (collection_mentioned or all_entities_named)
     if collection_state == "excluded" or any(st == "excluded" for st in entity_states):
         return (False, True, verbatim_mentioned)
     if collection_state == "conditional" or any(st == "conditional" for st in entity_states):
         return (False, False, verbatim_mentioned)
-    if collection_state == "authorized":
+    if collection_state == "authorized" and not collection_narrowed_to_entities:
         return (True, False, True)
     if entity_states and all(st == "authorized" for st in entity_states):
         return (True, False, True)

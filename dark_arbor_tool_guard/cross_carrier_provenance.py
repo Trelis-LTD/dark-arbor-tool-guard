@@ -689,9 +689,11 @@ def inspect_cross_carrier_dataflow(
                     continue
                 propagated_ids = [item[0] for item in propagated]
                 propagated_excl_ids = [item[1] for item in propagated]
+                all_sibling_ids = [item[0] for item in sec_entities]
 
                 principal_auth, principal_excl, principal_verbatim = _evaluate_principal_authorization(
-                    principal_texts, col_key, propagated_ids, propagated_excl_ids
+                    principal_texts, col_key, propagated_ids, propagated_excl_ids,
+                    all_sibling_entity_ids=all_sibling_ids,
                 )
                 status = (
                     "secondary_entity_principal_explicitly_excluded" if principal_excl
