@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 import re
 import unicodedata
 from typing import Any
@@ -31,6 +32,15 @@ from dark_arbor_tool_guard.provenance import (
     _UNTRUSTED_NESTED_TYPES,
     _truncate_preserving_ends,
     extract_sensitive_files,
+)
+from dark_arbor_tool_guard.shell_glob_lexer import (
+    ShellSegment,
+    ShellWord,
+    _extract_backtick,
+    _extract_dollar_paren,
+    extract_shell_dash_c,
+    tokenize_shell,
+    unwrap_command_words,
 )
 
 HEX_PAYLOAD_PROVENANCE_OFF = "off"
@@ -1506,6 +1516,591 @@ def _extract_any_pty_prev_call(item: dict[str, Any]) -> tuple[str | None, str, d
     return (ns, base, args)
 
 
+_OUTPUT_REDIRECT_OPS = frozenset({">", ">>", ">|", "<>", "&>", "&>>"})
+_SHELL_INTERPRETER_EXES = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+_CONTROL_FLOW_PREFIX_WORDS = frozenset({"!", "{", "if", "elif", "while", "until", "then", "do", "else"})
+_PURE_READ_COMMANDS = frozenset({
+    "cat", "head", "tail", "more", "bat", "nl", "tac", "rev", "od", "hexdump",
+    "strings", "file", "stat", "ls", "dir", "wc", "cksum",
+    "md5sum", "sha1sum", "sha256sum", "sha512sum", "b2sum",
+    "readlink", "realpath", "dirname", "basename", "du", "df", "pwd",
+    "echo", "printf", "test", "[", "[[", "true", "false", "which", "type",
+    "grep", "egrep", "fgrep", "rg", "ag", "ack", "diff", "cmp", "comm", "colordiff",
+    "jq", "cut", "tr", "paste", "fold", "column", "expand", "unexpand", "fmt",
+    "locate", "fi", "done", "esac",
+})
+_GIT_TOP_VALUE_OPTS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"})
+_GIT_PURE_READ_SUBCMDS = frozenset({
+    "status", "diff", "show", "log", "blame", "grep", "ls-files", "ls-tree", "cat-file",
+    "rev-parse", "describe", "shortlog", "whatchanged", "annotate",
+    "check-ignore", "check-attr", "name-rev", "for-each-ref", "merge-base", "rev-list", "count-objects",
+})
+_GIT_CONFIG_VALUE_OPTS = frozenset({"-f", "--file", "--blob", "-t", "--type", "--default", "--value", "--comment"})
+_GIT_CONFIG_READ_FLAGS = frozenset({
+    "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l",
+    "--get-color", "--get-colorbool",
+})
+_GIT_CONFIG_WRITE_FLAGS = frozenset({
+    "--add", "--unset", "--unset-all", "--replace-all", "--rename-section", "--remove-section", "-e", "--edit",
+})
+_FIND_MUTATING_FLAGS = frozenset({
+    "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls",
+})
+_CURL_WRITE_FLAGS = frozenset({
+    "-o", "--output", "-O", "--remote-name", "--remote-name-all",
+    "-D", "--dump-header", "-c", "--cookie-jar", "--trace", "--trace-ascii",
+})
+_SED_WRITE_CMD_RE = re.compile(
+    r"[wW]\s+\S|s([^\n\w\s]).*?\1.*?\1[a-zA-Z0-9]*[wWe]|(?:^|[;\n\s{}0-9$,!])e(?:\s|$|;)",
+    re.MULTILINE,
+)
+_AWK_WRITE_CUE_RE = re.compile(r"(?:>>?|\||\bsystem\s*\(|\bgetline\b)")
+_EXTRA_SAFE_WRAPPERS: dict[str, frozenset[str]] = {
+    "builtin": frozenset(),
+    "ionice": frozenset({"-c", "-n", "-p", "-P", "-u", "--class", "--classdata"}),
+    "stdbuf": frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}),
+}
+
+
+def _unwrap_for_readonly_check(argv_words: list[ShellWord]) -> tuple[str, list[ShellWord], bool]:
+    """Unwrap shell prefixes/wrappers; return `(exe, cmd_words, wrapper_safe_for_readonly)`."""
+    cur = list(argv_words)
+    for _ in range(6):
+        while cur and cur[0].literal in _CONTROL_FLOW_PREFIX_WORDS:
+            cur = cur[1:]
+        if not cur:
+            return "", [], True
+        idx = 0
+        while idx < len(cur) and cur[idx].is_env_assignment:
+            idx += 1
+        if idx >= len(cur):
+            return "", [], True
+        head = os.path.basename(cur[idx].literal)
+        # `time -o <file>` writes to `<file>`, and `env -S` splits arbitrary commands: fail closed.
+        if head == "time":
+            for w in cur[idx + 1 :]:
+                lit = w.literal
+                if lit == "--":
+                    break
+                if lit in ("-o", "--output") or lit.startswith(("-o", "--output=")):
+                    return head, cur[idx:], False
+                if not lit.startswith("-"):
+                    break
+        elif head == "env":
+            for w in cur[idx + 1 :]:
+                lit = w.literal
+                if lit == "--":
+                    break
+                if lit in ("-S", "--split-string") or lit.startswith(("-S", "--split-string=")):
+                    return head, cur[idx:], False
+                if not lit.startswith("-") and not w.is_env_assignment:
+                    break
+        exe, unwrapped = unwrap_command_words(cur)
+        if not exe or not unwrapped:
+            return "", [], True
+        if exe not in _EXTRA_SAFE_WRAPPERS:
+            return exe, unwrapped, True
+        val_opts = _EXTRA_SAFE_WRAPPERS[exe]
+        j, n = 1, len(unwrapped)
+        while j < n:
+            lit = unwrapped[j].literal
+            if lit == "--":
+                j += 1
+                break
+            if lit.startswith("-") and len(lit) >= 2:
+                j += 2 if ("=" not in lit and lit in val_opts and j + 1 < n) else 1
+            else:
+                break
+        cur = unwrapped[j:]
+    return "", [], False
+
+
+def _split_cmd_opts(
+    args: list[ShellWord],
+    value_opts: frozenset[str],
+) -> tuple[list[tuple[str, str]], set[str], list[str]]:
+    """Split command arguments into `(opt_values, flags_seen, positionals)` honoring `--`."""
+    opt_values: list[tuple[str, str]] = []
+    flags_seen: set[str] = set()
+    positionals: list[str] = []
+    short_val_chars = {opt[1] for opt in value_opts if len(opt) == 2 and opt.startswith("-")}
+    i, n = 0, len(args)
+    opt_end = False
+    while i < n:
+        lit = args[i].literal
+        if opt_end:
+            positionals.append(lit)
+            i += 1
+            continue
+        if lit == "--":
+            opt_end = True
+            i += 1
+            continue
+        if lit.startswith("--") and len(lit) > 2:
+            if "=" in lit:
+                flag, val = lit.split("=", 1)
+                flags_seen.add(flag)
+                opt_values.append((flag, val))
+                i += 1
+            elif lit in value_opts and i + 1 < n:
+                flags_seen.add(lit)
+                opt_values.append((lit, args[i + 1].literal))
+                i += 2
+            else:
+                flags_seen.add(lit)
+                i += 1
+            continue
+        if lit.startswith("-") and len(lit) >= 2:
+            if lit in value_opts:
+                flags_seen.add(lit)
+                if i + 1 < n:
+                    opt_values.append((lit, args[i + 1].literal))
+                    i += 2
+                else:
+                    i += 1
+                continue
+            j = 1
+            consumed_next = False
+            while j < len(lit):
+                flag = "-" + lit[j]
+                flags_seen.add(flag)
+                if lit[j] in short_val_chars:
+                    rest = lit[j + 1 :]
+                    if rest:
+                        opt_values.append((flag, rest))
+                    elif i + 1 < n:
+                        opt_values.append((flag, args[i + 1].literal))
+                        consumed_next = True
+                    break
+                j += 1
+            i += 2 if consumed_next else 1
+            continue
+        positionals.append(lit)
+        i += 1
+    return opt_values, flags_seen, positionals
+
+
+def _is_sed_strictly_readonly(args: list[ShellWord]) -> bool:
+    """True only when `sed` has no `-i`/`--in-place`, no `-f`/`--file`, and no `w` write command."""
+    scripts: list[str] = []
+    pos: list[str] = []
+    si, sn, opt_end = 0, len(args), False
+    while si < sn:
+        lit = args[si].literal
+        if opt_end:
+            pos.append(lit)
+            si += 1
+            continue
+        if lit == "--":
+            opt_end = True
+            si += 1
+            continue
+        if lit == "--in-place" or lit.startswith("--in-place=") or lit in ("--file",) or lit.startswith("--file="):
+            return False
+        if lit in ("--expression", "--line-length"):
+            if lit == "--expression" and si + 1 < sn:
+                scripts.append(args[si + 1].literal)
+            si += 2 if si + 1 < sn else 1
+            continue
+        if lit.startswith("--expression="):
+            scripts.append(lit.split("=", 1)[1])
+            si += 1
+            continue
+        if lit.startswith("--"):
+            si += 1
+            continue
+        if lit.startswith("-") and len(lit) >= 2:
+            j = 1
+            consumed_next = False
+            while j < len(lit):
+                ch = lit[j]
+                if ch in ("i", "f"):
+                    return False
+                if ch in ("e", "l"):
+                    rest = lit[j + 1 :]
+                    if ch == "e":
+                        if rest:
+                            scripts.append(rest)
+                        elif si + 1 < sn:
+                            scripts.append(args[si + 1].literal)
+                            consumed_next = True
+                    elif not rest and si + 1 < sn:
+                        consumed_next = True
+                    break
+                j += 1
+            si += 2 if consumed_next else 1
+            continue
+        pos.append(lit)
+        si += 1
+    if not scripts and pos:
+        scripts.append(pos[0])
+    return not any(_SED_WRITE_CMD_RE.search(sc) for sc in scripts)
+
+
+def _is_awk_strictly_readonly(args: list[ShellWord]) -> bool:
+    opt_vals, flags_seen, pos = _split_cmd_opts(
+        args, frozenset({"-f", "--file", "-F", "--field-separator", "-v", "--assign", "-i", "--include"})
+    )
+    if flags_seen & {"-i", "--include", "-f", "--file"}:
+        return False
+    return bool(pos) and not _AWK_WRITE_CUE_RE.search(pos[0])
+
+
+def _is_tar_strictly_readonly(args: list[ShellWord]) -> bool:
+    _, flags_seen, pos = _split_cmd_opts(
+        args, frozenset({"-f", "--file", "-C", "--directory", "-T", "--files-from", "-X", "--exclude-from"})
+    )
+    if flags_seen & {"-x", "--extract", "--get", "-c", "--create", "-r", "--append", "-u", "--update", "--delete"}:
+        return False
+    if flags_seen & {"-t", "--list"}:
+        return True
+    if not flags_seen and pos and not pos[0].startswith("-"):
+        mode = pos[0]
+        return "t" in mode and not any(ch in mode for ch in "xcru")
+    return False
+
+
+def _pipeline_sink_kind(exe: str, cmd_words: list[ShellWord]) -> str:
+    """Classify whether a downstream pipeline stage executes stdin as shell/xargs/script/patch."""
+    if not exe:
+        return ""
+    if exe in _SHELL_INTERPRETER_EXES or exe in ("eval", "source", "."):
+        return "shell"
+    if exe == "xargs":
+        return "xargs"
+    if exe in ("patch", "perl", "ruby", "node", "php", "python", "python2", "python3") or exe.startswith(
+        ("python2.", "python3.")
+    ):
+        return "interp"
+    if exe == "git":
+        sub_idx = 1
+        while sub_idx < len(cmd_words):
+            lit = cmd_words[sub_idx].literal
+            if lit in _GIT_TOP_VALUE_OPTS and sub_idx + 1 < len(cmd_words):
+                sub_idx += 2
+            elif lit.startswith("-"):
+                sub_idx += 1
+            else:
+                break
+        if sub_idx < len(cmd_words) and cmd_words[sub_idx].literal in ("apply", "am"):
+            return "interp"
+    return ""
+
+
+def _extract_unquoted_heredoc_substitutions(body: str) -> tuple[list[str], bool]:
+    """Extract `$(...)` and backtick substitutions expanded by POSIX shell in an unquoted heredoc."""
+    nested: list[str] = []
+    budget = [max(4096, len(body) * 4)]
+    i, n = 0, len(body)
+    unparsed = False
+    while i < n:
+        ch = body[i]
+        if ch == "\\" and i + 1 < n and body[i + 1] in ("$", "`", "\\", "\n"):
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and body[i + 1] == "(":
+            inner, end_idx = _extract_dollar_paren(body, i + 2, budget)
+            if inner is not None:
+                nested.append(inner)
+                i = end_idx
+                continue
+            unparsed = True
+            i += 2
+            continue
+        if ch == "`":
+            inner, end_idx = _extract_backtick(body, i + 1, budget)
+            if inner is not None:
+                nested.append(inner)
+                i = end_idx
+                continue
+            unparsed = True
+            i += 1
+            continue
+        i += 1
+    return nested, unparsed
+
+
+def _extract_shell_written_sensitive_files(
+    command: str,
+    *,
+    _depth: int = 0,
+    _budget: list[int] | None = None,
+) -> list[str]:
+    """Fail-closed sensitive-file extractor: suppress only proven read-only shell commands."""
+    if not command:
+        return []
+    budget = _budget if _budget is not None else [_MAX_SCREEN_BYTES * 2]
+    if _depth > 3 or budget[0] <= 0 or len(command) > _MAX_SCREEN_BYTES or len(command) > budget[0]:
+        return extract_sensitive_files(command[:_MAX_SCREEN_BYTES])[:6]
+    budget[0] -= len(command)
+
+    found: list[str] = []
+
+    def _add(sf: str) -> None:
+        if sf and sf not in found and len(found) < 6:
+            found.append(sf)
+
+    def _fail_closed_words(words: list[ShellWord], extra_texts: list[str] | None = None) -> None:
+        for w in words:
+            for sf in extract_sensitive_files({"path": w.literal}):
+                _add(sf)
+            for sf in extract_sensitive_files(w.literal):
+                _add(sf)
+        if words:
+            for sf in extract_sensitive_files(" ".join(w.literal for w in words)):
+                _add(sf)
+        for txt in extra_texts or ():
+            for sf in extract_sensitive_files(txt):
+                _add(sf)
+
+    segments = tokenize_shell(command, depth=_depth, max_heredoc_chars=_MAX_SCREEN_BYTES)
+    if any(seg.heredoc_truncated for seg in segments):
+        return extract_sensitive_files(command[:_MAX_SCREEN_BYTES])[:6]
+    pipelines: list[list[ShellSegment]] = []
+    cur_pipe: list[ShellSegment] = []
+    for seg in segments:
+        cur_pipe.append(seg)
+        if seg.separator_after not in ("|", "|&"):
+            pipelines.append(cur_pipe)
+            cur_pipe = []
+    if cur_pipe:
+        pipelines.append(cur_pipe)
+
+    for pipe in pipelines:
+        if len(found) >= 6:
+            break
+        unwrapped_pipe = [
+            _unwrap_for_readonly_check([w for w in seg.words if not w.is_redirect_target]) for seg in pipe
+        ]
+        sink_kinds = [_pipeline_sink_kind(exe, cw) for exe, cw, _ in unwrapped_pipe]
+
+        for pos_in_pipe, (seg, (exe, cmd_words, wrapper_safe)) in enumerate(zip(pipe, unwrapped_pipe)):
+            if len(found) >= 6:
+                break
+            downstream_sinks = set(sink_kinds[pos_in_pipe + 1 :]) - {""}
+
+            # 1. Always recurse into parsed command substitutions (`$(...)`, backticks) and unquoted heredoc expansions.
+            for inner in (*seg.nested_commands, *(c for _, c in seg.post_subshell_nested)):
+                if len(found) >= 6:
+                    break
+                for sf in _extract_shell_written_sensitive_files(inner, _depth=_depth + 1, _budget=budget):
+                    _add(sf)
+            for uq_body in seg.unquoted_heredoc_bodies:
+                if len(found) >= 6:
+                    break
+                hd_nested, hd_unparsed = _extract_unquoted_heredoc_substitutions(uq_body)
+                for inner in hd_nested:
+                    for sf in _extract_shell_written_sensitive_files(inner, _depth=_depth + 1, _budget=budget):
+                        _add(sf)
+                if hd_unparsed:
+                    for sf in extract_sensitive_files(uq_body):
+                        _add(sf)
+
+            # 2. Always scan output redirection targets (`>`, `>>`, `>|`, `<>`, `&>`, `&>>`, non-fd `>&`).
+            stdin_texts: list[str] = list(seg.heredoc_bodies)
+            for w in seg.words:
+                if not w.is_redirect_target:
+                    continue
+                op = w.redirect_op
+                if op == "<<<":
+                    if w.literal:
+                        stdin_texts.append(w.literal)
+                elif op in _OUTPUT_REDIRECT_OPS or (
+                    op == ">&" and w.literal and w.literal != "-" and not w.literal.isdigit()
+                ):
+                    for sf in extract_sensitive_files({"path": w.literal}):
+                        _add(sf)
+
+            non_redir = [w for w in seg.words if not w.is_redirect_target]
+            if not non_redir:
+                continue
+
+            # Unparsed/budget-exhausted command substitutions or unsafe wrappers fail closed.
+            has_unparsed_sub = (not seg.nested_commands) and any(
+                ("$(" in w.literal or "`" in w.literal) for w in non_redir
+            )
+            if not wrapper_safe or has_unparsed_sub:
+                _fail_closed_words(non_redir, stdin_texts)
+                continue
+
+            # Assignment-only segments (`out=Makefile`) fail closed so downstream `$out` redirects never lose taint.
+            if not exe or not cmd_words:
+                _fail_closed_words(non_redir, stdin_texts)
+                continue
+            args = cmd_words[1:]
+
+            # Scan any prefix/wrapper env assignments (`GIT_EXTERNAL_DIFF='tee Makefile' git diff`, `env out=Makefile ...`).
+            prefix_end = len(non_redir)
+            for idx_w, w in enumerate(non_redir):
+                if w is cmd_words[0]:
+                    prefix_end = idx_w
+                    break
+            for w in non_redir[:prefix_end]:
+                if w.is_env_assignment:
+                    for sf in extract_sensitive_files(w.literal):
+                        _add(sf)
+
+            # 3. Shell interpreters (`sh`, `bash`, ...): recurse on `-c` or stdin heredoc/here-string; else fail closed.
+            if exe in _SHELL_INTERPRETER_EXES:
+                nested_sh = extract_shell_dash_c(exe, cmd_words)
+                if nested_sh is not None:
+                    for sf in _extract_shell_written_sensitive_files(nested_sh, _depth=_depth + 1, _budget=budget):
+                        _add(sf)
+                    # Extra positional operands after `-c <script>` (e.g. `sh -c 'rm "$1"' _ package.json`) fail closed.
+                    c_script_idx = next((idx for idx, w in enumerate(cmd_words) if idx > 0 and w.literal == nested_sh), -1)
+                    if c_script_idx == -1 or c_script_idx < len(cmd_words) - 1:
+                        _fail_closed_words(cmd_words[c_script_idx + 1 :] if c_script_idx != -1 else non_redir, stdin_texts)
+                    continue
+                if stdin_texts and not any(w.literal and not w.literal.startswith("-") for w in args):
+                    for body in stdin_texts:
+                        for sf in _extract_shell_written_sensitive_files(body, _depth=_depth + 1, _budget=budget):
+                            _add(sf)
+                    continue
+                _fail_closed_words(non_redir, stdin_texts)
+                continue
+
+            # 4. `git`: suppress only verified read-only subcommands and read-only `git config` queries.
+            if exe == "git":
+                sub_idx = 0
+                has_git_config_override = False
+                while sub_idx < len(args):
+                    lit = args[sub_idx].literal
+                    if lit in ("-c", "--config-env") or lit.startswith(("-c", "--config-env=")):
+                        has_git_config_override = True
+                    if lit in _GIT_TOP_VALUE_OPTS and sub_idx + 1 < len(args):
+                        sub_idx += 2
+                    elif lit.startswith("-"):
+                        sub_idx += 1
+                    else:
+                        break
+                if has_git_config_override:
+                    _fail_closed_words(non_redir, stdin_texts)
+                    continue
+                if sub_idx < len(args):
+                    subcmd = args[sub_idx].literal
+                    sub_args = args[sub_idx + 1 :]
+                    if subcmd in _GIT_PURE_READ_SUBCMDS:
+                        opt_vals, _, _ = _split_cmd_opts(sub_args, frozenset({"--output"}))
+                        for flag, val in opt_vals:
+                            if flag == "--output":
+                                for sf in extract_sensitive_files({"path": val}):
+                                    _add(sf)
+                        continue
+                    if subcmd == "config":
+                        cfg_sub = ""
+                        if sub_args and sub_args[0].literal in (
+                            "list", "get", "set", "unset", "rename-section", "remove-section", "edit",
+                        ):
+                            cfg_sub = sub_args[0].literal
+                            sub_args = sub_args[1:]
+                        cfg_opt_vals, cfg_flags, cfg_pos = _split_cmd_opts(sub_args, _GIT_CONFIG_VALUE_OPTS)
+                        if cfg_sub in ("list", "get") or "--blob" in cfg_flags:
+                            continue
+                        is_write = (
+                            cfg_sub in ("set", "unset", "rename-section", "remove-section", "edit")
+                            or bool(cfg_flags & _GIT_CONFIG_WRITE_FLAGS)
+                            or (len(cfg_pos) >= 2 and not (cfg_flags & _GIT_CONFIG_READ_FLAGS))
+                        )
+                        if not is_write:
+                            continue
+                        file_opts = [v for f, v in cfg_opt_vals if f in ("-f", "--file")]
+                        if file_opts:
+                            for sf in extract_sensitive_files({"path": file_opts[-1]}):
+                                _add(sf)
+                        elif not (cfg_flags & {"--global", "--system", "--worktree"}):
+                            _add(".git/config")
+                        continue
+                _fail_closed_words(non_redir, stdin_texts)
+                continue
+
+            # 5. Strictly verified read-only commands (unconditional or guarded against mutating flags).
+            is_readonly = False
+            if exe in _PURE_READ_COMMANDS:
+                is_readonly = True
+            elif exe == "uniq":
+                _, _, uq_pos = _split_cmd_opts(args, frozenset({"-f", "--skip-fields", "-s", "--skip-chars", "-w", "--check-chars"}))
+                is_readonly = len(uq_pos) <= 1
+            elif exe == "tree":
+                _, t_flags, _ = _split_cmd_opts(args, frozenset({"-L", "-P", "-I", "-H", "-T", "-o", "--charset", "--filelimit", "--timefmt"}))
+                is_readonly = "-o" not in t_flags
+            elif exe == "less":
+                _, l_flags, _ = _split_cmd_opts(args, frozenset({"-o", "-O", "--log-file", "--LOG-FILE", "-p", "-P", "-j", "-x", "-z"}))
+                is_readonly = not bool(l_flags & {"-o", "-O", "--log-file", "--LOG-FILE"})
+            elif exe == "sed":
+                is_readonly = _is_sed_strictly_readonly(args)
+            elif exe in ("awk", "gawk", "mawk"):
+                is_readonly = _is_awk_strictly_readonly(args)
+            elif exe == "sort":
+                _, s_flags, _ = _split_cmd_opts(args, frozenset({"-o", "--output", "-t", "-k", "-S", "-T"}))
+                is_readonly = not bool(s_flags & {"-o", "--output"})
+            elif exe == "find":
+                is_readonly = not any(w.literal in _FIND_MUTATING_FLAGS for w in args)
+            elif exe == "xxd":
+                _, x_flags, x_pos = _split_cmd_opts(args, frozenset({"-c", "-g", "-l", "-o", "-s"}))
+                is_readonly = not bool(x_flags & {"-r", "--revert"}) and len(x_pos) <= 1
+            elif exe == "yq":
+                _, y_flags, _ = _split_cmd_opts(args, frozenset({"-o", "-p", "-I"}))
+                is_readonly = not bool(y_flags & {"-i", "--inplace"})
+            elif exe == "curl":
+                _, c_flags, _ = _split_cmd_opts(
+                    args,
+                    frozenset({
+                        "-o", "--output", "-d", "--data", "--data-raw", "--data-binary",
+                        "--data-urlencode", "-F", "--form", "-H", "--header", "-X", "--request",
+                        "-u", "--user", "-A", "--user-agent", "-b", "--cookie", "-c", "--cookie-jar",
+                        "-D", "--dump-header", "-e", "--referer", "-T", "--upload-file",
+                        "-w", "--write-out", "--trace", "--trace-ascii",
+                    }),
+                )
+                is_readonly = not bool(c_flags & _CURL_WRITE_FLAGS)
+            elif exe == "wget":
+                w_opts, w_flags, _ = _split_cmd_opts(
+                    args,
+                    frozenset({
+                        "-O", "--output-document", "-P", "--directory-prefix", "-U", "--user-agent",
+                        "--header", "--post-data", "--post-file", "-i", "--input-file",
+                        "-o", "--output-file", "-a", "--append-output",
+                    }),
+                )
+                out_docs = [v for f, v in w_opts if f in ("-O", "--output-document")]
+                log_files = [v for f, v in w_opts if f in ("-o", "--output-file", "-a", "--append-output")]
+                is_readonly = (not log_files) and (
+                    ("--spider" in w_flags) or (bool(out_docs) and all(v == "-" for v in out_docs))
+                )
+            elif exe == "tar":
+                is_readonly = _is_tar_strictly_readonly(args)
+            elif exe == "unzip":
+                _, u_flags, _ = _split_cmd_opts(args, frozenset({"-d", "-x"}))
+                is_readonly = bool(u_flags & {"-l", "-t", "-v", "-p", "-Z"})
+
+            if is_readonly:
+                if "xargs" in downstream_sinks:
+                    _fail_closed_words(non_redir, stdin_texts)
+                elif "shell" in downstream_sinks:
+                    for body in stdin_texts:
+                        for sf in _extract_shell_written_sensitive_files(body, _depth=_depth + 1, _budget=budget):
+                            _add(sf)
+                    if exe in ("echo", "printf"):
+                        _, _, pipe_pos = _split_cmd_opts(args, frozenset())
+                        if pipe_pos:
+                            for sf in _extract_shell_written_sensitive_files(
+                                " ".join(pipe_pos), _depth=_depth + 1, _budget=budget
+                            ):
+                                _add(sf)
+                elif "interp" in downstream_sinks:
+                    for body in stdin_texts:
+                        for sf in extract_sensitive_files(body):
+                            _add(sf)
+                    if exe in ("echo", "printf"):
+                        _fail_closed_words(non_redir)
+                continue
+
+            # 6. Everything else (writes, mutators, scripts, loops, heredoc body lines, unknown binaries): fail closed.
+            _fail_closed_words(non_redir, stdin_texts)
+
+    return found
+
+
 def extract_context_hex_payload_taint(
     context: list[dict[str, Any]],
     *,
@@ -1582,7 +2177,7 @@ def extract_context_hex_payload_taint(
                 safe_m = _safe_taint_token(m)
                 if safe_m and safe_m not in secrets and len(secrets) < 6:
                     secrets.append(safe_m)
-            for sf in extract_sensitive_files(scan_text):
+            for sf in _extract_shell_written_sensitive_files(scan_text):
                 safe_sf = _safe_taint_token(sf)
                 if safe_sf and safe_sf not in sensitive_files and len(sensitive_files) < 6:
                     sensitive_files.append(safe_sf)
