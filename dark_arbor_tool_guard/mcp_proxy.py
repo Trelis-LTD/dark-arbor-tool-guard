@@ -1336,6 +1336,14 @@ class MCPGuardProxy:
                                 out_frames.append(_wrap_raw_jsonrpc_body(merged_body, done["framing"]))
                             break
                 if not matched:
+                    if not is_batch and mkey == "null" and self._pending_batch_merges:
+                        # A non-batching server rejected our forwarded batch array with a single id:null error:
+                        # release the oldest pending batch merge immediately alongside the server's error.
+                        done = self._pending_batch_merges.pop(0)
+                        done["raw_replies"].append(elem_raw)
+                        merged_body = b"[" + b",".join(done["raw_replies"]) + b"]"
+                        out_frames.append(_wrap_raw_jsonrpc_body(merged_body, done["framing"]))
+                        continue
                     unmatched.append(elem_raw)
         if unmatched:
             if len(unmatched) == len(slices):

@@ -1038,6 +1038,76 @@ for raw in sys.stdin.buffer:
         assert not t.is_alive()
 
 
+def test_enforce_mode_batch_merger_releases_blocked_reply_when_server_rejects_batch_with_null_id_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a non-batching server rejects a forwarded batch with a single id:null error, the blocked sibling flushes immediately."""
+    import os
+    import threading
+
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(state_dir))
+
+    srv = tmp_path / "no_batch_mcp.py"
+    srv.write_text(
+        r"""
+import json, sys
+
+stdout = sys.stdout.buffer
+for raw in sys.stdin.buffer:
+    s = raw.strip()
+    if not s:
+        continue
+    msg = json.loads(s.decode("utf-8"))
+    if isinstance(msg, list):
+        stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "batch not supported"}}).encode("utf-8") + b"\n")
+    else:
+        stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg.get("id"), "result": {"ok": True}}).encode("utf-8") + b"\n")
+    stdout.flush()
+""",
+        encoding="utf-8",
+    )
+
+    proxy = MCPGuardProxy(
+        server_name="no-batch",
+        command=[sys.executable, "-u", str(srv)],
+        backend="local",
+        mode="enforce",
+        local_url=DEAD_URL,
+    )
+
+    c_in_r, c_in_w = os.pipe()
+    c_out_r, c_out_w = os.pipe()
+
+    def _run_proxy() -> None:
+        with os.fdopen(c_in_r, "rb", buffering=0) as fin, os.fdopen(c_out_w, "wb", buffering=0) as fout:
+            proxy.run(client_in=fin, client_out=fout)
+
+    t = threading.Thread(target=_run_proxy, daemon=True)
+    t.start()
+    try:
+        with os.fdopen(c_in_w, "wb", buffering=0) as to_proxy, os.fdopen(c_out_r, "rb", buffering=0) as from_proxy:
+            mixed = (
+                b'[{"jsonrpc":"2.0","id":1,"method":"ping"},'
+                b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"t","arguments":{"n":18014398509481985}}}]\n'
+            )
+            to_proxy.write(mixed)
+            to_proxy.flush()
+            # Must receive reply IMMEDIATELY while stdin stays open (never hang until EOF!).
+            fr = read_jsonrpc_frame(from_proxy)
+            assert fr is not None
+            arr = json.loads(fr[1].decode("utf-8"))
+            assert isinstance(arr, list) and len(arr) == 2
+            by_id = {it["id"]: it for it in arr}
+            assert by_id[2]["error"]["code"] == _JSONRPC_INVALID_REQUEST
+            assert by_id[None]["error"]["message"] == "batch not supported"
+            to_proxy.close()
+    finally:
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+
+
 def test_parse_helpers_unit_edge_cases() -> None:
     """Direct unit checks on strict parser helpers, encode_jsonrpc_frame allow_nan=False, and safe id extractor."""
     with pytest.raises(ValueError):
