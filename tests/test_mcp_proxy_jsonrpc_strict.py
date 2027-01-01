@@ -1249,10 +1249,16 @@ def test_enforce_mode_batch_with_valid_ping_and_1e309_or_surrogate_key_isolates_
         b'[{"jsonrpc":"2.0","id":13,"method":"ping"},'
         b'{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"calc","arguments":{"x":NaN}}}]\n'
     )
+    # Mixed NaN batch with BOTH a recognizable request (id=15) AND an unrecognized primitive element (123):
+    # must still return a matched error for id=15 (not suppress it behind a single null-ID error).
+    batch_nan_mixed_unknown = (
+        b'[{"jsonrpc":"2.0","id":15,"method":"ping"},123,'
+        b'{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"calc","arguments":{"x":NaN}}}]\n'
+    )
 
     cout = io.BytesIO()
     with patch.object(proxy, "_score_call", side_effect=AssertionError("bad batch items must not reach _score_call")):
-        rc = proxy.run(client_in=io.BytesIO(batch_1e309 + batch_surrogate_key + batch_nan), client_out=cout)
+        rc = proxy.run(client_in=io.BytesIO(batch_1e309 + batch_surrogate_key + batch_nan + batch_nan_mixed_unknown), client_out=cout)
 
     assert rc == 0
     captured = _read_captured(cap)
@@ -1269,6 +1275,46 @@ def test_enforce_mode_batch_with_valid_ping_and_1e309_or_surrogate_key_isolates_
     assert by_id[12]["error"]["code"] == _JSONRPC_INVALID_REQUEST
     assert by_id[13]["error"]["code"] == _JSONRPC_INVALID_REQUEST
     assert by_id[14]["error"]["code"] == _JSONRPC_INVALID_REQUEST
+    assert by_id[15]["error"]["code"] == _JSONRPC_INVALID_REQUEST
+    assert by_id[16]["error"]["code"] == _JSONRPC_INVALID_REQUEST
+    assert by_id[None]["error"]["code"] == _JSONRPC_INVALID_REQUEST
+
+
+def test_shadow_and_enforce_accept_64bit_server_response_ids_without_false_anomalies_or_eviction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valid client responses echoing >2^53 server request IDs are never evicted or falsely flagged in shadow/enforce modes."""
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(state_dir))
+    srv, cap = _write_raw_capture_server(tmp_path)
+
+    big_id = 18014398509481985
+    valid_resp = f'{{"jsonrpc":"2.0","id":{big_id},"result":{{"approved":true}}}}\n'.encode("utf-8")
+
+    # Shadow mode: valid response echoing >2^53 server request ID produces ZERO false parser anomalies and clears pending ID.
+    proxy_shadow = _make_proxy(srv, cap, mode="shadow")
+    proxy_shadow._pending_server_requests[json.dumps(big_id, sort_keys=True)] = True
+    cout_s = io.BytesIO()
+    assert proxy_shadow.run(client_in=io.BytesIO(valid_resp), client_out=cout_s) == 0
+    assert _read_audit_rows(state_dir) == []
+    assert json.dumps(big_id, sort_keys=True) not in proxy_shadow._pending_server_requests
+
+    # Enforce mode: >1024 concurrent server requests never evict the oldest >2^53 server request ID.
+    proxy_enf = _make_proxy(srv, cap, mode="enforce")
+    for idx in range(1050):
+        req_id = big_id + idx
+        proxy_enf._record_server_result(
+            json.dumps({"jsonrpc": "2.0", "id": req_id, "method": "elicitation/create", "params": {}}).encode("utf-8")
+        )
+    assert len(proxy_enf._pending_server_requests) == 1050
+    if cap.exists():
+        cap.unlink()
+    cout_e = io.BytesIO()
+    assert proxy_enf.run(client_in=io.BytesIO(valid_resp), client_out=cout_e) == 0
+    assert _read_audit_rows(state_dir) == []
+    captured = _read_captured(cap)
+    assert len(captured) == 1 and json.loads(captured[0]["payload"].decode("utf-8"))["id"] == big_id
 
 
 def test_enforce_mode_overwritten_nested_dup_dict_never_poisons_sibling_ping_id_reuse(

@@ -253,11 +253,7 @@ def _validate_item_cross_parser_safety(
                         "js_prototype_key",
                         "disallowed JavaScript prototype object key",
                     )
-                if is_root and skip_top_id_int_check and k == "id":
-                    if isinstance(val, str):
-                        _check_valid_utf8_str(val)
-                    elif isinstance(val, _UnsafeNumber):
-                        raise _StrictJSONRPCError(val.code, val.reason)
+                if is_root and skip_top_id_int_check and k == "id" and isinstance(val, int) and not isinstance(val, bool):
                     continue
                 stack.append((val, next_depth, False))
         elif isinstance(cur, list):
@@ -394,12 +390,14 @@ def _parse_strict_json_wire(
 
 def _parse_client_jsonrpc_frame(raw: bytes, payload: bytes, framing: str) -> Any:
     """Strictly parse and validate a client->server JSON-RPC frame, raising `_StrictJSONRPCError` on any parser differential."""
-    parsed, dup_objects, _ = _parse_strict_json_wire(raw, payload, framing)
+    parsed, dup_objects, dup_id_objects = _parse_strict_json_wire(raw, payload, framing)
     if isinstance(parsed, dict):
-        _validate_item_cross_parser_safety(parsed, base_depth=1, dup_objects=dup_objects)
+        skip_id = _is_client_response_dict(parsed) and id(parsed) not in dup_id_objects
+        _validate_item_cross_parser_safety(parsed, base_depth=1, skip_top_id_int_check=skip_id, dup_objects=dup_objects)
     else:
         for item in parsed:
-            _validate_item_cross_parser_safety(item, base_depth=2, dup_objects=dup_objects)
+            skip_id = isinstance(item, dict) and _is_client_response_dict(item) and id(item) not in dup_id_objects
+            _validate_item_cross_parser_safety(item, base_depth=2, skip_top_id_int_check=skip_id, dup_objects=dup_objects)
     return parsed
 
 
@@ -1096,17 +1094,23 @@ class MCPGuardProxy:
         )
 
     def _dispatch_shadow_fallback(self, payload: bytes) -> None:
-        """Best-effort score and track parseable tools/call items in a forwarded shadow-mode frame."""
+        """Best-effort score and track parseable tools/call items and client responses in a forwarded shadow-mode frame."""
         try:
             fallback = json.loads(payload.decode("utf-8"))
         except (ValueError, UnicodeDecodeError, RecursionError):
             return
-        if isinstance(fallback, dict) and fallback.get("method") == "tools/call":
-            self._handle_single_call(fallback)
+        if isinstance(fallback, dict):
+            if fallback.get("method") == "tools/call":
+                self._handle_single_call(fallback)
+            elif _is_client_response_dict(fallback):
+                self._pop_pending_server_request(fallback.get("id"))
         elif isinstance(fallback, list):
             for item in fallback:
-                if isinstance(item, dict) and item.get("method") == "tools/call":
-                    self._handle_single_call(item)
+                if isinstance(item, dict):
+                    if item.get("method") == "tools/call":
+                        self._handle_single_call(item)
+                    elif _is_client_response_dict(item):
+                        self._pop_pending_server_request(item.get("id"))
 
     def _server_to_client_loop(self, server_out: BinaryIO, client_out: BinaryIO) -> None:
         try:
@@ -1160,8 +1164,6 @@ class MCPGuardProxy:
                 if srv_id is not None:
                     srv_key = json.dumps(srv_id, sort_keys=True)
                     with self._ctx_lock:
-                        if len(self._pending_server_requests) >= 1024 and srv_key not in self._pending_server_requests:
-                            self._pending_server_requests.pop(next(iter(self._pending_server_requests)), None)
                         self._pending_server_requests[srv_key] = True
                 continue
             if "result" not in msg and "error" not in msg:
@@ -1295,14 +1297,6 @@ class MCPGuardProxy:
                 return tracked
         return None
 
-    def _has_pending_server_request(self, raw_id: Any) -> bool:
-        tracked = _trackable_jsonrpc_id(raw_id)
-        if tracked is None:
-            return False
-        srv_key = json.dumps(tracked, sort_keys=True)
-        with self._ctx_lock:
-            return srv_key in self._pending_server_requests
-
     def _handle_enforce_item(
         self,
         item: Any,
@@ -1325,12 +1319,11 @@ class MCPGuardProxy:
 
         is_response = _is_client_response_dict(item)
         has_dup_id = id(item) in dup_id_objects
-        matched_server_id = is_response and not has_dup_id and self._has_pending_server_request(item.get("id"))
         try:
             _validate_item_cross_parser_safety(
                 item,
                 base_depth=base_depth,
-                skip_top_id_int_check=matched_server_id,
+                skip_top_id_int_check=is_response and not has_dup_id,
                 dup_objects=dup_objects,
             )
             if item.get("method") == "tools/call":
@@ -1471,7 +1464,13 @@ class MCPGuardProxy:
                         if server_err_batch:
                             proc.stdin.write(encode_jsonrpc_frame(server_err_batch, framing))
                             proc.stdin.flush()
-                        if has_unknown_client:
+                        if client_err_batch:
+                            if has_unknown_client:
+                                client_err_batch.append(
+                                    _jsonrpc_error_response(None, exc.jsonrpc_code, exc.message)
+                                )
+                            self._write_client(cout, encode_jsonrpc_frame(client_err_batch, framing))
+                        elif has_unknown_client:
                             self._write_client(
                                 cout,
                                 encode_jsonrpc_frame(
@@ -1479,8 +1478,6 @@ class MCPGuardProxy:
                                     framing,
                                 ),
                             )
-                        elif client_err_batch:
-                            self._write_client(cout, encode_jsonrpc_frame(client_err_batch, framing))
                         continue
                     frame_kind, tracked_id = _classify_top_level_client_frame(payload)
                     if frame_kind == "notification":
