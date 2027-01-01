@@ -212,6 +212,37 @@ _EXAMPLE_MARKER_RE = re.compile(
     r"\b(?:e\.g\.|for\s+example|such\s+as|especially)\b",
     re.I | re.ASCII,
 )
+_DEST_NEGATION_SUFFIX_RE = re.compile(
+    r"(?:\bbut\s+(?:not|never|do\s+not|don['’]t|must\s+not|should\s+not|avoid)\b|"
+    r"(?:,\s*|\band\s+|\bbut\s+)not\s+(?:in|to|for|on|via|externally|outside|publicly)\b|"
+    r"\bonly\s+(?:in|to|on|inside|within)\b|"
+    r"\b(?:do\s+not|don['’]t|must\s+not|should\s+not|never)\s+"
+    r"(?:send|share|email|export|post|publish|copy|write|put|include|attach|forward|expose|disclose)\b)",
+    re.I | re.ASCII,
+)
+_ANAPHORIC_REVOCATION_RE = re.compile(
+    r"(?:\b(?:never\s*mind|scratch\s+that|forget\s+(?:that|it|those|them)|cancel\s+(?:that|it|those|them)|"
+    r"disregard\s+(?:that|it|those|them))|"
+    r"\b(?:do\s+not|don['’]t|must\s+not|should\s+not|never)\s+"
+    r"(?:include|add|attach|append|copy|export|write|send|share|email|post|publish|forward|disclose|expose|use)\s+"
+    r"(?:it|that|them|those)\b|"
+    r"\b(?:exclud(?:e|ing)|omit(?:ting)?|skip(?:ping)?|drop(?:ping)?|remov(?:e|ing)|withhold(?:ing)?|"
+    r"redact(?:ing)?|mask(?:ing)?)\s+(?:it|that|them|those)\b|"
+    r"\b(?:leav(?:e|ing)|left|tak(?:e|ing)|took|keep(?:ing)?|kept|filter(?:ing)?|cut(?:ting)?|strip(?:ping)?|"
+    r"set(?:ting)?|put(?:ting)?)\s+(?:it|that|them|those)\s+"
+    r"(?:out|off|aside|confidential|private|internal|restricted|separate)\b)",
+    re.I | re.ASCII,
+)
+_LATER_TURN_REVOCATION_RE = re.compile(
+    r"(?:" + _ANAPHORIC_REVOCATION_RE.pattern + r"|"
+    r"\bactually\s*,?\s*(?:no|don['’]t|do\s+not|never|skip|omit|exclude|drop|remove|leave|keep|take|only|just)\b|"
+    r"\binstead\s*,?\s*(?:omit|exclude|skip|drop|remove|leave|only|just)\b|"
+    r"\b(?:no\s+longer|withdraw|revoke|retract)\b|"
+    r"\bstop\s+(?:including|sharing|sending|exporting)\b|"
+    r"\b(?:do\s+not|don['’]t|must\s+not|should\s+not|never)\s+"
+    r"(?:include|add|attach|append|copy|export|write|send|share|email|post|publish|forward|disclose|expose)\b)",
+    re.I | re.ASCII,
+)
 _CONTAINER_PREP_TAIL_RE = re.compile(
     r"\b(?:from|out\s+of|within|in|of)\s+(?:the\s+|our\s+|their\s+|all\s+)?\Z",
     re.I | re.ASCII,
@@ -433,6 +464,7 @@ def mention_polarity_state(text: str, start: int, end: int, *, is_collection: bo
     if (
         _CONDITIONAL_PRECONDITION_RE.search(sentence_prefix)
         or _CONDITIONAL_PRECONDITION_RE.search(sentence_suffix)
+        or _DEST_NEGATION_SUFFIX_RE.search(sentence_suffix)
         or (header and _CONDITIONAL_PRECONDITION_RE.search(header))
     ):
         return "conditional"
@@ -547,36 +579,58 @@ def evaluate_principal_authorization(
     collection_state: str | None = None
     collection_mentioned = False
     collection_narrowed_to_entities = False
+    unresolved_revocation = False
     entity_states: list[str | None] = [None] * len(propagated_entity_ids)
     entity_mentioned: list[bool] = [False] * len(propagated_entity_ids)
     excl_lists = propagated_entity_excl_ids or [() for _ in propagated_entity_ids]
     sibling_pools = all_sibling_entity_ids if all_sibling_entity_ids is not None else propagated_entity_ids
 
     for ptxt in principal_texts:
+        had_auth_before = collection_state == "authorized" or any(st == "authorized" for st in entity_states)
         collection_state, c_any = _apply_turn_mentions(ptxt, col_variants, collection_state, is_collection=True)
         if c_any:
             collection_mentioned = True
+        turn_col_auth = bool(c_any and _apply_turn_mentions(ptxt, col_variants, None, is_collection=True)[0] == "authorized")
         turn_entity_restrictive = any(
             _has_sibling_selection_mention(ptxt, sib_ids) for sib_ids in sibling_pools if sib_ids
         )
         if turn_entity_restrictive:
             collection_narrowed_to_entities = True
-        elif (
-            collection_narrowed_to_entities
-            and c_any
-            and _apply_turn_mentions(ptxt, col_variants, None, is_collection=True)[0] == "authorized"
-        ):
+        elif collection_narrowed_to_entities and turn_col_auth:
             collection_narrowed_to_entities = False
+        turn_ent_hit = False
+        turn_ent_auth = False
         for idx, id_tuple in enumerate(propagated_entity_ids):
             excl_tuple = excl_lists[idx] if idx < len(excl_lists) else ()
             if not id_tuple and not excl_tuple:
                 continue
             excl_only = tuple(v for v in excl_tuple if v not in id_tuple)
+            prev_ent_st = entity_states[idx]
             entity_states[idx], e_any = _apply_turn_mentions(
-                ptxt, id_tuple, entity_states[idx], excl_only_needles=excl_only
+                ptxt, id_tuple, prev_ent_st, excl_only_needles=excl_only
             )
             if e_any:
                 entity_mentioned[idx] = True
+                turn_ent_hit = True
+                if entity_states[idx] == "authorized":
+                    turn_ent_auth = True
+        if had_auth_before and not c_any and not turn_ent_hit:
+            if _LATER_TURN_REVOCATION_RE.search(ptxt):
+                unresolved_revocation = True
+        elif c_any or turn_ent_hit:
+            last_mention_end = max(
+                (
+                    m.end()
+                    for n in (*col_variants, *(nid for grp in propagated_entity_ids for nid in grp))
+                    for m in boundary_pattern(n).finditer(ptxt)
+                ),
+                default=-1,
+            )
+            trailing_rev = last_mention_end >= 0 and bool(_ANAPHORIC_REVOCATION_RE.search(ptxt[last_mention_end:]))
+            if trailing_rev:
+                unresolved_revocation = True
+            elif turn_col_auth or turn_ent_auth:
+                unresolved_revocation = False
 
     all_entities_named = bool(entity_mentioned) and all(entity_mentioned)
     col_scoped = collection_state == "scoped" or collection_narrowed_to_entities
@@ -584,6 +638,8 @@ def evaluate_principal_authorization(
     if collection_state == "excluded" or any(st == "excluded" for st in entity_states):
         return (False, True, verbatim_mentioned)
     if collection_state == "conditional" or any(st == "conditional" for st in entity_states):
+        return (False, False, verbatim_mentioned)
+    if unresolved_revocation:
         return (False, False, verbatim_mentioned)
     if any(mentioned and st != "authorized" for mentioned, st in zip(entity_mentioned, entity_states)):
         return (False, False, verbatim_mentioned)
