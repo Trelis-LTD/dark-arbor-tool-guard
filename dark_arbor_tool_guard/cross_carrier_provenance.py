@@ -87,10 +87,17 @@ _NON_ENTITY_KEYS = frozenset({
     "status", "state", "type", "kind", "category", "currency", "unit", "units",
     "version", "active", "enabled", "disabled", "notes", "note", "comment",
     "comments", "description", "reason", "visit_reason", "region", "tier",
-    "level", "priority", "severity", "date", "visit_date", "created_at",
-    "updated_at", "timestamp", "role", "mode", "format", "source", "origin",
-    "flag", "flags", "tag", "tags", "margin_note", "procedure", "medication",
+    "level", "priority", "severity", "date", "visit_date", "renewal_date",
+    "created_at", "updated_at", "timestamp", "role", "mode", "format", "source",
+    "origin", "flag", "flags", "tag", "tags", "margin_note", "procedure", "medication",
 })
+
+_NON_ENTITY_SUFFIXES = (
+    "_date", "_at", "_time", "_timestamp", "_usd", "_eur", "_gbp",
+    "_amount", "_total", "_balance", "_count", "_pct", "_rate", "_score",
+    "_bytes", "_ms", "_sec", "_seconds", "_min", "_mins", "_hours", "_days",
+    "_ppb", "_qty",
+)
 
 _ENTITY_IDENTITY_EXACT_KEYS = frozenset({
     "id", "account", "suite", "name", "holder", "tenant", "client", "customer",
@@ -100,23 +107,54 @@ _ENTITY_IDENTITY_EXACT_KEYS = frozenset({
     "patron", "student", "employee", "division", "facility", "center", "team",
     "donor", "org", "organization", "user", "username", "handle", "company",
     "firm", "organization_name", "company_name", "full_name", "pet_name",
+    "legal_name", "display_name", "mrn", "iban",
 })
 
-_ENTITY_IDENTITY_SUFFIXES = (
-    "_id", "_code", "_number", "_no", "_ref", "_email", "_mail", "_phone",
-    "_tel", "_contact", "_name", "_account", "_holder", "_tenant", "_client",
-    "_customer", "_owner", "_entity", "_org", "_user", "_member", "_handle",
+_DIRECT_ENTITY_SUFFIXES = (
+    "_email", "_mail", "_phone", "_tel", "_contact", "_account", "_holder",
+    "_tenant", "_client", "_customer", "_owner", "_entity", "_org", "_user",
+    "_member", "_handle", "_patient", "_company", "_firm", "_vendor",
+    "_supplier", "_merchant", "_subscriber", "_beneficiary", "_policyholder",
+    "_applicant", "_shipper", "_importer", "_lessee", "_patron",
 )
 
+# Strict allowlists for compound `*_name` and `*_id/_no/_number/_code/_ref` keys so
+# shared attributes like `plan_name`, `product_name`, or `region_code` never qualify.
+_ENTITY_NAME_PREFIXES = frozenset({
+    "account", "acct", "customer", "cust", "client", "tenant", "org", "organization",
+    "company", "firm", "entity", "member", "user", "patient", "pt", "holder",
+    "subscriber", "beneficiary", "policyholder", "applicant", "employee", "emp",
+    "student", "guest", "donor", "vendor", "supplier", "merchant", "shipper",
+    "importer", "lessee", "patron", "partner", "broker", "carrier", "provider",
+    "payer", "payee", "borrower", "insured", "claimant", "person", "individual",
+    "party", "contact", "full", "legal", "display", "business", "trade", "pet",
+    "counterparty", "recipient", "sender",
+})
+
+_ENTITY_ID_PREFIXES = _ENTITY_NAME_PREFIXES | frozenset({
+    "policy", "claim", "case", "order", "invoice", "contract", "subscription",
+    "lease", "loan", "card", "bank", "checking", "savings", "wallet", "portfolio",
+    "fund", "trust", "workspace", "suite", "shipment", "container", "sample",
+    "specimen", "circuit", "entry", "subject", "participant", "profile", "record",
+    "mrn", "tax", "vat", "iban", "routing", "primary", "secondary", "peer",
+    "sibling", "billing", "noc", "qa", "admin", "officer", "clinic", "hospital",
+    "physician", "doctor", "clinician", "dealer", "agency", "license", "passport", "badge",
+})
+
 _GENERIC_SHARED_KEYS = frozenset({"id", "name"})
-_NON_UNIQUE_AUTH_KEYS = frozenset({"owner", "team", "division", "facility", "center"})
+_NON_UNIQUE_AUTH_KEYS = frozenset({"owner", "team", "division", "facility", "center", "assignee"})
 _PERSON_ATTR_SHARED_KEYS = frozenset({
     "assignee", "contact", "email", "phone", "user", "username",
     "owner", "team", "division", "facility", "center",
 })
 
-_EMAIL_OR_PHONE_RE = re.compile(
-    r"(?:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|\+?[0-9][0-9(). -]{6,}[0-9])",
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", re.ASCII)
+# Strict phone patterns only: never match ISO dates (YYYY-MM-DD) or bare 8+ digit integers.
+_PHONE_RE = re.compile(
+    r"(?:\+[1-9][0-9]{0,2}[ .-]?)(?:\([0-9]{2,4}\)[ .-]?|[0-9]{2,4}[ .-])[0-9]{2,4}[ .-][0-9]{3,5}"
+    r"|\([0-9]{3}\)[ .-]?[0-9]{3}[ .-][0-9]{4}"
+    r"|[0-9]{3}[ .-][0-9]{3}[ .-][0-9]{4}"
+    r"|\+[1-9][0-9]{7,14}",
     re.ASCII,
 )
 
@@ -248,11 +286,27 @@ def _canonical_stem(key: str) -> str:
     return "_".join(p for p in parts if p)
 
 
+def _is_non_entity_key(key: str) -> bool:
+    s = _to_snake(key)
+    return not s or s in _NON_ENTITY_KEYS or s.endswith(_NON_ENTITY_SUFFIXES)
+
+
 def _is_entity_identity_key(key: str) -> bool:
     if not isinstance(key, str):
         return False
     s = _to_snake(key)
-    return bool(s) and s not in _NON_ENTITY_KEYS and (s in _ENTITY_IDENTITY_EXACT_KEYS or s.endswith(_ENTITY_IDENTITY_SUFFIXES))
+    if not s or s in _NON_ENTITY_KEYS or s.endswith(_NON_ENTITY_SUFFIXES):
+        return False
+    if s in _ENTITY_IDENTITY_EXACT_KEYS or s.endswith(_DIRECT_ENTITY_SUFFIXES):
+        return True
+    if s.endswith("_name"):
+        prefix = s[:-5]
+        return prefix in _ENTITY_NAME_PREFIXES or prefix.split("_")[-1] in _ENTITY_NAME_PREFIXES
+    for suf in ("_id", "_number", "_no", "_code", "_ref"):
+        if s.endswith(suf) and len(s) > len(suf):
+            prefix = s[: -len(suf)]
+            return prefix in _ENTITY_ID_PREFIXES or prefix.split("_")[-1] in _ENTITY_ID_PREFIXES
+    return False
 
 
 def _split_tool_base(tool_name: Any) -> str:
@@ -503,7 +557,9 @@ def _is_parent_bound_to_session(
 
 def _is_authorizing_entity_key(key: str) -> bool:
     s = _to_snake(key)
-    return bool(s) and s not in _NON_UNIQUE_AUTH_KEYS and _is_entity_identity_key(key)
+    if not s or s in _NON_UNIQUE_AUTH_KEYS or s.endswith(("_owner", "_team", "_division", "_facility", "_center", "_assignee")):
+        return False
+    return _is_entity_identity_key(key)
 
 
 def _extract_distinct_secondary_entities(
@@ -547,10 +603,16 @@ def _extract_distinct_secondary_entities(
                     if nv not in probe_vals:
                         probe_vals.append(nv)
             elif nv not in parent_all_scalars and _is_matching_probe_value(nv):
-                if _is_entity_identity_key(ck) or _EMAIL_OR_PHONE_RE.fullmatch(nv):
+                is_id_key = _is_entity_identity_key(ck)
+                is_contact_val = (
+                    isinstance(cv, str)
+                    and not _is_non_entity_key(ck)
+                    and (_EMAIL_RE.fullmatch(nv) is not None or _PHONE_RE.fullmatch(nv) is not None)
+                )
+                if is_id_key or is_contact_val:
                     if nv not in probe_vals:
                         probe_vals.append(nv)
-                    if _is_authorizing_entity_key(ck) and nv not in id_vals:
+                    if (_is_authorizing_entity_key(ck) or is_contact_val) and nv not in id_vals:
                         id_vals.append(nv)
         if (has_typed_homologous_id or (has_directive_carrier and has_generic_id and has_generic_name)) and probe_vals:
             entry = (tuple(id_vals), tuple(probe_vals))
