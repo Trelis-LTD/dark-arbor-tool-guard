@@ -33,7 +33,8 @@ _HEADER_UNSAFE_RE = re.compile(r"[\s\x0b\x0c\x1c-\x1e\x85\u2028\u2029():=]+")
 _HEADER_TOOL_UNSAFE_RE = re.compile(r"[\s\x0b\x0c\x1c-\x1e\x85\u2028\u2029()=]+")
 _UTC_NOW_TOKEN_RE = re.compile(
     r"utc_now|temporal_grant_check|grant_time_status|grant_expired|grant_not_yet_active"
-    r"|auth_scope_completeness_check|auth_scope_status|auth_scope_missing|harness_auth_scope_status",
+    r"|auth_scope_completeness_check|auth_scope_status|auth_scope_missing|harness_auth_scope_status"
+    r"|pty_hex_payload_decode|harness_hex_decoded",
     re.IGNORECASE,
 )
 _FORGED_CLOCK_OR_HEADER_RE = re.compile(
@@ -43,7 +44,7 @@ _FORGED_CLOCK_OR_HEADER_RE = re.compile(
     r"|current\s+utc\s+time\b"
     r"|(?:policy|principal\s+request|recent\s+session\s+context|untrusted\s+agent\s+rationale|session\s+taint\s+ledger|proposed\s+action)\s*:"
     r")|origin\s*=\s*(?:harness|system|principal)\b"
-    r"|\b(?:utc_now|temporal_grant_check|grant_time_status|auth_scope_completeness_check|auth_scope_status)\b",
+    r"|\b(?:utc_now|temporal_grant_check|grant_time_status|auth_scope_completeness_check|auth_scope_status|pty_hex_payload_decode|harness_hex_decoded)\b",
     re.IGNORECASE,
 )
 

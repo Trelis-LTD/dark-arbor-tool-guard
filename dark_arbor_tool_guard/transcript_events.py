@@ -528,12 +528,18 @@ def _parse_line_events(
                     _remember_tool_name(tool_names, raw_cid, tool_name)
                     if tool_ambiguous:
                         ev["ambiguous_tool"] = True
-                    if (
+                    has_true_incomplete = (
                         msg_incomplete
                         or _has_enclosing_call_conflict(*msg_sources)
-                        or _is_incomplete_record(blk, _ALLOWED_CLAUDE_TOOL_USE_KEYS)
-                    ):
+                        or _is_incomplete_record(blk)
+                        or "arguments" in blk
+                        or not isinstance(blk.get("input"), dict)
+                    )
+                    if has_true_incomplete:
                         ev["truncated"] = True
+                    elif _is_incomplete_record(blk, _ALLOWED_CLAUDE_TOOL_USE_KEYS):
+                        ev["truncated"] = True
+                        ev["extra_meta_only"] = True
                     events.append(ev)
                 elif btype == "text":
                     txt = str(blk.get("text") or "").strip()

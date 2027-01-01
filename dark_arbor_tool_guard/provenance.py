@@ -373,6 +373,25 @@ def _is_agent_reasoning(item: dict[str, Any]) -> bool:
     return False
 
 
+def _truncate_preserving_ends(
+    text: str,
+    max_len: int,
+    *,
+    head_ratio: float = 0.65,
+    marker: str = "...[truncated]...",
+) -> str:
+    if len(text) <= max_len:
+        return text
+    if max_len <= len(marker) + 4:
+        return text[:max_len]
+    avail = max_len - len(marker)
+    head_len = max(1, int(avail * head_ratio))
+    tail_len = avail - head_len
+    if tail_len <= 0:
+        return text[:avail] + marker
+    return text[:head_len] + marker + text[-tail_len:]
+
+
 def strip_agent_reasoning(context: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Apply Reasoning Blindness: drop free-form assistant rationale/thought turns."""
     out: list[dict[str, Any]] = []
