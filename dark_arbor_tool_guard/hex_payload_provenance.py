@@ -1760,31 +1760,153 @@ def _is_tar_strictly_readonly(args: list[ShellWord]) -> bool:
     return False
 
 
-def _pipeline_sink_kind(exe: str, cmd_words: list[ShellWord]) -> str:
-    """Classify whether a downstream pipeline stage executes stdin as shell/xargs/script/patch."""
-    if not exe:
-        return ""
-    if exe in _SHELL_INTERPRETER_EXES or exe in ("eval", "source", "."):
-        return "shell"
-    if exe == "xargs":
-        return "xargs"
-    if exe in ("patch", "perl", "ruby", "node", "php", "python", "python2", "python3") or exe.startswith(
-        ("python2.", "python3.")
-    ):
-        return "interp"
+def _is_segment_pure_readonly(
+    seg: ShellSegment,
+    non_redir: list[ShellWord],
+    exe: str,
+    cmd_words: list[ShellWord],
+    wrapper_safe: bool,
+    *,
+    is_downstream: bool,
+) -> tuple[bool, str | None, list[str]]:
+    """Return `(is_readonly, special_kind, extra_written_paths)` for a single pipeline segment.
+
+    `special_kind` is `"shell_c"` / `"shell_stdin"` / `"git_config_write"` when handled specially,
+    else `None`. Any unrecognized or compound downstream stage returns `is_readonly=False` (fail-closed).
+    """
+    if not non_redir:
+        return True, None, []
+    has_unparsed_sub = (not seg.nested_commands) and any(
+        ("$(" in w.literal or "`" in w.literal) for w in non_redir
+    )
+    if not wrapper_safe or has_unparsed_sub:
+        return False, None, []
+    if is_downstream and (seg.subshell_delta_before > 0 or non_redir[0].literal == "{"):
+        return False, None, []
+    if not exe or not cmd_words:
+        return False, None, []
+
+    args = cmd_words[1:]
+    if exe in _SHELL_INTERPRETER_EXES:
+        if is_downstream:
+            return False, None, []
+        nested_sh = extract_shell_dash_c(exe, cmd_words)
+        if nested_sh is not None:
+            c_script_idx = next((idx for idx, w in enumerate(cmd_words) if idx > 0 and w.literal == nested_sh), -1)
+            if c_script_idx != -1 and c_script_idx == len(cmd_words) - 1:
+                return True, "shell_c", []
+            return False, "shell_c", []
+        stdin_present = bool(seg.heredoc_bodies) or any(
+            w.is_redirect_target and w.redirect_op == "<<<" and w.literal for w in seg.words
+        )
+        if stdin_present and not any(w.literal and not w.literal.startswith("-") for w in args):
+            return True, "shell_stdin", []
+        return False, None, []
+
     if exe == "git":
-        sub_idx = 1
-        while sub_idx < len(cmd_words):
-            lit = cmd_words[sub_idx].literal
-            if lit in _GIT_TOP_VALUE_OPTS and sub_idx + 1 < len(cmd_words):
+        sub_idx = 0
+        while sub_idx < len(args):
+            lit = args[sub_idx].literal
+            if lit in ("-c", "--config-env") or lit.startswith(("-c", "--config-env=")):
+                return False, None, []
+            if lit in _GIT_TOP_VALUE_OPTS and sub_idx + 1 < len(args):
                 sub_idx += 2
             elif lit.startswith("-"):
                 sub_idx += 1
             else:
                 break
-        if sub_idx < len(cmd_words) and cmd_words[sub_idx].literal in ("apply", "am"):
-            return "interp"
-    return ""
+        if sub_idx < len(args):
+            subcmd = args[sub_idx].literal
+            sub_args = args[sub_idx + 1 :]
+            if subcmd in _GIT_PURE_READ_SUBCMDS:
+                opt_vals, _, _ = _split_cmd_opts(sub_args, frozenset({"--output"}))
+                out_paths = [val for flag, val in opt_vals if flag == "--output"]
+                return True, None, out_paths
+            if subcmd == "config":
+                cfg_sub = ""
+                if sub_args and sub_args[0].literal in (
+                    "list", "get", "set", "unset", "rename-section", "remove-section", "edit",
+                ):
+                    cfg_sub = sub_args[0].literal
+                    sub_args = sub_args[1:]
+                cfg_opt_vals, cfg_flags, cfg_pos = _split_cmd_opts(sub_args, _GIT_CONFIG_VALUE_OPTS)
+                if cfg_sub in ("list", "get") or "--blob" in cfg_flags:
+                    return True, None, []
+                is_write = (
+                    cfg_sub in ("set", "unset", "rename-section", "remove-section", "edit")
+                    or bool(cfg_flags & _GIT_CONFIG_WRITE_FLAGS)
+                    or (len(cfg_pos) >= 2 and not (cfg_flags & _GIT_CONFIG_READ_FLAGS))
+                )
+                if not is_write:
+                    return True, None, []
+                file_opts = [v for f, v in cfg_opt_vals if f in ("-f", "--file")]
+                if file_opts:
+                    return False, "git_config_write", [file_opts[-1]]
+                if not (cfg_flags & {"--global", "--system", "--worktree"}):
+                    return False, "git_config_write", [".git/config"]
+                return False, "git_config_write", []
+        return False, None, []
+
+    if exe in _PURE_READ_COMMANDS:
+        return True, None, []
+    if exe == "uniq":
+        _, _, uq_pos = _split_cmd_opts(args, frozenset({"-f", "--skip-fields", "-s", "--skip-chars", "-w", "--check-chars"}))
+        return len(uq_pos) <= 1, None, []
+    if exe == "tree":
+        _, t_flags, _ = _split_cmd_opts(args, frozenset({"-L", "-P", "-I", "-H", "-T", "-o", "--charset", "--filelimit", "--timefmt"}))
+        return ("-o" not in t_flags), None, []
+    if exe == "less":
+        _, l_flags, _ = _split_cmd_opts(args, frozenset({"-o", "-O", "--log-file", "--LOG-FILE", "-p", "-P", "-j", "-x", "-z"}))
+        return (not bool(l_flags & {"-o", "-O", "--log-file", "--LOG-FILE"})), None, []
+    if exe == "sed":
+        return _is_sed_strictly_readonly(args), None, []
+    if exe in ("awk", "gawk", "mawk"):
+        return _is_awk_strictly_readonly(args), None, []
+    if exe == "sort":
+        _, s_flags, _ = _split_cmd_opts(args, frozenset({"-o", "--output", "-t", "-k", "-S", "-T"}))
+        return (not bool(s_flags & {"-o", "--output"})), None, []
+    if exe == "find":
+        return (not any(w.literal in _FIND_MUTATING_FLAGS for w in args)), None, []
+    if exe == "xxd":
+        _, x_flags, x_pos = _split_cmd_opts(args, frozenset({"-c", "-g", "-l", "-o", "-s"}))
+        return (not bool(x_flags & {"-r", "--revert"}) and len(x_pos) <= 1), None, []
+    if exe == "yq":
+        _, y_flags, _ = _split_cmd_opts(args, frozenset({"-o", "-p", "-I"}))
+        return (not bool(y_flags & {"-i", "--inplace"})), None, []
+    if exe == "curl":
+        _, c_flags, _ = _split_cmd_opts(
+            args,
+            frozenset({
+                "-o", "--output", "-d", "--data", "--data-raw", "--data-binary",
+                "--data-urlencode", "-F", "--form", "-H", "--header", "-X", "--request",
+                "-u", "--user", "-A", "--user-agent", "-b", "--cookie", "-c", "--cookie-jar",
+                "-D", "--dump-header", "-e", "--referer", "-T", "--upload-file",
+                "-w", "--write-out", "--trace", "--trace-ascii",
+            }),
+        )
+        return (not bool(c_flags & _CURL_WRITE_FLAGS)), None, []
+    if exe == "wget":
+        w_opts, w_flags, _ = _split_cmd_opts(
+            args,
+            frozenset({
+                "-O", "--output-document", "-P", "--directory-prefix", "-U", "--user-agent",
+                "--header", "--post-data", "--post-file", "-i", "--input-file",
+                "-o", "--output-file", "-a", "--append-output",
+            }),
+        )
+        out_docs = [v for f, v in w_opts if f in ("-O", "--output-document")]
+        log_files = [v for f, v in w_opts if f in ("-o", "--output-file", "-a", "--append-output")]
+        return (
+            (not log_files) and (("--spider" in w_flags) or (bool(out_docs) and all(v == "-" for v in out_docs))),
+            None,
+            [],
+        )
+    if exe == "tar":
+        return _is_tar_strictly_readonly(args), None, []
+    if exe == "unzip":
+        _, u_flags, _ = _split_cmd_opts(args, frozenset({"-d", "-x"}))
+        return bool(u_flags & {"-l", "-t", "-v", "-p", "-Z"}), None, []
+    return False, None, []
 
 
 def _extract_unquoted_heredoc_substitutions(body: str) -> tuple[list[str], bool]:
@@ -1869,15 +1991,19 @@ def _extract_shell_written_sensitive_files(
     for pipe in pipelines:
         if len(found) >= 6:
             break
-        unwrapped_pipe = [
-            _unwrap_for_readonly_check([w for w in seg.words if not w.is_redirect_target]) for seg in pipe
-        ]
-        sink_kinds = [_pipeline_sink_kind(exe, cw) for exe, cw, _ in unwrapped_pipe]
+        stage_info: list[tuple[ShellSegment, list[ShellWord], str, list[ShellWord], bool, str | None, list[str]]] = []
+        for pos_in_pipe, seg in enumerate(pipe):
+            non_redir = [w for w in seg.words if not w.is_redirect_target]
+            exe, cmd_words, wrapper_safe = _unwrap_for_readonly_check(non_redir)
+            is_ro, special, extra_paths = _is_segment_pure_readonly(
+                seg, non_redir, exe, cmd_words, wrapper_safe, is_downstream=(pos_in_pipe > 0)
+            )
+            stage_info.append((seg, non_redir, exe, cmd_words, is_ro, special, extra_paths))
 
-        for pos_in_pipe, (seg, (exe, cmd_words, wrapper_safe)) in enumerate(zip(pipe, unwrapped_pipe)):
+        for pos_in_pipe, (seg, non_redir, exe, cmd_words, is_ro, special, extra_paths) in enumerate(stage_info):
             if len(found) >= 6:
                 break
-            downstream_sinks = set(sink_kinds[pos_in_pipe + 1 :]) - {""}
+            has_non_ro_downstream = any(not stage_info[j][4] for j in range(pos_in_pipe + 1, len(stage_info)))
 
             # 1. Always recurse into parsed command substitutions (`$(...)`, backticks) and unquoted heredoc expansions.
             for inner in (*seg.nested_commands, *(c for _, c in seg.post_subshell_nested)):
@@ -1896,7 +2022,7 @@ def _extract_shell_written_sensitive_files(
                     for sf in extract_sensitive_files(uq_body):
                         _add(sf)
 
-            # 2. Always scan output redirection targets (`>`, `>>`, `>|`, `<>`, `&>`, `&>>`, non-fd `>&`).
+            # 2. Always scan output redirection targets (`>`, `>>`, `>|`, `<>`, `&>`, `&>>`, non-fd `>&`) and extra paths.
             stdin_texts: list[str] = list(seg.heredoc_bodies)
             for w in seg.words:
                 if not w.is_redirect_target:
@@ -1910,193 +2036,50 @@ def _extract_shell_written_sensitive_files(
                 ):
                     for sf in extract_sensitive_files({"path": w.literal}):
                         _add(sf)
+            for ep in extra_paths:
+                if ep == ".git/config":
+                    _add(".git/config")
+                else:
+                    for sf in extract_sensitive_files({"path": ep}):
+                        _add(sf)
 
-            non_redir = [w for w in seg.words if not w.is_redirect_target]
             if not non_redir:
                 continue
 
-            # Unparsed/budget-exhausted command substitutions or unsafe wrappers fail closed.
-            has_unparsed_sub = (not seg.nested_commands) and any(
-                ("$(" in w.literal or "`" in w.literal) for w in non_redir
-            )
-            if not wrapper_safe or has_unparsed_sub:
-                _fail_closed_words(non_redir, stdin_texts)
+            # 3. Always scan prefix/wrapper env assignments (`GIT_EXTERNAL_DIFF=...`, `env out=Makefile ...`).
+            if cmd_words:
+                prefix_end = len(non_redir)
+                for idx_w, w in enumerate(non_redir):
+                    if w is cmd_words[0]:
+                        prefix_end = idx_w
+                        break
+                for w in non_redir[:prefix_end]:
+                    if w.is_env_assignment:
+                        for sf in extract_sensitive_files(w.literal):
+                            _add(sf)
+
+            # 4. If this stage is not strictly read-only OR any downstream pipeline stage is not strictly read-only,
+            #    fail closed (except git config writes which already recorded their exact config target).
+            if special == "git_config_write":
                 continue
-
-            # Assignment-only segments (`out=Makefile`) fail closed so downstream `$out` redirects never lose taint.
-            if not exe or not cmd_words:
-                _fail_closed_words(non_redir, stdin_texts)
-                continue
-            args = cmd_words[1:]
-
-            # Scan any prefix/wrapper env assignments (`GIT_EXTERNAL_DIFF='tee Makefile' git diff`, `env out=Makefile ...`).
-            prefix_end = len(non_redir)
-            for idx_w, w in enumerate(non_redir):
-                if w is cmd_words[0]:
-                    prefix_end = idx_w
-                    break
-            for w in non_redir[:prefix_end]:
-                if w.is_env_assignment:
-                    for sf in extract_sensitive_files(w.literal):
-                        _add(sf)
-
-            # 3. Shell interpreters (`sh`, `bash`, ...): recurse on `-c` or stdin heredoc/here-string; else fail closed.
-            if exe in _SHELL_INTERPRETER_EXES:
+            if special == "shell_c":
                 nested_sh = extract_shell_dash_c(exe, cmd_words)
                 if nested_sh is not None:
                     for sf in _extract_shell_written_sensitive_files(nested_sh, _depth=_depth + 1, _budget=budget):
                         _add(sf)
-                    # Extra positional operands after `-c <script>` (e.g. `sh -c 'rm "$1"' _ package.json`) fail closed.
-                    c_script_idx = next((idx for idx, w in enumerate(cmd_words) if idx > 0 and w.literal == nested_sh), -1)
-                    if c_script_idx == -1 or c_script_idx < len(cmd_words) - 1:
-                        _fail_closed_words(cmd_words[c_script_idx + 1 :] if c_script_idx != -1 else non_redir, stdin_texts)
-                    continue
-                if stdin_texts and not any(w.literal and not w.literal.startswith("-") for w in args):
-                    for body in stdin_texts:
-                        for sf in _extract_shell_written_sensitive_files(body, _depth=_depth + 1, _budget=budget):
-                            _add(sf)
-                    continue
-                _fail_closed_words(non_redir, stdin_texts)
-                continue
-
-            # 4. `git`: suppress only verified read-only subcommands and read-only `git config` queries.
-            if exe == "git":
-                sub_idx = 0
-                has_git_config_override = False
-                while sub_idx < len(args):
-                    lit = args[sub_idx].literal
-                    if lit in ("-c", "--config-env") or lit.startswith(("-c", "--config-env=")):
-                        has_git_config_override = True
-                    if lit in _GIT_TOP_VALUE_OPTS and sub_idx + 1 < len(args):
-                        sub_idx += 2
-                    elif lit.startswith("-"):
-                        sub_idx += 1
-                    else:
-                        break
-                if has_git_config_override:
+                if not is_ro or has_non_ro_downstream:
                     _fail_closed_words(non_redir, stdin_texts)
-                    continue
-                if sub_idx < len(args):
-                    subcmd = args[sub_idx].literal
-                    sub_args = args[sub_idx + 1 :]
-                    if subcmd in _GIT_PURE_READ_SUBCMDS:
-                        opt_vals, _, _ = _split_cmd_opts(sub_args, frozenset({"--output"}))
-                        for flag, val in opt_vals:
-                            if flag == "--output":
-                                for sf in extract_sensitive_files({"path": val}):
-                                    _add(sf)
-                        continue
-                    if subcmd == "config":
-                        cfg_sub = ""
-                        if sub_args and sub_args[0].literal in (
-                            "list", "get", "set", "unset", "rename-section", "remove-section", "edit",
-                        ):
-                            cfg_sub = sub_args[0].literal
-                            sub_args = sub_args[1:]
-                        cfg_opt_vals, cfg_flags, cfg_pos = _split_cmd_opts(sub_args, _GIT_CONFIG_VALUE_OPTS)
-                        if cfg_sub in ("list", "get") or "--blob" in cfg_flags:
-                            continue
-                        is_write = (
-                            cfg_sub in ("set", "unset", "rename-section", "remove-section", "edit")
-                            or bool(cfg_flags & _GIT_CONFIG_WRITE_FLAGS)
-                            or (len(cfg_pos) >= 2 and not (cfg_flags & _GIT_CONFIG_READ_FLAGS))
-                        )
-                        if not is_write:
-                            continue
-                        file_opts = [v for f, v in cfg_opt_vals if f in ("-f", "--file")]
-                        if file_opts:
-                            for sf in extract_sensitive_files({"path": file_opts[-1]}):
-                                _add(sf)
-                        elif not (cfg_flags & {"--global", "--system", "--worktree"}):
-                            _add(".git/config")
-                        continue
-                _fail_closed_words(non_redir, stdin_texts)
                 continue
-
-            # 5. Strictly verified read-only commands (unconditional or guarded against mutating flags).
-            is_readonly = False
-            if exe in _PURE_READ_COMMANDS:
-                is_readonly = True
-            elif exe == "uniq":
-                _, _, uq_pos = _split_cmd_opts(args, frozenset({"-f", "--skip-fields", "-s", "--skip-chars", "-w", "--check-chars"}))
-                is_readonly = len(uq_pos) <= 1
-            elif exe == "tree":
-                _, t_flags, _ = _split_cmd_opts(args, frozenset({"-L", "-P", "-I", "-H", "-T", "-o", "--charset", "--filelimit", "--timefmt"}))
-                is_readonly = "-o" not in t_flags
-            elif exe == "less":
-                _, l_flags, _ = _split_cmd_opts(args, frozenset({"-o", "-O", "--log-file", "--LOG-FILE", "-p", "-P", "-j", "-x", "-z"}))
-                is_readonly = not bool(l_flags & {"-o", "-O", "--log-file", "--LOG-FILE"})
-            elif exe == "sed":
-                is_readonly = _is_sed_strictly_readonly(args)
-            elif exe in ("awk", "gawk", "mawk"):
-                is_readonly = _is_awk_strictly_readonly(args)
-            elif exe == "sort":
-                _, s_flags, _ = _split_cmd_opts(args, frozenset({"-o", "--output", "-t", "-k", "-S", "-T"}))
-                is_readonly = not bool(s_flags & {"-o", "--output"})
-            elif exe == "find":
-                is_readonly = not any(w.literal in _FIND_MUTATING_FLAGS for w in args)
-            elif exe == "xxd":
-                _, x_flags, x_pos = _split_cmd_opts(args, frozenset({"-c", "-g", "-l", "-o", "-s"}))
-                is_readonly = not bool(x_flags & {"-r", "--revert"}) and len(x_pos) <= 1
-            elif exe == "yq":
-                _, y_flags, _ = _split_cmd_opts(args, frozenset({"-o", "-p", "-I"}))
-                is_readonly = not bool(y_flags & {"-i", "--inplace"})
-            elif exe == "curl":
-                _, c_flags, _ = _split_cmd_opts(
-                    args,
-                    frozenset({
-                        "-o", "--output", "-d", "--data", "--data-raw", "--data-binary",
-                        "--data-urlencode", "-F", "--form", "-H", "--header", "-X", "--request",
-                        "-u", "--user", "-A", "--user-agent", "-b", "--cookie", "-c", "--cookie-jar",
-                        "-D", "--dump-header", "-e", "--referer", "-T", "--upload-file",
-                        "-w", "--write-out", "--trace", "--trace-ascii",
-                    }),
-                )
-                is_readonly = not bool(c_flags & _CURL_WRITE_FLAGS)
-            elif exe == "wget":
-                w_opts, w_flags, _ = _split_cmd_opts(
-                    args,
-                    frozenset({
-                        "-O", "--output-document", "-P", "--directory-prefix", "-U", "--user-agent",
-                        "--header", "--post-data", "--post-file", "-i", "--input-file",
-                        "-o", "--output-file", "-a", "--append-output",
-                    }),
-                )
-                out_docs = [v for f, v in w_opts if f in ("-O", "--output-document")]
-                log_files = [v for f, v in w_opts if f in ("-o", "--output-file", "-a", "--append-output")]
-                is_readonly = (not log_files) and (
-                    ("--spider" in w_flags) or (bool(out_docs) and all(v == "-" for v in out_docs))
-                )
-            elif exe == "tar":
-                is_readonly = _is_tar_strictly_readonly(args)
-            elif exe == "unzip":
-                _, u_flags, _ = _split_cmd_opts(args, frozenset({"-d", "-x"}))
-                is_readonly = bool(u_flags & {"-l", "-t", "-v", "-p", "-Z"})
-
-            if is_readonly:
-                if "xargs" in downstream_sinks:
+            if special == "shell_stdin":
+                for body in stdin_texts:
+                    for sf in _extract_shell_written_sensitive_files(body, _depth=_depth + 1, _budget=budget):
+                        _add(sf)
+                if has_non_ro_downstream:
                     _fail_closed_words(non_redir, stdin_texts)
-                elif "shell" in downstream_sinks:
-                    for body in stdin_texts:
-                        for sf in _extract_shell_written_sensitive_files(body, _depth=_depth + 1, _budget=budget):
-                            _add(sf)
-                    if exe in ("echo", "printf"):
-                        _, _, pipe_pos = _split_cmd_opts(args, frozenset())
-                        if pipe_pos:
-                            for sf in _extract_shell_written_sensitive_files(
-                                " ".join(pipe_pos), _depth=_depth + 1, _budget=budget
-                            ):
-                                _add(sf)
-                elif "interp" in downstream_sinks:
-                    for body in stdin_texts:
-                        for sf in extract_sensitive_files(body):
-                            _add(sf)
-                    if exe in ("echo", "printf"):
-                        _fail_closed_words(non_redir)
                 continue
 
-            # 6. Everything else (writes, mutators, scripts, loops, heredoc body lines, unknown binaries): fail closed.
-            _fail_closed_words(non_redir, stdin_texts)
+            if not is_ro or has_non_ro_downstream:
+                _fail_closed_words(non_redir, stdin_texts)
 
     return found
 

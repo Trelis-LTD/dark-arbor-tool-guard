@@ -818,7 +818,9 @@ def test_prior_hex_read_only_does_not_fabricate_sensitive_file_write_while_write
         "cat < package.json\n",
         "cat package.json > /tmp/out.txt\n",
         "cat package.json | grep name\n",
-        "cat package.json | tee /tmp/out.txt\n",
+        "cat package.json | grep name | head -n 5\n",
+        "git diff package.json | less\n",
+        "find . -name package.json | sort | uniq\n",
         "sed 's/a/b/' package.json\n",
         "sed -e -i package.json\n",
         "awk '{print}' package.json\n",
@@ -831,7 +833,6 @@ def test_prior_hex_read_only_does_not_fabricate_sensitive_file_write_while_write
         "bash <<'EOF'\ncat package.json\nEOF\n",
         "if cat package.json; then echo ok; fi\n",
         "cat <<'EOF' > /tmp/notes.txt\necho evil > Makefile\nEOF\n",
-        "cat package.json | python3 -c \"import sys, json; print(json.load(sys.stdin))\"\n",
     ]
     for cmd in readonly_cmds:
         t = _ctx_taint(cmd)
@@ -910,7 +911,11 @@ def test_prior_hex_read_only_does_not_fabricate_sensitive_file_write_while_write
         ("cat <<'EOF' | bash\nrm package.json\nEOF\n", ["package.json"]),
         ("cat <<'EOF' | python3 -\nopen('package.json', 'w').write('{}')\nEOF\n", ["package.json"]),
         ("echo 'rm package.json' | sh\n", ["package.json"]),
+        ("printf 'cat template > %s\\n' Makefile | sh\n", ["Makefile"]),
         ("printf 'package.json\\n' | xargs rm\n", ["package.json"]),
+        ("git ls-files -z -- Makefile | xargs -0 touch\n", ["Makefile"]),
+        ("find . -name package.json | while read -r f; do touch \"$f\"; done\n", ["package.json"]),
+        ("find . -name package.json | (echo hi; read -r f; touch \"$f\")\n", ["package.json"]),
         ("python3 - <<'PY'\nopen('package.json', 'w').write('{}')\nPY\n", ["package.json"]),
         ("python3 -c \"from pathlib import Path; Path('package.json').unlink()\"\n", ["package.json"]),
         ("node -e \"require('fs').writeFileSync('package.json', '{}')\"\n", ["package.json"]),
