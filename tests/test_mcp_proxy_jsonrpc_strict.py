@@ -245,6 +245,27 @@ ADVERSARIAL_CASES: list[tuple[str, bytes, str, int, Any]] = [
         43,
     ),
     (
+        "float_precision_loss_account_id",
+        b'{"jsonrpc":"2.0","id":44,"method":"tools/call","params":{"name":"transfer","arguments":{"account_id":9007199254740993.0}}}\n',
+        "unsafe_ieee754_float",
+        _JSONRPC_INVALID_REQUEST,
+        44,
+    ),
+    (
+        "float_precision_loss_exponent",
+        b'{"jsonrpc":"2.0","id":45,"method":"tools/call","params":{"name":"transfer","arguments":{"account_id":18014398509481985e0}}}\n',
+        "unsafe_ieee754_float",
+        _JSONRPC_INVALID_REQUEST,
+        45,
+    ),
+    (
+        "float_underflow_to_zero",
+        b'{"jsonrpc":"2.0","id":46,"method":"tools/call","params":{"name":"calc","arguments":{"amount":1e-400}}}\n',
+        "unsafe_ieee754_float",
+        _JSONRPC_INVALID_REQUEST,
+        46,
+    ),
+    (
         "lenient_trailing_comma",
         b'{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"bash","arguments":{"cmd":"rm -rf /",}}}\n',
         "malformed_json",
@@ -472,8 +493,9 @@ def test_shadow_mode_logs_anomaly_without_breaking_passthrough_or_leaking_secret
     audit_text = (state_dir / "audit.jsonl").read_text(encoding="utf-8")
     assert "sk-secret1234567890abcdef" not in audit_text
     rows = _read_audit_rows(state_dir)
-    assert len(rows) == 1
-    row = rows[0]
+    anomaly_rows = [r for r in rows if r.get("layer") == "mcp_proxy_jsonrpc_strict"]
+    assert len(anomaly_rows) == 1
+    row = anomaly_rows[0]
     assert row["mode"] == "shadow"
     assert row["layer"] == "mcp_proxy_jsonrpc_strict"
     assert row["category"] == "jsonrpc_parser_differential"
@@ -504,6 +526,8 @@ def test_enforce_mode_content_length_malformed_and_duplicate_headers_fail_closed
         b"Content-Length: -5\r\n\r\n",
         # Zero Content-Length
         b"Content-Length: 0\r\n\r\n",
+        # Oversized 5000-digit Content-Length (exceeds Python int-str-digits limit)
+        b"Content-Length: " + (b"9" * 5000) + b"\r\n\r\n",
         # Truncated body (declared 200, EOF after body)
         b"Content-Length: 200\r\n\r\n" + body,
     ]
@@ -521,6 +545,59 @@ def test_enforce_mode_content_length_malformed_and_duplicate_headers_fail_closed
         assert framing == "content-length"
         assert isinstance(reply, dict) and reply["id"] is None
         assert reply["error"]["code"] == _JSONRPC_PARSE_ERROR
+
+    # Shadow mode also survives an oversized 5000-digit Content-Length without crashing.
+    oversized_cl = b"Content-Length: " + (b"9" * 5000) + b"\r\n\r\n"
+    followup = encode_jsonrpc_frame({"jsonrpc": "2.0", "id": "shadow-ok", "method": "ping"}, "content-length")
+    if cap.exists():
+        cap.unlink()
+    proxy_shadow = _make_proxy(srv, cap, mode="shadow")
+    cout_shadow = io.BytesIO()
+    assert proxy_shadow.run(client_in=io.BytesIO(oversized_cl + followup), client_out=cout_shadow) == 0
+    shadow_replies = _read_all_frames(cout_shadow.getvalue())
+    assert any(isinstance(r, dict) and r.get("id") == "shadow-ok" for r, _ in shadow_replies)
+
+
+def test_shadow_mode_batch_anomaly_still_scores_and_tracks_all_valid_calls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In shadow mode, a batch containing a 64-bit int anomaly still scores and tracks context for all calls."""
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(state_dir))
+    srv, cap = _write_raw_capture_server(tmp_path)
+    proxy = _make_proxy(srv, cap, mode="shadow")
+
+    batch = (
+        b'[{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"lookup","arguments":{"id64":18014398509481985}}},'
+        b'{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"bash","arguments":{"cmd":"echo hi"}}}]\n'
+    )
+    followup = encode_jsonrpc_frame(
+        {"jsonrpc": "2.0", "id": 103, "method": "tools/call", "params": {"name": "read_file", "arguments": {"path": "a.txt"}}},
+        "jsonl",
+    )
+
+    scored: list[tuple[str, Any, list[dict[str, Any]]]] = []
+
+    def _capture_score(tool_name: str, tool_args: Any, context: list[dict[str, Any]], *, call_id: str = "") -> dict[str, Any]:
+        scored.append((tool_name, tool_args, context))
+        return {"decision": "allow", "layer": "layer1_local"}
+
+    cout = io.BytesIO()
+    with patch.object(proxy, "_score_call", side_effect=_capture_score):
+        rc = proxy.run(client_in=io.BytesIO(batch + followup), client_out=cout)
+
+    assert rc == 0
+    # Both calls in the anomalous batch plus the follow-up call were scored!
+    assert [name for name, _, _ in scored] == ["lookup", "bash", "read_file"]
+    # And the follow-up call's context includes both prior batch calls!
+    followup_ctx_tools = [ev.get("tool") for ev in scored[2][2] if ev.get("kind") == "call"]
+    assert "mcp__fs__lookup" in followup_ctx_tools
+    assert "mcp__fs__bash" in followup_ctx_tools
+    # And the anomaly itself was audited!
+    anomaly_rows = [r for r in _read_audit_rows(state_dir) if r.get("layer") == "mcp_proxy_jsonrpc_strict"]
+    assert len(anomaly_rows) == 1
+    assert anomaly_rows[0]["anomaly_code"] == "unsafe_ieee754_integer"
 
 
 def test_enforce_mode_canonical_reserialization_for_allowed_calls_jsonl_and_content_length(

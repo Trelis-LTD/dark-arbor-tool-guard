@@ -15,6 +15,7 @@ Supports both newline-delimited JSON-RPC (standard MCP stdio) and `Content-Lengt
 
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
 import hashlib
 import itertools
 import json
@@ -65,6 +66,8 @@ _ALLOWED_MCP_RESULT_META_KEYS = frozenset({"content", "_meta", *_UNTRUSTED_FLAGS
 _OMITTED_UNSCREENABLE_RESULT = "[omitted: unscreenable MCP tool result]"
 _MAX_RECURSION_ID_SCAN_BYTES = 4_000_000
 _MAX_SAFE_JSON_INT = 9007199254740991  # 2**53 - 1 (IEEE-754 Number.MAX_SAFE_INTEGER)
+_MAX_JSON_FLOAT_TOKEN_LEN = 128
+_MAX_CONTENT_LENGTH_DIGITS = 12
 _MAX_JSONRPC_NESTING_DEPTH = 128  # Matches strictest mainstream JSON parsers (e.g., Rust serde_json default 128)
 _JS_PROTOTYPE_KEYS = frozenset({"__proto__", "constructor", "prototype"})
 _JSONRPC_PARSE_ERROR = -32700
@@ -114,6 +117,31 @@ def _strict_parse_float(raw_float: str) -> float:
             "non_finite_constant",
             "non-finite JSON floating-point number",
         )
+    if len(raw_float) > _MAX_JSON_FLOAT_TOKEN_LEN:
+        raise _StrictJSONRPCError(
+            "unsafe_ieee754_float",
+            "floating-point literal loses precision under IEEE-754 binary64",
+        )
+    if val == 0.0:
+        mantissa = raw_float.lstrip("-").split("e", 1)[0].split("E", 1)[0].replace(".", "")
+        if mantissa.strip("0"):
+            raise _StrictJSONRPCError(
+                "unsafe_ieee754_float",
+                "floating-point literal underflows to zero under IEEE-754 binary64",
+            )
+        return val
+    try:
+        exact = Decimal(raw_float) == Decimal(repr(val))
+    except (InvalidOperation, ValueError) as exc:
+        raise _StrictJSONRPCError(
+            "unsafe_ieee754_float",
+            "floating-point literal loses precision under IEEE-754 binary64",
+        ) from exc
+    if not exact:
+        raise _StrictJSONRPCError(
+            "unsafe_ieee754_float",
+            "floating-point literal loses precision under IEEE-754 binary64",
+        )
     return val
 
 
@@ -162,13 +190,20 @@ def _validate_content_length_headers(raw: bytes, payload: bytes) -> None:
         low = line.strip().lower()
         if low.startswith(b"content-length:"):
             val_bytes = line.split(b":", 1)[1].strip()
-            if not val_bytes or not val_bytes.isdigit():
+            if not val_bytes or not val_bytes.isdigit() or len(val_bytes) > _MAX_CONTENT_LENGTH_DIGITS:
                 raise _StrictJSONRPCError(
                     "malformed_frame",
                     "invalid Content-Length header value",
                     jsonrpc_code=_JSONRPC_PARSE_ERROR,
                 )
-            cl_values.append(int(val_bytes))
+            try:
+                cl_values.append(int(val_bytes))
+            except ValueError as exc:
+                raise _StrictJSONRPCError(
+                    "malformed_frame",
+                    "invalid Content-Length header value",
+                    jsonrpc_code=_JSONRPC_PARSE_ERROR,
+                ) from exc
     if len(cl_values) != 1:
         raise _StrictJSONRPCError(
             "malformed_frame",
@@ -878,6 +913,19 @@ class MCPGuardProxy:
             flush=True,
         )
 
+    def _dispatch_shadow_fallback(self, payload: bytes) -> None:
+        """Best-effort score and track parseable tools/call items in a forwarded shadow-mode frame."""
+        try:
+            fallback = json.loads(payload.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            return
+        if isinstance(fallback, dict) and fallback.get("method") == "tools/call":
+            self._handle_single_call(fallback)
+        elif isinstance(fallback, list):
+            for item in fallback:
+                if isinstance(item, dict) and item.get("method") == "tools/call":
+                    self._handle_single_call(item)
+
     def _server_to_client_loop(self, server_out: BinaryIO, client_out: BinaryIO) -> None:
         try:
             while True:
@@ -1078,9 +1126,12 @@ class MCPGuardProxy:
                     canonical_frame = _encode_canonical_frame(parsed, framing) if self.mode != "shadow" else None
                 except _StrictJSONRPCError as exc:
                     if self.mode == "shadow":
-                        # Forward immediately in shadow mode without breaking pass-through, then log anomaly.
+                        # Forward immediately in shadow mode without breaking pass-through, log anomaly,
+                        # and still best-effort score/track parseable tools/call items.
                         proc.stdin.write(raw)
                         proc.stdin.flush()
+                        if exc.jsonrpc_code == _JSONRPC_INVALID_REQUEST:
+                            self._dispatch_shadow_fallback(payload)
                         self._record_parser_anomaly(exc, raw=raw, framing=framing)
                     else:
                         self._record_parser_anomaly(exc, raw=raw, framing=framing)
@@ -1106,6 +1157,7 @@ class MCPGuardProxy:
                             proc.stdin.write(raw)
                             proc.stdin.flush()
                             self._record_parser_anomaly(exc, raw=raw, framing=framing)
+                            self._handle_single_call(parsed)
                         else:
                             self._record_parser_anomaly(exc, raw=raw, framing=framing)
                             req_id = _safe_jsonrpc_error_id(parsed.get("id"))
@@ -1141,7 +1193,6 @@ class MCPGuardProxy:
                                     _validate_tool_call_params(item)
                                 except _StrictJSONRPCError as exc:
                                     self._record_parser_anomaly(exc, raw=raw, framing=framing)
-                                    continue
                                 self._handle_single_call(item)
                     else:
                         to_forward: list[Any] = []
