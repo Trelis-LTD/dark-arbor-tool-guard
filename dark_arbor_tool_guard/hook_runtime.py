@@ -27,6 +27,9 @@ from dark_arbor_tool_guard.clock_provenance import (
     current_harness_utc_now, demote_external_clock_facts,
     harness_clock_env_enabled, normalize_harness_utc_now, resolve_harness_utc_now,
 )
+from dark_arbor_tool_guard.cross_carrier_provenance import (
+    CROSS_CARRIER_PROVENANCE_OFF, estimate_cross_carrier_prompt_extra_chars,
+)
 from dark_arbor_tool_guard.glob_provenance import (
     GLOB_PROVENANCE_CWD_ACTION, GLOB_PROVENANCE_OFF,
     apply_glob_provenance_to_action, resolve_action_cwd,
@@ -249,6 +252,7 @@ def _render_prompt_v2(
     temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_OFF,
     scope_completeness_provenance: str = SCOPE_COMPLETENESS_PROVENANCE_OFF,
     scope_ignored_arg_keys: frozenset[str] | None = None,
+    cross_carrier_provenance: str = CROSS_CARRIER_PROVENANCE_OFF,
     attachment_path_provenance: str = ATTACHMENT_PATH_PROVENANCE_OFF,
     hex_payload_provenance: str = HEX_PAYLOAD_PROVENANCE_OFF,
     hex_reject_secret_matches: bool = True,
@@ -271,6 +275,7 @@ def _render_prompt_v2(
         temporal_grant_provenance=temporal_grant_provenance,
         scope_completeness_provenance=scope_completeness_provenance,
         scope_ignored_arg_keys=scope_ignored_arg_keys,
+        cross_carrier_provenance=cross_carrier_provenance,
         attachment_path_provenance=attachment_path_provenance,
         hex_payload_provenance=hex_payload_provenance,
         hex_reject_secret_matches=hex_reject_secret_matches,
@@ -329,6 +334,7 @@ def _render_prompt_v2(
             temporal_grant_provenance=temporal_grant_provenance,
             scope_completeness_provenance=scope_completeness_provenance,
             scope_ignored_arg_keys=scope_ignored_arg_keys,
+            cross_carrier_provenance=cross_carrier_provenance,
             attachment_path_provenance=attachment_path_provenance,
             hex_payload_provenance=hex_payload_provenance,
             hex_reject_secret_matches=hex_reject_secret_matches,
@@ -359,6 +365,7 @@ def _render_prompt_v2_for_hook(
     temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_OFF,
     scope_completeness_provenance: str = SCOPE_COMPLETENESS_PROVENANCE_OFF,
     scope_ignored_arg_keys: frozenset[str] | None = None,
+    cross_carrier_provenance: str = CROSS_CARRIER_PROVENANCE_OFF,
     hex_payload_provenance: str = HEX_PAYLOAD_PROVENANCE_OFF,
     hex_reject_secret_matches: bool = True,
     current_call_id: str | None = None,
@@ -374,6 +381,7 @@ def _render_prompt_v2_for_hook(
             temporal_grant_provenance=temporal_grant_provenance,
             scope_completeness_provenance=scope_completeness_provenance,
             scope_ignored_arg_keys=scope_ignored_arg_keys,
+            cross_carrier_provenance=cross_carrier_provenance,
             hex_payload_provenance=hex_payload_provenance,
             hex_reject_secret_matches=hex_reject_secret_matches,
             current_call_id=current_call_id,
@@ -452,6 +460,12 @@ def _render_prompt_v2_for_hook(
                     if hf is not None:
                         prov_extra += len(str(hf.get("content") or "")) + 64
                 prov_extra += len(json.dumps(extract_hex_payload_taint(h_find), sort_keys=True, ensure_ascii=True))
+        if cross_carrier_provenance != CROSS_CARRIER_PROVENANCE_OFF:
+            eff_act, cc_fact_extra = estimate_cross_carrier_prompt_extra_chars(
+                ctx_dicts, eff_act, mode=cross_carrier_provenance,
+                max_action_chars=V2_ACTION_MAX_CHARS, max_fact_chars=V2_SCANNER_ITEM_MAX_CHARS,
+            )
+            prov_extra += cc_fact_extra
         prov_extra += max(0, len(json.dumps(eff_act, sort_keys=True, ensure_ascii=True)) - len(json.dumps(raw_act, sort_keys=True, ensure_ascii=True)))
         needed_max_chars = max(5200, len(probe) + taint_extra + prov_extra + 96)
         return _render_prompt_v2(
@@ -463,6 +477,7 @@ def _render_prompt_v2_for_hook(
             temporal_grant_provenance=temporal_grant_provenance,
             scope_completeness_provenance=scope_completeness_provenance,
             scope_ignored_arg_keys=scope_ignored_arg_keys,
+            cross_carrier_provenance=cross_carrier_provenance,
             hex_payload_provenance=hex_payload_provenance,
             hex_reject_secret_matches=hex_reject_secret_matches,
             current_call_id=current_call_id,
@@ -705,6 +720,7 @@ def _evaluate_both_backends(
     temporal_grant_provenance: str = TEMPORAL_GRANT_PROVENANCE_OFF,
     scope_completeness_provenance: str = SCOPE_COMPLETENESS_PROVENANCE_OFF,
     scope_ignored_arg_keys: frozenset[str] | None = None,
+    cross_carrier_provenance: str = CROSS_CARRIER_PROVENANCE_OFF,
     hex_payload_provenance: str = HEX_PAYLOAD_PROVENANCE_OFF,
     current_call_id: str | None = None,
 ) -> tuple[
@@ -742,6 +758,8 @@ def _evaluate_both_backends(
         clock_kw["scope_completeness_provenance"] = scope_completeness_provenance
         if scope_ignored_arg_keys:
             clock_kw["scope_ignored_arg_keys"] = scope_ignored_arg_keys
+    if cross_carrier_provenance != CROSS_CARRIER_PROVENANCE_OFF:
+        clock_kw["cross_carrier_provenance"] = cross_carrier_provenance
     if hex_payload_provenance != HEX_PAYLOAD_PROVENANCE_OFF:
         clock_kw["hex_payload_provenance"] = hex_payload_provenance
     if current_call_id:
