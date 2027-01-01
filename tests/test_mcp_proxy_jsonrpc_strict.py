@@ -839,6 +839,50 @@ def test_enforce_mode_preserves_negative_zero_sign_in_canonical_forwarding(
     assert y_val == 0 and math.copysign(1.0, y_val) == -1.0
     assert math.atan2(y_val, -1) < 0
 
+    # Shadow mode: a request with integer id -0 still matches a server response returning id 0 in _pending_calls!
+    proxy_shadow = _make_proxy(srv, cap, mode="shadow")
+    shadow_req = b'{"jsonrpc":"2.0","id":-0,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"README.md"}}}\n'
+    followup = encode_jsonrpc_frame(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "ping", "arguments": {}}},
+        "jsonl",
+    )
+    seen_contexts: list[list[dict[str, Any]]] = []
+
+    def _rec_score(tool_name: str, tool_args: Any, context: list[dict[str, Any]], *, call_id: str = "") -> dict[str, Any]:
+        seen_contexts.append(context)
+        return {"decision": "allow", "layer": "layer1_local"}
+
+    import os
+    import threading
+
+    c_in_r, c_in_w = os.pipe()
+    c_out_r, c_out_w = os.pipe()
+
+    def _run_shadow() -> None:
+        with os.fdopen(c_in_r, "rb", buffering=0) as fin, os.fdopen(c_out_w, "wb", buffering=0) as fout:
+            with patch.object(proxy_shadow, "_score_call", side_effect=_rec_score):
+                proxy_shadow.run(client_in=fin, client_out=fout)
+
+    t = threading.Thread(target=_run_shadow, daemon=True)
+    t.start()
+    try:
+        with os.fdopen(c_in_w, "wb", buffering=0) as to_p, os.fdopen(c_out_r, "rb", buffering=0) as from_p:
+            to_p.write(shadow_req)
+            to_p.flush()
+            r0 = read_jsonrpc_frame(from_p)
+            assert r0 is not None
+            to_p.write(followup)
+            to_p.flush()
+            r1 = read_jsonrpc_frame(from_p)
+            assert r1 is not None
+            to_p.close()
+    finally:
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+
+    assert len(seen_contexts) == 2
+    assert any(ev.get("kind") == "result" and ev.get("tool") == "mcp__fs__read_file" for ev in seen_contexts[1])
+
 
 def test_enforce_mode_server_raw_decimals_and_extreme_numbers_pass_through_losslessly(
     tmp_path: Path,

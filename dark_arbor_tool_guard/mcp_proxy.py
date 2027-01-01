@@ -86,6 +86,12 @@ class _StrictJSONRPCError(ValueError):
         self.jsonrpc_code = jsonrpc_code
 
 
+_INVALID_NON_OBJECT_ERR = _StrictJSONRPCError(
+    "invalid_jsonrpc_message",
+    "JSON-RPC message must be a JSON object",
+)
+
+
 class _UnsafeNumber:
     """Internal sentinel for JSON integers/floats that violate IEEE-754 binary64 safety or precision."""
 
@@ -1204,9 +1210,8 @@ class MCPGuardProxy:
                 continue
             if "result" not in msg and "error" not in msg:
                 continue
-            try:
-                key = json.dumps(msg["id"], sort_keys=True)
-            except (TypeError, ValueError, RecursionError):
+            key = _normalize_jsonrpc_id_key(msg["id"])
+            if key is None:
                 continue
             with self._ctx_lock:
                 tname = self._pending_calls.pop(key, None)
@@ -1278,10 +1283,7 @@ class MCPGuardProxy:
                 call_ev["call_id"] = call_id
             self._append_context(call_ev)
             if "id" in msg:
-                try:
-                    pending_key = json.dumps(msg["id"], sort_keys=True)
-                except (TypeError, ValueError, RecursionError):
-                    pending_key = None
+                pending_key = _normalize_jsonrpc_id_key(msg["id"])
                 if pending_key is not None:
                     with self._ctx_lock:
                         self._pending_calls[pending_key] = tool_name
@@ -1318,8 +1320,10 @@ class MCPGuardProxy:
             call_ev["call_id"] = call_id
         self._append_context(call_ev)
         if "id" in msg:
-            with self._ctx_lock:
-                self._pending_calls[json.dumps(msg["id"], sort_keys=True)] = tool_name
+            pending_key = _normalize_jsonrpc_id_key(msg["id"])
+            if pending_key is not None:
+                with self._ctx_lock:
+                    self._pending_calls[pending_key] = tool_name
         return None
 
     def _pop_pending_server_request(self, raw_id: Any) -> str | int | float | None:
@@ -1346,10 +1350,7 @@ class MCPGuardProxy:
     ) -> _StrictJSONRPCError | None:
         """Return `_StrictJSONRPCError` if `item` fails strict cross-parser validation, else `None`."""
         if not isinstance(item, dict):
-            return _StrictJSONRPCError(
-                "invalid_jsonrpc_message",
-                "JSON-RPC message must be a JSON object",
-            )
+            return _INVALID_NON_OBJECT_ERR
         is_response = _is_client_response_dict(item)
         has_dup_id = id(item) in dup_id_objects
         try:
@@ -1585,14 +1586,17 @@ class MCPGuardProxy:
                         proc.stdin.write(_encode_canonical_frame(fwd_obj, framing))
                         proc.stdin.flush()
                 else:
-                    # Validate all batch items first. If any item has a strict parser-differential anomaly,
-                    # reject all client requests in the batch atomically in ONE single batch reply array
-                    # (never splitting responses or partially executing an adversarial batch), while still
-                    # preserving valid client->server responses and unblocking rejected pending server requests.
-                    validated: list[tuple[Any, _StrictJSONRPCError | None]] = []
+                    # Validate all batch items without allocating tuples/exceptions for non-dict primitives
+                    # (preventing O(N) object blowup on multi-million-zero batches like [0,0,...,0]).
+                    dict_errors: dict[int, _StrictJSONRPCError] = {}
                     first_anomaly: _StrictJSONRPCError | None = None
                     anomaly_count = 0
-                    for item in parsed:
+                    for idx, item in enumerate(parsed):
+                        if not isinstance(item, dict):
+                            if first_anomaly is None:
+                                first_anomaly = _INVALID_NON_OBJECT_ERR
+                            anomaly_count += 1
+                            continue
                         exc = self._validate_enforce_item(
                             item,
                             framing=framing,
@@ -1601,10 +1605,10 @@ class MCPGuardProxy:
                             dup_id_objects=dup_id_objects,
                         )
                         if exc is not None:
+                            dict_errors[idx] = exc
                             if first_anomaly is None:
                                 first_anomaly = exc
                             anomaly_count += 1
-                        validated.append((item, exc))
 
                     if first_anomaly is not None:
                         self._record_parser_anomaly(
@@ -1617,8 +1621,31 @@ class MCPGuardProxy:
                         client_replies: list[dict[str, Any]] = []
                         null_id_error_count = 0
                         collapsed_null_id_errors = False
-                        for item, exc in validated:
-                            if isinstance(item, dict) and _is_client_response_dict(item):
+                        for idx, item in enumerate(parsed):
+                            if not isinstance(item, dict):
+                                null_id_error_count += 1
+                                if null_id_error_count <= _MAX_NULL_ID_BATCH_ERRORS:
+                                    client_replies.append(
+                                        _jsonrpc_error_response(
+                                            None,
+                                            _INVALID_NON_OBJECT_ERR.jsonrpc_code,
+                                            _INVALID_NON_OBJECT_ERR.message,
+                                        )
+                                    )
+                                elif not collapsed_null_id_errors:
+                                    collapsed_null_id_errors = True
+                                    first_null = next((r for r in client_replies if r.get("id") is None), None)
+                                    if first_null is None:
+                                        first_null = _jsonrpc_error_response(
+                                            None,
+                                            _INVALID_NON_OBJECT_ERR.jsonrpc_code,
+                                            _INVALID_NON_OBJECT_ERR.message,
+                                        )
+                                    client_replies = [r for r in client_replies if r.get("id") is not None]
+                                    client_replies.append(first_null)
+                                continue
+                            exc = dict_errors.get(idx)
+                            if _is_client_response_dict(item):
                                 has_dup_id = id(item) in dup_id_objects
                                 if exc is None:
                                     self._pop_pending_server_request(item.get("id"))
@@ -1630,14 +1657,11 @@ class MCPGuardProxy:
                                             _jsonrpc_error_response(popped_id, exc.jsonrpc_code, exc.message)
                                         )
                                 continue
-                            if isinstance(item, dict) and "method" in item and "id" not in item:
+                            if "method" in item and "id" not in item:
                                 continue  # JSON-RPC 2.0: never reply to a notification.
                             err_exc = exc if exc is not None else first_anomaly
-                            if isinstance(item, dict):
-                                has_dup_id = id(item) in dup_id_objects
-                                req_id = None if has_dup_id else _trackable_jsonrpc_id(item.get("id"))
-                            else:
-                                req_id = None
+                            has_dup_id = id(item) in dup_id_objects
+                            req_id = None if has_dup_id else _trackable_jsonrpc_id(item.get("id"))
                             reply_obj = _jsonrpc_error_response(req_id, err_exc.jsonrpc_code, err_exc.message)
                             if req_id is None:
                                 null_id_error_count += 1
@@ -1664,7 +1688,7 @@ class MCPGuardProxy:
 
                     to_forward: list[Any] = []
                     blocked_replies: list[dict[str, Any]] = []
-                    for item, _ in validated:
+                    for item in parsed:
                         assert isinstance(item, dict)
                         if item.get("method") == "tools/call":
                             blocked = self._handle_single_call(item)
