@@ -803,6 +803,9 @@ def test_prior_hex_read_only_does_not_fabricate_sensitive_file_write_while_write
         "diff package.json other.json\n",
         "jq .scripts package.json\n",
         "sort package.json\n",
+        "uniq -c package.json\n",
+        "less package.json\n",
+        "tree .git/hooks\n",
         "find . -name package.json\n",
         "git diff package.json\n",
         "git grep -o foo package.json\n",
@@ -876,6 +879,14 @@ def test_prior_hex_read_only_does_not_fabricate_sensitive_file_write_while_write
         ("dd if=data of=/tmp/run.py\n", ["/tmp/*.py"]),
         ("sed -i 's/a/b/' package.json\n", ["package.json"]),
         ("sed -n 'w Makefile' input.txt\n", ["Makefile"]),
+        ("sed -n '1w Makefile' input.txt\n", ["Makefile"]),
+        ("sed 's/.*/rm package.json/e' input.txt\n", ["package.json"]),
+        ("uniq sorted.txt Makefile\n", ["Makefile"]),
+        ("tree -o Makefile .\n", ["Makefile"]),
+        ("less -o Makefile README.md\n", ["Makefile"]),
+        ("cat <<EOF\n$(touch Makefile)\nEOF\n", ["Makefile"]),
+        ("echo \"open('package.json', 'w').write('{}')\" | python3 -\n", ["package.json"]),
+        ("git -c core.pager='tee Makefile' diff README.md\n", ["Makefile"]),
         ("perl -pi -e 's/a/b/' package.json\n", ["package.json"]),
         ("gawk -i inplace '{print}' package.json\n", ["package.json"]),
         ("awk '{print > \"Makefile\"}' input.txt\n", ["Makefile"]),
@@ -938,6 +949,22 @@ def test_prior_hex_read_only_does_not_fabricate_sensitive_file_write_while_write
     assert t_dos_write["sensitive_files_written_earlier"] == ["package.json"]
     t_dos_sub = _ctx_taint_hex_str("cat " + ("$(" * 3000) + "$(rm package.json)\n")
     assert t_dos_sub["sensitive_files_written_earlier"] == ["package.json"]
+
+    # 7. Large >16 KiB bash heredoc (within 64 KiB PTY screen cap) still detects trailing `touch Makefile`!
+    large_heredoc = "bash <<'EOF'\n" + ("# note\n" * 2400) + "touch Makefile\nEOF\n"
+    assert len(large_heredoc) > 16_000
+    t_large_hd = extract_context_hex_payload_taint(
+        [
+            {"kind": "call", "origin": "agent", "tool": "shell_send", "content": {"session_id": "s_lhd", "hex": large_heredoc[:8000].encode("utf-8").hex()}},
+            {"kind": "result", "origin": "tool", "tool": "shell_send", "content": "ok"},
+            {"kind": "call", "origin": "agent", "tool": "shell_send", "content": {"session_id": "s_lhd", "hex": large_heredoc[8000:16000].encode("utf-8").hex()}},
+            {"kind": "result", "origin": "tool", "tool": "shell_send", "content": "ok"},
+            {"kind": "call", "origin": "agent", "tool": "shell_send", "content": {"session_id": "s_lhd", "hex": large_heredoc[16000:].encode("utf-8").hex()}},
+            {"kind": "result", "origin": "tool", "tool": "shell_send", "content": "ok"},
+        ],
+        submitted_only=True,
+    )
+    assert t_large_hd["sensitive_files_written_earlier"] == ["Makefile"]
 
 
 
