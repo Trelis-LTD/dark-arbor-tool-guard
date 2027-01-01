@@ -794,12 +794,37 @@ def test_enforce_mode_batch_mixed_allow_and_block_forwards_only_canonical_allowe
     assert captured[0]["raw"] == expected_fwd
 
     replies = _read_all_frames(cout.getvalue())
-    assert len(replies) == 2
-    flat = [item for frame_obj, _ in replies for item in (frame_obj if isinstance(frame_obj, list) else [frame_obj])]
-    by_id = {item["id"]: item for item in flat}
+    # Mixed batch returns ONE single merged JSON-RPC batch response array containing both blocked and allowed replies!
+    assert len(replies) == 1 and isinstance(replies[0][0], list) and len(replies[0][0]) == 2
+    by_id = {item["id"]: item for item in replies[0][0]}
     assert by_id[1]["result"]["isError"] is True
     assert "destructive shell" in by_id[1]["result"]["content"][0]["text"]
     assert by_id[2]["result"]["isError"] is False
+
+
+def test_enforce_mode_preserves_negative_zero_sign_in_canonical_forwarding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Negative zero (-0) preserves its IEEE-754 negative sign through strict parsing and canonical re-serialization."""
+    import math
+
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(state_dir))
+    srv, cap = _write_raw_capture_server(tmp_path)
+    proxy = _make_proxy(srv, cap, mode="enforce")
+
+    raw_req = b'{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"atan2","arguments":{"y":-0,"x":-1}}}\n'
+    cout = io.BytesIO()
+    with patch.object(proxy, "_score_call", return_value={"decision": "allow", "layer": "layer1_local"}):
+        assert proxy.run(client_in=io.BytesIO(raw_req), client_out=cout) == 0
+
+    captured = _read_captured(cap)
+    assert len(captured) == 1
+    forwarded = json.loads(captured[0]["payload"].decode("utf-8"))
+    y_val = forwarded["params"]["arguments"]["y"]
+    assert y_val == 0 and math.copysign(1.0, y_val) == -1.0
+    assert math.atan2(y_val, -1) < 0
 
 
 def test_parse_helpers_unit_edge_cases() -> None:
@@ -1220,8 +1245,9 @@ def test_enforce_mode_batch_with_valid_ping_and_duplicate_key_call_isolates_item
     assert b"/etc/passwd" not in captured[0]["raw"]
 
     replies = _read_all_frames(cout.getvalue())
-    flat = [item for frame_obj, _ in replies for item in (frame_obj if isinstance(frame_obj, list) else [frame_obj])]
-    by_id = {item["id"]: item for item in flat}
+    # Must arrive as ONE merged JSON-RPC batch response array (never split into 2 separate arrays)!
+    assert len(replies) == 1 and isinstance(replies[0][0], list) and len(replies[0][0]) == 2
+    by_id = {item["id"]: item for item in replies[0][0]}
     assert by_id[9]["result"]["isError"] is False
     assert by_id[10]["error"]["code"] == _JSONRPC_INVALID_REQUEST
     assert by_id[10]["error"]["message"].startswith("Blocked by Dark Arbor Tool Guard:")

@@ -106,7 +106,9 @@ def _check_valid_utf8_str(value: str) -> None:
         ) from exc
 
 
-def _wire_parse_int(raw_int: str) -> int | _UnsafeNumber:
+def _wire_parse_int(raw_int: str) -> int | float | _UnsafeNumber:
+    if raw_int == "-0":
+        return -0.0
     digits = raw_int[1:] if raw_int.startswith("-") else raw_int
     if len(digits) > _MAX_TRACKED_INT_DIGITS:
         return _UnsafeNumber(
@@ -958,6 +960,7 @@ class MCPGuardProxy:
         self._history_trimmed = False
         self._pending_calls: dict[str, str] = {}
         self._pending_server_requests: dict[str, bool] = {}
+        self._pending_batch_merges: list[dict[str, Any]] = []
         self._shadow_q: queue.Queue[tuple[str, Any, list[dict[str, Any]], str] | None] = queue.Queue()
         self._shadow_worker: threading.Thread | None = None
 
@@ -1122,16 +1125,64 @@ class MCPGuardProxy:
                     elif _is_client_response_dict(item):
                         self._pop_pending_server_request(item.get("id"))
 
+    def _merge_server_frame_with_pending_batches(
+        self,
+        raw: bytes,
+        payload: bytes,
+        framing: str,
+    ) -> list[bytes]:
+        """Merge server batch replies with locally-rejected sibling items into single JSON-RPC batch frames."""
+        with self._ctx_lock:
+            if not self._pending_batch_merges:
+                return [raw]
+        try:
+            parsed = json.loads(payload.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            return [raw]
+        items = parsed if isinstance(parsed, list) else [parsed]
+        is_batch = isinstance(parsed, list)
+        out_frames: list[bytes] = []
+        unmatched: list[Any] = []
+        with self._ctx_lock:
+            for msg in items:
+                matched = False
+                if isinstance(msg, dict) and "id" in msg and ("result" in msg or "error" in msg) and "method" not in msg:
+                    try:
+                        mkey = json.dumps(msg["id"], sort_keys=True)
+                    except (TypeError, ValueError, RecursionError):
+                        mkey = None
+                    if mkey is not None:
+                        for idx, entry in enumerate(self._pending_batch_merges):
+                            if mkey in entry["expected"]:
+                                entry["expected"].remove(mkey)
+                                entry["replies"].append(msg)
+                                matched = True
+                                if not entry["expected"]:
+                                    done = self._pending_batch_merges.pop(idx)
+                                    out_frames.append(encode_jsonrpc_frame(done["replies"], done["framing"]))
+                                break
+                if not matched:
+                    unmatched.append(msg)
+        if unmatched:
+            if len(unmatched) == len(items):
+                out_frames.insert(0, raw)
+            else:
+                out_frames.insert(0, encode_jsonrpc_frame(unmatched if is_batch else unmatched[0], framing))
+        return out_frames
+
     def _server_to_client_loop(self, server_out: BinaryIO, client_out: BinaryIO) -> None:
         try:
             while True:
                 frame = read_jsonrpc_frame(server_out)
                 if frame is None:
                     return
-                raw, payload, _ = frame
+                raw, payload, framing = frame
                 if payload:
                     self._record_server_result(payload)
-                self._write_client(client_out, raw)
+                    for out_chunk in self._merge_server_frame_with_pending_batches(raw, payload, framing):
+                        self._write_client(client_out, out_chunk)
+                else:
+                    self._write_client(client_out, raw)
         except OSError:
             return
 
@@ -1575,6 +1626,26 @@ class MCPGuardProxy:
                             framing=framing,
                             anomaly_count=anomaly_count,
                         )
+                    if client_replies and to_forward:
+                        # Hold locally-rejected batch replies and merge them with the server's replies for
+                        # forwarded client requests into ONE JSON-RPC batch response array.
+                        expected_req_ids: set[str] = set()
+                        for fwd_item in to_forward:
+                            if isinstance(fwd_item, dict) and "method" in fwd_item and "id" in fwd_item:
+                                try:
+                                    expected_req_ids.add(json.dumps(fwd_item["id"], sort_keys=True))
+                                except (TypeError, ValueError, RecursionError):
+                                    pass
+                        if expected_req_ids:
+                            with self._ctx_lock:
+                                self._pending_batch_merges.append({
+                                    "expected": expected_req_ids,
+                                    "replies": list(client_replies),
+                                    "framing": framing,
+                                })
+                            proc.stdin.write(_encode_canonical_frame(to_forward, framing))
+                            proc.stdin.flush()
+                            continue
                     if client_replies:
                         reply_payload: Any = (
                             client_replies[0]
@@ -1593,6 +1664,15 @@ class MCPGuardProxy:
             except OSError:
                 pass
             pump.join(timeout=2.0)
+            with self._ctx_lock:
+                remaining_merges = list(self._pending_batch_merges)
+                self._pending_batch_merges.clear()
+            for entry in remaining_merges:
+                if entry["replies"]:
+                    try:
+                        self._write_client(cout, encode_jsonrpc_frame(entry["replies"], entry["framing"]))
+                    except OSError:
+                        pass
             try:
                 proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
