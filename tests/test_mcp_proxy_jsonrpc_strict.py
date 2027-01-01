@@ -1114,10 +1114,19 @@ def test_audit_health_does_not_penalize_verdict_share_for_parser_anomalies(
     ]
     audit.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
     health = _audit_health(audit, now=now + 1.0)
+    assert health["audit_events"] == 2
+    assert health["recent_calls"] == 1
+    assert health["window_calls"] == 1
     assert health["window_calls_failed"] == 0
     assert health["window_scorable_calls"] == 1
     assert health["window_verdicts"] == 1
     assert health["window_verdict_share"] == 1.0
+
+    # Deeply nested RecursionError server result with float ID 1.0 still matches normalized pending key "1".
+    from dark_arbor_tool_guard.mcp_proxy import _extract_top_level_jsonrpc_result_id
+
+    deep_resp = b'{"jsonrpc":"2.0","id":1.0,"result":{"x":' + (b"[" * 1500) + b"1" + (b"]" * 1500) + b"}}"
+    assert _extract_top_level_jsonrpc_result_id(deep_resp) == "1"
 
 
 def test_enforce_mode_batched_elicitation_responses_and_64bit_server_request_ids(

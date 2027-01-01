@@ -688,7 +688,7 @@ def _extract_top_level_jsonrpc_result_id(raw: bytes) -> str | None:
                             if vend < 0:
                                 return None
                             try:
-                                top_id_key = json.dumps(json.loads(raw[k:vend].decode("utf-8")), sort_keys=True)
+                                top_id_key = _normalize_jsonrpc_id_key(json.loads(raw[k:vend].decode("utf-8")))
                             except (ValueError, UnicodeDecodeError):
                                 return None
                             i = vend
@@ -698,7 +698,7 @@ def _extract_top_level_jsonrpc_result_id(raw: bytes) -> str | None:
                             while vend < n and raw[vend] in b"0123456789.eE+-":
                                 vend += 1
                             try:
-                                top_id_key = json.dumps(json.loads(raw[k:vend].decode("utf-8")), sort_keys=True)
+                                top_id_key = _normalize_jsonrpc_id_key(json.loads(raw[k:vend].decode("utf-8")))
                             except (ValueError, UnicodeDecodeError):
                                 return None
                             i = vend

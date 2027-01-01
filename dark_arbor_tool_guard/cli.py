@@ -362,6 +362,8 @@ def _audit_health(
                 ts = _row_ts(row)
                 if ts is None or ts > max_ts:
                     continue
+                if row.get("layer") == "mcp_proxy_jsonrpc_strict":
+                    continue
                 is_error, is_skip, has_verdict = _classify_audit_row(row)
                 err_label = _normalize_error_label(row) if is_error else ""
                 recent.append((is_error, err_label))
