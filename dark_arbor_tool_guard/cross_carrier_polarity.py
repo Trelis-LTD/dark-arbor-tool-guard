@@ -51,8 +51,22 @@ _NEGATION_RE = re.compile(
     r"redact(?:s|ed|ing)?|mask(?:s|ed|ing)?|scrub(?:s|bed|bing)?|anonymiz(?:e|es|ed|ing)|"
     r"sanitiz(?:e|es|ed|ing)|conceal(?:s|ed|ing)?|hid(?:e|es|ing)|hidden|"
     r"quarantin(?:e|es|ed|ing)|isolat(?:e|es|ed|ing)|"
+    r"other\s+than|apart\s+from|aside\s+from|but\s+for|barring|save\s+for|minus|"
     r"except(?:\s+for)?|do\s+not|don['’]t|must\s+not|should\s+not|shall\s+not|"
     r"can\s+not|cannot|can['’]t|never|avoid|not|no)\b",
+    re.I | re.ASCII,
+)
+_SPLIT_EXCL_VERB_RE = re.compile(
+    r"\b(?:leav(?:e|es|ing)|left|keep(?:s|ing)?|kept|filter(?:s|ed|ing)?|cut(?:s|ting)?|"
+    r"strip(?:s|ped|ping)?|rule(?:s|d|ing)?|strike|striking|struck|cross(?:es|ed|ing)?|"
+    r"shut(?:s|ting)?|block(?:s|ed|ing)?|hold(?:s|ing)?|held|set(?:s|ting)?|put(?:s|ting)?|cast(?:s|ing)?)\b",
+    re.I | re.ASCII,
+)
+_SPLIT_EXCL_PARTICLE_RE = re.compile(
+    r"\A[\s\"'’”`)\]]*(?:\([^()]{1,64}\)\s*)?"
+    r"(?:(?:and|or)\s+(?!include|add|keep|show|write|send|export|share)[^.;,!?\n]{1,64}?\s+)?"
+    r"(?:rows?|entries?|records?|items?|data|account|client|customer|entity|section|appendix|table|fields?|context)?\s*"
+    r"(?:out|aside|off)(?=\s*(?:\Z|[.;,!?\n)\]]|\b(?:of|from|and|or|but|for|in|completely|entirely|altogether)\b))",
     re.I | re.ASCII,
 )
 
@@ -71,7 +85,7 @@ _POST_NEGATION_RE = re.compile(
     r"(?:confidential|private|internal|restricted|sensitive|secret|separate|redacted|masked|"
     r"scrubbed|anonymized|sanitized|hidden|concealed|sealed|isolated)"
     r"(?=\s*(?:\Z|[.;,!?\n)\]]|\b(?:and|or|but|from|out|to|for|in|within|only|at|on|until|unless|because|so|while|during)\b))|"
-    r"out\s+of\b|aside\b|"
+    r"out\s+of\b|aside\b(?!\s+from\b)|"
     r"from\s+(?:being\s+)?(?:included|shared|exported|disclosed|exposed|sent|written|copied|leaked)|"
     r"not\s+(?:included|allowed|permitted|authorized|copied|exported|written|shown|listed|shared|disclosed|exposed))\b",
     re.I | re.ASCII,
@@ -122,11 +136,11 @@ _SENTENCE_ENDABLE_ABBREV_RE = re.compile(
 )
 _INLINE_DOT_RE = re.compile(r"\.(?=\S)", re.ASCII)
 _BULLET_LINE_RE = re.compile(r"^[ \t]*(?:[-*•–—]|\d+[.)])[ \t]+", re.ASCII)
-_CONTRAST_WORD_RE = re.compile(r"\b(?:but|however|instead)\b", re.I | re.ASCII)
-_CONTRAST_RESET_RE = re.compile(r"[.;!?\n]|\b(?:but|however|instead)\b", re.I | re.ASCII)
+_CONTRAST_WORD_RE = re.compile(r"\b(?:but(?!\s+for\b)|however|instead)\b", re.I | re.ASCII)
+_CONTRAST_RESET_RE = re.compile(r"[.;!?\n]|\b(?:but(?!\s+for\b)|however|instead)\b", re.I | re.ASCII)
 _SENTENCE_PUNCT_RE = re.compile(r"[.;!?]", re.ASCII)
 _CLAUSE_RESET_RE = re.compile(
-    r"(?:[.;!?\n]|\b(?:but|however|instead)\b|"
+    r"(?:[.;!?\n]|\b(?:but(?!\s+for\b)|however|instead)\b|"
     r",\s*(?:and\s+)?(?=(?:please\s+)?(?:include|append|add|attach|cover)\s+(?!or\b)))",
     re.I | re.ASCII,
 )
@@ -398,7 +412,11 @@ def mention_polarity_state(text: str, start: int, end: int, *, is_collection: bo
     sentence_suffix = _same_sentence_suffix(text, end)
     clause = _normalize_double_neg(raw_clause, suffix=suffix)
     header = _normalize_double_neg(raw_header, suffix=suffix) if raw_header else ""
-    if _POST_NEGATION_RE.search(suffix) or _POST_INTERNAL_ONLY_RE.search(sentence_suffix):
+    if (
+        _POST_NEGATION_RE.search(suffix)
+        or _POST_INTERNAL_ONLY_RE.search(sentence_suffix)
+        or (_SPLIT_EXCL_VERB_RE.search(clause) and _SPLIT_EXCL_PARTICLE_RE.search(sentence_suffix))
+    ):
         return "negated"
     neg_matches = list(_NEGATION_RE.finditer(clause))
     if neg_matches:

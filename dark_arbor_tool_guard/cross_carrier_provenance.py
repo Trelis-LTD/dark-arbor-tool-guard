@@ -603,7 +603,7 @@ def inspect_cross_carrier_dataflow(
     principal_texts: list[str] = []
     prev_calls: list[tuple[str, str]] = []
     for item in scan_items:
-        if any(item.get(f) for f in _INCOMPLETE_CONTEXT_FLAGS):
+        if item.get("principal_history_trimmed") or any(item.get(f) for f in _INCOMPLETE_CONTEXT_FLAGS):
             budget["truncated"] = True
         text = _extract_item_text(item.get("content"))
         if text and any(m in text for m in _OMITTED_UNSCREENABLE_MARKERS):

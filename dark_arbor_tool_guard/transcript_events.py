@@ -349,10 +349,15 @@ def _user_entry_non_principal_kind(
     return None
 
 
-def _make_user_text_event(text: str, non_principal_kind: str | None) -> dict[str, Any]:
-    if non_principal_kind is not None:
-        return {"kind": non_principal_kind, "origin": "untrusted_history", "content": text}
-    return {"kind": "user", "origin": "principal", "content": text}
+def _make_user_text_event(text: str, non_principal_kind: str | None, *, truncated: bool = False) -> dict[str, Any]:
+    ev = (
+        {"kind": non_principal_kind, "origin": "untrusted_history", "content": text}
+        if non_principal_kind is not None
+        else {"kind": "user", "origin": "principal", "content": text}
+    )
+    if truncated:
+        ev["truncated"] = True
+    return ev
 
 
 def _parse_line_events(
@@ -372,7 +377,8 @@ def _parse_line_events(
         pl = obj["payload"]
         if pl.get("type") == "user_message" and isinstance(pl.get("message"), str) and pl["message"].strip():
             np_kind = _user_entry_non_principal_kind(pl, envelope_sources=((obj, "event_msg"),))
-            events.append(_make_user_text_event(pl["message"].strip()[:_MAX_TEXT], np_kind))
+            raw_msg = pl["message"].strip()
+            events.append(_make_user_text_event(raw_msg[:_MAX_TEXT], np_kind, truncated=len(raw_msg) > _MAX_TEXT))
             return events
     outer_obj = obj
     enclosing: list[dict[str, Any]] = [outer_obj]
@@ -486,11 +492,11 @@ def _parse_line_events(
                         blk_non_principal = _user_entry_non_principal_kind(
                             *layer_sources, envelope_sources=env_sources, block=blk
                         )
-                        events.append(_make_user_text_event(txt[:_MAX_TEXT], blk_non_principal))
+                        events.append(_make_user_text_event(txt[:_MAX_TEXT], blk_non_principal, truncated=len(txt) > _MAX_TEXT))
         else:
             txt = _flatten_content(content)
             if txt:
-                events.append(_make_user_text_event(txt[:_MAX_TEXT], user_non_principal))
+                events.append(_make_user_text_event(txt[:_MAX_TEXT], user_non_principal, truncated=len(txt) > _MAX_TEXT))
     elif role == "assistant":
         if isinstance(content, list):
             for blk in content:
