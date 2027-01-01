@@ -487,6 +487,52 @@ def _extract_safe_top_level_request_id(raw: bytes) -> str | int | None:
     return _safe_jsonrpc_error_id(top_id) if ok and id_count == 1 else None
 
 
+def _split_top_level_json_array_elements(raw: bytes) -> list[bytes] | None:
+    """Iteratively split a top-level JSON array into raw element byte slices without recursion."""
+    n = len(raw)
+    if n == 0 or n > _MAX_RECURSION_ID_SCAN_BYTES:
+        return None
+    i = 0
+    while i < n and raw[i] in b" \t\r\n":
+        i += 1
+    if i >= n or raw[i] != 91:  # '['
+        return None
+    depth = 1
+    elem_start = i + 1
+    i += 1
+    elements: list[bytes] = []
+    while i < n:
+        b = raw[i]
+        if b == 34:  # '"'
+            end = _scan_json_string_end(raw, i)
+            if end < 0:
+                return None
+            i = end
+            continue
+        if b in (123, 91):  # '{', '['
+            depth += 1
+        elif b in (125, 93):  # '}', ']'
+            depth -= 1
+            if depth == 0:
+                seg = raw[elem_start:i].strip()
+                if seg:
+                    elements.append(seg)
+                i += 1
+                break
+            if depth < 0:
+                return None
+        elif b == 44 and depth == 1:  # ',' at array top level
+            seg = raw[elem_start:i].strip()
+            if not seg:
+                return None
+            elements.append(seg)
+            elem_start = i + 1
+        i += 1
+    if depth != 0 or any(raw[p] not in b" \t\r\n" for p in range(i, n)):
+        return None
+    return elements if elements else None
+
+
 def _scan_json_string_end(raw: bytes, start: int) -> int:
     """Return index right after closing `"` for a JSON string starting at `raw[start] == b'"'`, or `-1`."""
     i = start + 1
@@ -1232,7 +1278,7 @@ class MCPGuardProxy:
             if "method" in item and "id" not in item:
                 # JSON-RPC 2.0: never reply to a notification.
                 return (None, None)
-            req_id = _safe_jsonrpc_error_id(item.get("id")) if exc.jsonrpc_code == _JSONRPC_INVALID_REQUEST else None
+            req_id = _safe_jsonrpc_error_id(item.get("id"))
             return (None, _jsonrpc_error_response(req_id, exc.jsonrpc_code, exc.message))
 
         if item.get("method") == "tools/call":
@@ -1281,22 +1327,28 @@ class MCPGuardProxy:
                     break
                 raw, payload, framing = frame
                 if self.mode == "shadow":
-                    # Forward immediately in shadow mode with zero blocking latency!
-                    proc.stdin.write(raw)
-                    proc.stdin.flush()
+                    # Parse and register pending calls/context in-memory BEFORE writing to the server
+                    # so a fast server result cannot race ahead of pending-call tracking, while keeping
+                    # zero blocking latency on guard scoring (scoring runs on the shadow thread) and
+                    # recording any anomaly audit row after forwarding.
+                    anomaly_exc: _StrictJSONRPCError | None = None
                     try:
                         parsed = _parse_client_jsonrpc_frame(raw, payload, framing)
                     except _StrictJSONRPCError as exc:
+                        anomaly_exc = exc
                         if payload:
                             self._dispatch_shadow_fallback(payload)
-                        self._record_parser_anomaly(exc, raw=raw, framing=framing)
+                        proc.stdin.write(raw)
+                        proc.stdin.flush()
+                        self._record_parser_anomaly(anomaly_exc, raw=raw, framing=framing)
                         continue
+                    param_anomalies: list[_StrictJSONRPCError] = []
                     if isinstance(parsed, dict):
                         if parsed.get("method") == "tools/call":
                             try:
                                 _validate_tool_call_params(parsed)
                             except _StrictJSONRPCError as exc:
-                                self._record_parser_anomaly(exc, raw=raw, framing=framing)
+                                param_anomalies.append(exc)
                             self._handle_single_call(parsed)
                         elif _is_client_response_dict(parsed):
                             self._pop_pending_server_request(parsed.get("id"))
@@ -1306,10 +1358,14 @@ class MCPGuardProxy:
                                 try:
                                     _validate_tool_call_params(item)
                                 except _StrictJSONRPCError as exc:
-                                    self._record_parser_anomaly(exc, raw=raw, framing=framing)
+                                    param_anomalies.append(exc)
                                 self._handle_single_call(item)
                             elif isinstance(item, dict) and _is_client_response_dict(item):
                                 self._pop_pending_server_request(item.get("id"))
+                    proc.stdin.write(raw)
+                    proc.stdin.flush()
+                    for exc in param_anomalies:
+                        self._record_parser_anomaly(exc, raw=raw, framing=framing)
                     continue
 
                 # Enforce mode: strict RFC-8259 wire parse first, then per-item validation, scoring, and canonical forwarding.
@@ -1317,6 +1373,32 @@ class MCPGuardProxy:
                     parsed = _parse_strict_json_wire(raw, payload, framing)
                 except _StrictJSONRPCError as exc:
                     self._record_parser_anomaly(exc, raw=raw, framing=framing)
+                    batch_elems = _split_top_level_json_array_elements(payload)
+                    if batch_elems is not None:
+                        server_err_batch: list[dict[str, Any]] = []
+                        has_client_facing = False
+                        for elem_raw in batch_elems:
+                            ekind, etracked = _classify_top_level_client_frame(elem_raw)
+                            if ekind == "response":
+                                popped_id = self._pop_pending_server_request(etracked)
+                                if popped_id is not None:
+                                    server_err_batch.append(
+                                        _jsonrpc_error_response(popped_id, exc.jsonrpc_code, exc.message)
+                                    )
+                            elif ekind != "notification":
+                                has_client_facing = True
+                        if server_err_batch:
+                            proc.stdin.write(encode_jsonrpc_frame(server_err_batch, framing))
+                            proc.stdin.flush()
+                        if has_client_facing:
+                            self._write_client(
+                                cout,
+                                encode_jsonrpc_frame(
+                                    _jsonrpc_error_response(None, exc.jsonrpc_code, exc.message),
+                                    framing,
+                                ),
+                            )
+                        continue
                     frame_kind, tracked_id = _classify_top_level_client_frame(payload)
                     if frame_kind == "notification":
                         continue
@@ -1331,7 +1413,11 @@ class MCPGuardProxy:
                             )
                             proc.stdin.flush()
                         continue
-                    req_id = tracked_id if (frame_kind == "request" and exc.jsonrpc_code == _JSONRPC_INVALID_REQUEST) else None
+                    req_id = (
+                        tracked_id
+                        if (frame_kind == "request" and (exc.jsonrpc_code == _JSONRPC_INVALID_REQUEST or exc.code == "deep_nesting"))
+                        else None
+                    )
                     self._write_client(
                         cout,
                         encode_jsonrpc_frame(

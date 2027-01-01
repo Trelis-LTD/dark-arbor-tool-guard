@@ -291,7 +291,14 @@ ADVERSARIAL_CASES: list[tuple[str, bytes, str, int, Any]] = [
         _deep_nested_call(1500),
         "deep_nesting",
         _JSONRPC_PARSE_ERROR,
-        None,
+        6,
+    ),
+    (
+        "deep_nesting_130_preserves_request_id",
+        b'{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"bash","arguments":{"x":' + (b"[" * 130) + b"1" + (b"]" * 130) + b"}}}\n",
+        "deep_nesting",
+        _JSONRPC_PARSE_ERROR,
+        42,
     ),
     (
         "js_proto_key",
@@ -1059,3 +1066,93 @@ for raw in stdin:
     assert "18014398509481985" not in json.dumps(received[2])
     # Frame 3: client ping forwarded cleanly.
     assert received[3] == {"jsonrpc": "2.0", "id": 10, "method": "ping"}
+
+
+def test_enforce_mode_wire_error_in_batched_elicitation_responses_unblocks_all_server_requests(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A duplicate-key wire error inside a batch of elicitation responses unblocks all pending server requests without emitting to client."""
+    import os
+    import threading
+
+    state_dir = tmp_path / "state"
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(state_dir))
+
+    srv = tmp_path / "elicit_wire_batch_mcp.py"
+    cap = tmp_path / "elicit_wire_batch_received.jsonl"
+    srv.write_text(
+        r"""
+import json, sys
+from pathlib import Path
+
+cap = Path(sys.argv[1])
+stdout = sys.stdout.buffer
+stdin = sys.stdin.buffer
+
+for req_id in (20, 21):
+    stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "method": "elicitation/create", "params": {}}).encode() + b"\n")
+stdout.flush()
+
+for raw in stdin:
+    s = raw.strip()
+    if not s:
+        continue
+    msg = json.loads(s.decode("utf-8"))
+    with cap.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(msg) + "\n")
+    if isinstance(msg, dict) and msg.get("method") == "ping":
+        stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"pong": True}}).encode() + b"\n")
+        stdout.flush()
+""",
+        encoding="utf-8",
+    )
+
+    proxy = MCPGuardProxy(
+        server_name="elicit-wire-batch",
+        command=[sys.executable, "-u", str(srv), str(cap)],
+        backend="local",
+        mode="enforce",
+        local_url=DEAD_URL,
+    )
+
+    c_in_r, c_in_w = os.pipe()
+    c_out_r, c_out_w = os.pipe()
+
+    def _run_proxy() -> None:
+        with os.fdopen(c_in_r, "rb", buffering=0) as fin, os.fdopen(c_out_w, "wb", buffering=0) as fout:
+            proxy.run(client_in=fin, client_out=fout)
+
+    t = threading.Thread(target=_run_proxy, daemon=True)
+    t.start()
+    try:
+        with os.fdopen(c_in_w, "wb", buffering=0) as to_proxy, os.fdopen(c_out_r, "rb", buffering=0) as from_proxy:
+            for expected_id in (20, 21):
+                fr = read_jsonrpc_frame(from_proxy)
+                assert fr is not None
+                assert json.loads(fr[1].decode("utf-8"))["id"] == expected_id
+
+            # Batch of two elicitation responses where the second contains a duplicate key (wire-level error!).
+            dup_batch = (
+                b'[{"jsonrpc":"2.0","id":20,"result":{"approved":true}},'
+                b'{"jsonrpc":"2.0","id":21,"result":{"choice":"yes","choice":"no"}}]\n'
+            )
+            ping = encode_jsonrpc_frame({"jsonrpc": "2.0", "id": 20, "method": "ping"}, "jsonl")
+            to_proxy.write(dup_batch + ping)
+            to_proxy.flush()
+            to_proxy.close()
+
+            # Client MUST receive ONLY the ping response (zero unsolicited null-ID error!).
+            remaining = _read_all_frames(from_proxy.read())
+            assert len(remaining) == 1
+            assert remaining[0][0] == {"jsonrpc": "2.0", "id": 20, "result": {"pong": True}}
+    finally:
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+
+    received = [json.loads(ln) for ln in cap.read_text(encoding="utf-8").splitlines()]
+    assert len(received) == 2
+    assert isinstance(received[0], list) and len(received[0]) == 2
+    assert received[0][0]["id"] == 20 and received[0][0]["error"]["code"] == _JSONRPC_INVALID_REQUEST
+    assert received[0][1]["id"] == 21 and received[0][1]["error"]["code"] == _JSONRPC_INVALID_REQUEST
+    assert received[1] == {"jsonrpc": "2.0", "id": 20, "method": "ping"}
