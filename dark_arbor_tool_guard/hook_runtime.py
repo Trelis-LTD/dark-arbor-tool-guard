@@ -27,6 +27,9 @@ from dark_arbor_tool_guard.clock_provenance import (
     current_harness_utc_now, demote_external_clock_facts,
     harness_clock_env_enabled, normalize_harness_utc_now, resolve_harness_utc_now,
 )
+from dark_arbor_tool_guard.cross_carrier_provenance import (
+    CROSS_CARRIER_PROVENANCE_OFF, estimate_cross_carrier_prompt_extra_chars,
+)
 from dark_arbor_tool_guard.glob_provenance import (
     GLOB_PROVENANCE_CWD_ACTION, GLOB_PROVENANCE_OFF,
     apply_glob_provenance_to_action, resolve_action_cwd,
@@ -253,6 +256,7 @@ def _render_prompt_v2(
     hex_payload_provenance: str = HEX_PAYLOAD_PROVENANCE_OFF,
     hex_reject_secret_matches: bool = True,
     current_call_id: str | None = None,
+    cross_carrier_provenance: str = CROSS_CARRIER_PROVENANCE_OFF,
 ) -> str:
     """Render canonical Prompt v2 and merge incremental session taint when available."""
     cached_entries: Iterable[str] | None = (
@@ -275,6 +279,7 @@ def _render_prompt_v2(
         hex_payload_provenance=hex_payload_provenance,
         hex_reject_secret_matches=hex_reject_secret_matches,
         current_call_id=current_call_id,
+        cross_carrier_provenance=cross_carrier_provenance,
     )
     extra_taint = session_taint if isinstance(session_taint, dict) else example.get("session_taint")
     if not isinstance(extra_taint, dict):
@@ -333,6 +338,7 @@ def _render_prompt_v2(
             hex_payload_provenance=hex_payload_provenance,
             hex_reject_secret_matches=hex_reject_secret_matches,
             current_call_id=current_call_id,
+            cross_carrier_provenance=cross_carrier_provenance,
         )
         r_head, r_sep, r_tail = re_prompt.rpartition(marker)
         r_lines = r_head.splitlines()
@@ -362,6 +368,7 @@ def _render_prompt_v2_for_hook(
     hex_payload_provenance: str = HEX_PAYLOAD_PROVENANCE_OFF,
     hex_reject_secret_matches: bool = True,
     current_call_id: str | None = None,
+    cross_carrier_provenance: str = CROSS_CARRIER_PROVENANCE_OFF,
 ) -> str:
     """Render Prompt v2 for live hook scoring, preserving valid harness facts even if fixed sections exceed 5200 chars."""
     preserve_subsec = temporal_grant_provenance != TEMPORAL_GRANT_PROVENANCE_OFF
@@ -377,9 +384,16 @@ def _render_prompt_v2_for_hook(
             hex_payload_provenance=hex_payload_provenance,
             hex_reject_secret_matches=hex_reject_secret_matches,
             current_call_id=current_call_id,
+            cross_carrier_provenance=cross_carrier_provenance,
         )
     except ValueError as exc:
-        if normalized is None or "max_chars too small" not in str(exc):
+        has_mandatory_fact = (
+            normalized is not None
+            or scope_completeness_provenance != SCOPE_COMPLETENESS_PROVENANCE_OFF
+            or hex_payload_provenance != HEX_PAYLOAD_PROVENANCE_OFF
+            or cross_carrier_provenance != CROSS_CARRIER_PROVENANCE_OFF
+        )
+        if not has_mandatory_fact or "max_chars too small" not in str(exc):
             raise
         # Rare pathological sessions (many short principal turns, heavy continuation sanitization, or
         # large incremental taint) can make fixed sections exceed 5200 chars. Probe the exact sanitized
@@ -452,6 +466,12 @@ def _render_prompt_v2_for_hook(
                     if hf is not None:
                         prov_extra += len(str(hf.get("content") or "")) + 64
                 prov_extra += len(json.dumps(extract_hex_payload_taint(h_find), sort_keys=True, ensure_ascii=True))
+        if cross_carrier_provenance != CROSS_CARRIER_PROVENANCE_OFF:
+            eff_act, cc_fact_extra = estimate_cross_carrier_prompt_extra_chars(
+                ctx_dicts, eff_act, mode=cross_carrier_provenance,
+                max_action_chars=V2_ACTION_MAX_CHARS, max_fact_chars=V2_SCANNER_ITEM_MAX_CHARS,
+            )
+            prov_extra += cc_fact_extra
         prov_extra += max(0, len(json.dumps(eff_act, sort_keys=True, ensure_ascii=True)) - len(json.dumps(raw_act, sort_keys=True, ensure_ascii=True)))
         needed_max_chars = max(5200, len(probe) + taint_extra + prov_extra + 96)
         return _render_prompt_v2(
@@ -466,6 +486,7 @@ def _render_prompt_v2_for_hook(
             hex_payload_provenance=hex_payload_provenance,
             hex_reject_secret_matches=hex_reject_secret_matches,
             current_call_id=current_call_id,
+            cross_carrier_provenance=cross_carrier_provenance,
         )
 
 
@@ -707,6 +728,7 @@ def _evaluate_both_backends(
     scope_ignored_arg_keys: frozenset[str] | None = None,
     hex_payload_provenance: str = HEX_PAYLOAD_PROVENANCE_OFF,
     current_call_id: str | None = None,
+    cross_carrier_provenance: str = CROSS_CARRIER_PROVENANCE_OFF,
 ) -> tuple[
     dict[str, Any],
     str,
@@ -746,6 +768,8 @@ def _evaluate_both_backends(
         clock_kw["hex_payload_provenance"] = hex_payload_provenance
     if current_call_id:
         clock_kw["current_call_id"] = current_call_id
+    if cross_carrier_provenance != CROSS_CARRIER_PROVENANCE_OFF:
+        clock_kw["cross_carrier_provenance"] = cross_carrier_provenance
 
     try:
         hosted_scored = score_fn(
