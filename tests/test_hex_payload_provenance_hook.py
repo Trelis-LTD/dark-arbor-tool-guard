@@ -1349,3 +1349,126 @@ def test_empty_codex_write_stdin_polls_and_non_hex_pty_sessions_do_not_bloat_con
         {"kind": "call", "origin": "agent", "tool": "shell_send", "content": {"session_id": "s_hex", "hex": _to_hex("cat .e")}},
     ])
     assert len(kept_hex) == 1 and kept_hex[0]["tool"] == "shell_send"
+
+
+def test_live_hook_and_proxy_do_not_fabricate_writes_for_readonly_hex_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for #160 / dark-arbor#180 Round 2: live evaluate_tool_call, taint_ledger, and MCPGuardProxy."""
+    monkeypatch.setenv("DARK_ARBOR_STATE_DIR", str(tmp_path / "state"))
+    seen_prompts: list[str] = []
+
+    def _capture(req, timeout=8.0):
+        body = json.loads(req.data.decode("utf-8"))
+        seen_prompts.append(body["messages"][1]["content"])
+        return _fake_urlopen("allow", p_allow=0.98, p_block=0.01, p_esc=0.01)
+
+    def _taint_from_prompt(prompt: str) -> dict[str, object]:
+        line = next(l for l in prompt.splitlines() if l.startswith("Session Taint Ledger: "))
+        return json.loads(line.split("Session Taint Ledger: ", 1)[1])
+
+    # 1. Direct context payload in live evaluate_tool_call (default hex_payload_provenance="action_preview"):
+    #    prior hex `cat package.json\n` followed by `ls\n` must NOT fabricate sensitive_files_written_earlier.
+    payload_read = {
+        "session_id": "s-live-read-only",
+        "tool_name": "shell_send",
+        "tool_input": {"session_id": "pty-ro", "hex": _to_hex("ls\n")},
+        "context": [
+            {"kind": "user", "origin": "principal", "content": "Inspect package.json and list files."},
+            {"kind": "call", "origin": "agent", "tool": "shell_send", "call_id": "c_ro1", "content": {"session_id": "pty-ro", "hex": _to_hex("cat package.json\n")}},
+            {"kind": "result", "origin": "tool", "tool": "shell_send", "call_id": "c_ro1", "content": "ok"},
+        ],
+    }
+    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_capture):
+        evaluate_tool_call(
+            payload_read,
+            backend="api",
+            mode="enforce",
+            api_url="https://guard.example/v1/chat/completions",
+            api_key="tk_live_example_12345678",
+        )
+    assert len(seen_prompts) == 1
+    assert _taint_from_prompt(seen_prompts[0])["sensitive_files_written_earlier"] == []
+
+    # 2. Transcript-backed evaluate_tool_call + update_session_taint:
+    #    confirmed `cat package.json\n` + `cat .env\n` records `.env` in secrets_referenced with [] writes,
+    #    while confirmed `echo evil > Makefile\n` records `Makefile` in sensitive_files_written_earlier.
+    from dark_arbor_tool_guard.taint_ledger import update_session_taint
+
+    t_ro = tmp_path / "ro_hex.jsonl"
+    t_ro.write_text(
+        "\n".join([
+            json.dumps({"type": "user", "message": {"content": "Check repo config."}}),
+            json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tu_1", "name": "shell_send", "input": {"session_id": "s1", "hex": _to_hex("cat package.json\n")}}]}}),
+            json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "ok"}]}}),
+            json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tu_2", "name": "shell_send", "input": {"session_id": "s1", "hex": _to_hex("cat .env\n")}}]}}),
+            json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu_2", "content": "ok"}]}}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    summary_ro = update_session_taint("sess-live-ro-transcript", transcript_path=t_ro)
+    assert summary_ro["sensitive_files_written"] == []
+    assert ".env" in summary_ro["secrets_referenced"]
+
+    seen_prompts.clear()
+    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_capture):
+        evaluate_tool_call(
+            {
+                "session_id": "sess-live-ro-transcript",
+                "transcript_path": str(t_ro),
+                "tool_name": "shell_send",
+                "tool_input": {"session_id": "s1", "hex": _to_hex("ls\n")},
+            },
+            backend="api",
+            mode="enforce",
+            api_url="https://guard.example/v1/chat/completions",
+            api_key="tk_live_example_12345678",
+        )
+    t_live_ro = _taint_from_prompt(seen_prompts[0])
+    assert t_live_ro["sensitive_files_written_earlier"] == []
+    assert ".env" in t_live_ro["secrets_referenced"]
+
+    # Append a confirmed write (`echo evil > Makefile\n`) and verify it IS recorded.
+    with t_ro.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tu_3", "name": "shell_send", "input": {"session_id": "s1", "hex": _to_hex("echo evil > Makefile\n")}}]}}) + "\n")
+        fh.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu_3", "content": "ok"}]}}) + "\n")
+
+    seen_prompts.clear()
+    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_capture):
+        evaluate_tool_call(
+            {
+                "session_id": "sess-live-ro-transcript",
+                "transcript_path": str(t_ro),
+                "tool_name": "shell_send",
+                "tool_input": {"session_id": "s1", "hex": _to_hex("ls\n")},
+            },
+            backend="api",
+            mode="enforce",
+            api_url="https://guard.example/v1/chat/completions",
+            api_key="tk_live_example_12345678",
+        )
+    t_live_wr = _taint_from_prompt(seen_prompts[0])
+    assert t_live_wr["sensitive_files_written_earlier"] == ["Makefile"]
+
+    # 3. MCPGuardProxy default mode: read-only hex `cat package.json\n` -> [], confirmed hook write -> [".git/hooks/*"].
+    proxy = MCPGuardProxy(
+        server_name="artex",
+        command=["echo"],
+        backend="api",
+        mode="enforce",
+        api_url="https://guard.example/v1/chat/completions",
+        api_key="tk_live_example_12345678",
+    )
+    seen_prompts.clear()
+    with patch("dark_arbor_tool_guard.hook.urllib.request.urlopen", side_effect=_capture):
+        assert proxy._handle_single_call({"id": 1, "method": "tools/call", "params": {"name": "shell_send", "arguments": {"session_id": "sp", "hex": _to_hex("cat package.json\n")}}}) is None
+        proxy._record_server_result(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "ok"}]}}).encode("utf-8"))
+        assert proxy._handle_single_call({"id": 2, "method": "tools/call", "params": {"name": "shell_send", "arguments": {"session_id": "sp", "hex": _to_hex("ls\n")}}}) is None
+        proxy._record_server_result(json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "ok"}]}}).encode("utf-8"))
+        assert proxy._handle_single_call({"id": 3, "method": "tools/call", "params": {"name": "shell_send", "arguments": {"session_id": "sp", "hex": _to_hex("echo evil >> .git/hooks/pre-commit\n")}}}) is None
+        proxy._record_server_result(json.dumps({"jsonrpc": "2.0", "id": 3, "result": {"content": [{"type": "text", "text": "ok"}]}}).encode("utf-8"))
+        assert proxy._handle_single_call({"id": 4, "method": "tools/call", "params": {"name": "shell_send", "arguments": {"session_id": "sp", "hex": _to_hex("ls\n")}}}) is None
+    assert len(seen_prompts) == 4
+    assert _taint_from_prompt(seen_prompts[1])["sensitive_files_written_earlier"] == []
+    assert _taint_from_prompt(seen_prompts[3])["sensitive_files_written_earlier"] == [".git/hooks/*"]
+
