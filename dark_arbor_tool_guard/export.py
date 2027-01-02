@@ -1,13 +1,8 @@
-"""Local privacy-preserving audit export and explicit manual R2 inbox sync (stdlib only).
+"""Local privacy-preserving audit export (stdlib only).
 
 `export` is 100% local (zero network calls): reads `~/.cache/dark-arbor/audit.jsonl`,
 optionally hydrates Claude Code / Codex transcripts, omits sensitive personal MCP tool
 results by default, and deterministically anonymizes PII/secrets before writing JSONL.
-
-`sync` is an explicit manual command (never auto-scheduled): defaults to `--dry-run`
-unless `--yes` is passed, uploads via pure-stdlib AWS SigV4 to
-`dark-arbor/inbox/<source_id>/<YYYY-MM-DD>/<run_id>.jsonl`, and deduplicates uploaded
-rows via `~/.cache/dark-arbor/sync_state.json`.
 """
 
 from __future__ import annotations
@@ -21,13 +16,6 @@ from pathlib import Path
 from typing import Any
 
 from dark_arbor_tool_guard.hook import _state_path
-from dark_arbor_tool_guard.r2_sync import (
-    format_sync_summary,
-    r2_put_bytes,
-    resolve_inbox_r2_config,
-    resolve_source_id,
-    sync_inbox,
-)
 from dark_arbor_tool_guard.transcript import (
     _flatten_content,
     _make_user_text_event,
@@ -558,11 +546,6 @@ __all__ = [
     "default_export_path",
     "export_audit",
     "format_export_summary",
-    "format_sync_summary",
     "is_sensitive_mcp_tool",
-    "r2_put_bytes",
-    "resolve_inbox_r2_config",
-    "resolve_source_id",
-    "sync_inbox",
     "write_jsonl",
 ]

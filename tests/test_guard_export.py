@@ -1,12 +1,9 @@
-"""Tests for local privacy-preserving `export` and explicit manual R2 SigV4 `sync`."""
+"""Tests for local privacy-preserving `export` (and removal of R2 inbox `sync`)."""
 
 from __future__ import annotations
 
-import hashlib
+import importlib
 import json
-import threading
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -320,138 +317,24 @@ def test_export_metadata_only_filtering_and_deterministic_sampling(tmp_path: Pat
     assert len(out_file.read_text(encoding="utf-8").splitlines()) == 2
 
 
-@contextmanager
-def _mock_r2_server():
-    received: list[dict[str, Any]] = []
+def test_sync_subcommand_and_r2_sync_module_removed() -> None:
+    for removed_cmd in ("sync", "sync-r2"):
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main([removed_cmd])
+        assert exc_info.value.code != 0
 
-    class Handler(BaseHTTPRequestHandler):
-        def do_PUT(self):  # noqa: N802
-            length = int(self.headers.get("Content-Length", "0"))
-            body = self.rfile.read(length)
-            received.append({
-                "path": self.path,
-                "headers": {k.lower(): v for k, v in self.headers.items()},
-                "body": body,
-            })
-            self.send_response(200)
-            self.end_headers()
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("dark_arbor_tool_guard.r2_sync")
 
-        def log_message(self, *a):
-            pass
-
-    httpd = HTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    try:
-        yield f"http://127.0.0.1:{httpd.server_port}", received
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-
-
-def test_sync_defaults_to_dry_run_and_uploads_with_sigv4_and_dedups(tmp_path: Path, monkeypatch, capsys) -> None:
-    audit_path = _write_audit(tmp_path / "audit.jsonl", _sample_audit_rows())
-    state_file = tmp_path / "sync_state.json"
-    preview_file = tmp_path / "preview.jsonl"
-
-    # Dry-run default (without --yes): works with NO R2 creds, writes preview, does NOT update sync_state.json
-    for var in (
-        "DARK_ARBOR_INBOX_ENDPOINT", "R2_ENDPOINT",
-        "DARK_ARBOR_INBOX_BUCKET", "R2_BUCKET",
-        "DARK_ARBOR_INBOX_ACCESS_KEY_ID", "R2_ACCESS_KEY_ID",
-        "DARK_ARBOR_INBOX_SECRET_ACCESS_KEY", "R2_SECRET_ACCESS_KEY",
+    for removed_sym in (
+        "sync_inbox",
+        "r2_put_bytes",
+        "resolve_inbox_r2_config",
+        "resolve_source_id",
+        "format_sync_summary",
     ):
-        monkeypatch.delenv(var, raising=False)
-
-    dry = guard_export.sync_inbox(
-        audit_file=audit_path,
-        source_id="My Laptop!",
-        yes=False,
-        state_file=state_file,
-        preview_path=preview_file,
-        metadata_only=True,
-        export_all=True,
-    )
-    assert dry["dry_run"] is True
-    assert dry["uploaded"] is False
-    assert dry["row_count"] == 3
-    assert dry["r2_key"].startswith("dark-arbor/inbox/my-laptop/")
-    assert dry["r2_key"].endswith(".jsonl")
-    assert preview_file.is_file()
-    assert not state_file.exists()
-
-    # Actual upload with --yes against local mock HTTP server verifying SigV4 headers & dedup
-    with _mock_r2_server() as (endpoint, received):
-        secret_key = "super-secret-r2-key-never-print"
-        access_key = "AKIA_TEST_ACCESS_KEY"
-        monkeypatch.setenv("DARK_ARBOR_INBOX_ENDPOINT", endpoint)
-        monkeypatch.setenv("DARK_ARBOR_INBOX_BUCKET", "da-inbox-bucket")
-        monkeypatch.setenv("DARK_ARBOR_INBOX_ACCESS_KEY_ID", access_key)
-        monkeypatch.setenv("DARK_ARBOR_INBOX_SECRET_ACCESS_KEY", secret_key)
-
-        rc = cli_main([
-            "sync",
-            "--from-file", str(preview_file),
-            "--source-id", "devbox-01",
-            "--state-file", str(state_file),
-            "--yes",
-        ])
-        assert rc == 0
-        out = capsys.readouterr().out
-        assert "UPLOADED" in out
-        assert "dark-arbor/inbox/devbox-01/" in out
-        # Never print or log any secret values!
-        assert secret_key not in out
-        assert access_key not in out
-
-        assert len(received) == 1
-        req = received[0]
-        assert req["path"].startswith("/da-inbox-bucket/dark-arbor/inbox/devbox-01/")
-        assert req["headers"]["authorization"].startswith(f"AWS4-HMAC-SHA256 Credential={access_key}/")
-        assert req["headers"]["x-amz-content-sha256"] == hashlib.sha256(req["body"]).hexdigest()
-        assert "x-amz-date" in req["headers"]
-        assert len(req["body"].decode("utf-8").splitlines()) == 3
-        assert state_file.is_file()
-
-        # Re-running sync --yes skips all 3 already-uploaded rows and makes ZERO HTTP PUTs
-        rc2 = cli_main([
-            "sync",
-            "--from-file", str(preview_file),
-            "--source-id", "devbox-01",
-            "--state-file", str(state_file),
-            "--yes",
-        ])
-        assert rc2 == 0
-        out2 = capsys.readouterr().out
-        assert "Rows: 0 new (3 duplicates skipped)" in out2
-        assert len(received) == 1
-
-        # Appending 1 new row uploads ONLY that 1 new row
-        extra_row = {
-            "ts": 1700000099.0,
-            "decision_hash": "hash_brand_new",
-            "harness": "mcp-proxy",
-            "session_id": "mcp-1",
-            "tool": "mcp__github__create_pr",
-            "decision": "allow",
-            "p_block": 0.02,
-            "p_escalate": 0.01,
-        }
-        with audit_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(extra_row) + "\n")
-
-        res3 = guard_export.sync_inbox(
-            audit_file=audit_path,
-            source_id="devbox-01",
-            yes=True,
-            state_file=state_file,
-            metadata_only=True,
-            export_all=True,
-        )
-        assert res3["uploaded"] is True
-        assert res3["row_count"] == 1
-        assert res3["skipped_duplicates"] == 3
-        assert len(received) == 2
-        assert len(received[1]["body"].decode("utf-8").splitlines()) == 1
+        assert not hasattr(guard_export, removed_sym)
+        assert removed_sym not in guard_export.__all__
 
 
 def test_sensitive_mcp_tool_coverage_and_no_anonymize_flag(tmp_path: Path) -> None:
@@ -475,31 +358,6 @@ def test_sensitive_mcp_tool_coverage_and_no_anonymize_flag(tmp_path: Path) -> No
     )
     assert summary["anonymized"] is False
     assert "alice@corp.example" in json.dumps(raw_rows)
-
-
-def test_sync_r2_fallback_env_vars_and_missing_creds_error(tmp_path: Path, monkeypatch) -> None:
-    for var in (
-        "DARK_ARBOR_INBOX_ENDPOINT", "R2_ENDPOINT",
-        "DARK_ARBOR_INBOX_BUCKET", "R2_BUCKET",
-        "DARK_ARBOR_INBOX_ACCESS_KEY_ID", "R2_ACCESS_KEY_ID",
-        "DARK_ARBOR_INBOX_SECRET_ACCESS_KEY", "R2_SECRET_ACCESS_KEY",
-    ):
-        monkeypatch.delenv(var, raising=False)
-
-    with pytest.raises(RuntimeError, match="missing required R2 inbox environment variables"):
-        guard_export.resolve_inbox_r2_config()
-
-    monkeypatch.setenv("R2_ENDPOINT", "https://r2.example.invalid")
-    monkeypatch.setenv("R2_BUCKET", "fallback-bucket")
-    monkeypatch.setenv("R2_ACCESS_KEY_ID", "ak-fallback")
-    monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "sk-fallback")
-    cfg = guard_export.resolve_inbox_r2_config()
-    assert cfg == {
-        "endpoint": "https://r2.example.invalid",
-        "bucket": "fallback-bucket",
-        "access_key_id": "ak-fallback",
-        "secret_access_key": "sk-fallback",
-    }
 
 
 def test_hook_logs_tool_call_id_and_timestamp_free_args_hash(tmp_path: Path, monkeypatch) -> None:
