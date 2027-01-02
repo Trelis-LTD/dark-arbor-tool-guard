@@ -79,9 +79,8 @@ Supports both newline-delimited JSON-RPC and `Content-Length` framed transports.
 
 ---
 
-## Local Audit Export & Explicit Inbox Sync
+## Local Audit Export (`export`, offline)
 
-### Local export (`export`, offline)
 Export redacted audit records, and optionally Claude or Codex transcripts, to a local JSONL file you can review before sharing:
 
 ```bash
@@ -94,17 +93,6 @@ dark-arbor-tool-guard export --last 100 --include-mcp-results
 ```
 
 By default, `export` scrubs secrets/API keys/PEM keys, home paths (`/Users/<name>`, `/home/<name>`), emails, IPv4s, phone numbers, and host/workspace names into stable per-export placeholders (`<user_1>`, `<email_1>`, `<host_1>`), and replaces sensitive personal MCP results (`gmail`, `calendar`, `granola`, `slack`, `mail`, `messages`, `whatsapp`, `imessage`, `drive`, `notes`, `notion`, `linear`, `outlook`, `teams`, `contacts`) with `[MCP_RESULT_OMITTED: <N> chars]`.
-
-### Manual sync (`sync`)
-Upload an export you have reviewed to a Cloudflare R2 inbox (`dark-arbor/inbox/<source_id>/<YYYY-MM-DD>/<run_id>.jsonl`). Sync only runs when you call it, and it is a dry run unless you pass `--yes`:
-
-```bash
-# Dry run (default): writes a preview file and prints the target key and size
-dark-arbor-tool-guard sync --from-file review.jsonl
-
-# Upload (needs DARK_ARBOR_INBOX_* or R2_* env vars; skips files already sent)
-dark-arbor-tool-guard sync --from-file review.jsonl --yes
-```
 
 ---
 
